@@ -1,11 +1,12 @@
-//! Pure-Rust premultiplied-BGRA8 2D HUD rasterizer for Event Horizon.
+//! Pure-Rust premultiplied-BGRA8 2D HUD & anti-aliased Skydive/Freefall Agent Cursor rasterizer.
 //!
-//! Renders `#1..#N` element badges, smart collision-avoided pills, dry-run/live/confirm
-//! action highlights, 16x9 SIAN dirty-tile overlays, and the minimal status pill directly
-//! into a 32-bit premultiplied BGRA buffer suitable for Win32 `UpdateLayeredWindow`.
+//! Default mode renders ONLY a sleek, 60 FPS floating vector agent cursor with soft aura,
+//! curved comet flight trail, sonar click ripples, and a minimal attached floating tag pill.
+//! Optional debug overlays (`#1..#N` badges and `16x9` SIAN dirty tiles) remain available via opt-in.
 
 use eh_core::{DirtyTileMask, Rect};
 
+use crate::cursor::{AgentCursorMood, CursorRenderFrame};
 use crate::font::{glyph_5x7, measure_text, GLYPH_ADVANCE, GLYPH_W};
 use crate::{BadgeItem, DirtyTileOverlay, HighlightKind, OverlayRenderInput};
 
@@ -24,6 +25,16 @@ impl Rgba {
     }
 
     #[inline]
+    pub fn with_alpha(self, alpha_scale: f32) -> Self {
+        Self {
+            r: self.r,
+            g: self.g,
+            b: self.b,
+            a: ((self.a as f32) * alpha_scale.clamp(0.0, 1.0)).round() as u8,
+        }
+    }
+
+    #[inline]
     fn premultiply(self) -> [u8; 4] {
         let a = self.a as u16;
         let b = ((self.b as u16 * a + 127) / 255) as u8;
@@ -34,13 +45,14 @@ impl Rgba {
 }
 
 // High-contrast obsidian + neon HUD palette
-const BG_PILL: Rgba = Rgba::new(12, 18, 30, 232);
+const BG_PILL: Rgba = Rgba::new(11, 16, 28, 224);
 const BG_PILL_SENSITIVE: Rgba = Rgba::new(42, 14, 18, 240);
-const BG_STATUS_NORMAL: Rgba = Rgba::new(10, 15, 26, 230);
+const BG_STATUS_NORMAL: Rgba = Rgba::new(10, 15, 26, 228);
 const BG_STATUS_ABORT: Rgba = Rgba::new(153, 27, 27, 242);
 
-const CYAN_BORDER: Rgba = Rgba::new(56, 189, 248, 245);
+const CYAN_BORDER: Rgba = Rgba::new(56, 189, 248, 248);
 const CYAN_OUTLINE: Rgba = Rgba::new(56, 189, 248, 120);
+const INDIGO_ACCENT: Rgba = Rgba::new(129, 140, 248, 250);
 const EMERALD_BORDER: Rgba = Rgba::new(52, 211, 153, 250);
 const EMERALD_FILL: Rgba = Rgba::new(16, 185, 129, 44);
 const AMBER_BORDER: Rgba = Rgba::new(251, 191, 36, 252);
@@ -52,6 +64,68 @@ const TILE_FILL: Rgba = Rgba::new(168, 85, 247, 28);
 const WINDOW_FRAME: Rgba = Rgba::new(56, 189, 248, 95);
 const TEXT_WHITE: Rgba = Rgba::new(248, 250, 252, 255);
 const TEXT_MUTED: Rgba = Rgba::new(148, 163, 184, 245);
+
+fn mood_palette(mood: AgentCursorMood) -> (Rgba, Rgba) {
+    // Returns (core_fill, glow_accent)
+    match mood {
+        AgentCursorMood::Thinking => (Rgba::new(79, 70, 229, 248), INDIGO_ACCENT),
+        AgentCursorMood::Acting => (Rgba::new(14, 165, 233, 252), CYAN_BORDER),
+        AgentCursorMood::Listening => (Rgba::new(16, 185, 129, 248), EMERALD_BORDER),
+        AgentCursorMood::Done => (Rgba::new(16, 185, 129, 245), EMERALD_BORDER),
+        AgentCursorMood::Abort => (Rgba::new(220, 38, 38, 252), CRIMSON_BORDER),
+        AgentCursorMood::Hidden => (Rgba::new(0, 0, 0, 0), Rgba::new(0, 0, 0, 0)),
+    }
+}
+
+/// Compute a tight, padded desktop-coordinate bounding box covering the cursor, trail, ripples,
+/// and attached floating tag pill so Win32 `UpdateLayeredWindow` stays ultra-fast at 60 FPS!
+pub fn cursor_scene_bounds(frame: &CursorRenderFrame, monitor: Rect) -> Rect {
+    let mut min_x = frame.x - 56.0;
+    let mut min_y = frame.y - 56.0;
+    let mut max_x = frame.x + 260.0; // generous right room for attached tag pill
+    let mut max_y = frame.y + 84.0;
+
+    if let Some(ref lbl) = frame.label {
+        let short = truncate_ascii(lbl, 28);
+        let (tw, _) = measure_text(&short, 2);
+        let pill_w = (tw + 38) as f32;
+        max_x = max_x.max(frame.x + pill_w + 40.0);
+        // Also reserve left room in case the cursor is near the right monitor edge and flips left
+        min_x = min_x.min(frame.x - pill_w - 40.0);
+    }
+
+    for tp in &frame.trail {
+        min_x = min_x.min(tp.x - 24.0);
+        min_y = min_y.min(tp.y - 24.0);
+        max_x = max_x.max(tp.x + 24.0);
+        max_y = max_y.max(tp.y + 24.0);
+    }
+
+    for rip in &frame.ripples {
+        let r = 46.0;
+        min_x = min_x.min(rip.x - r);
+        min_y = min_y.min(rip.y - r);
+        max_x = max_x.max(rip.x + r);
+        max_y = max_y.max(rip.y + r);
+    }
+
+    let x0 = (min_x.floor() as i32).max(monitor.x);
+    let y0 = (min_y.floor() as i32).max(monitor.y);
+    let x1 = (max_x.ceil() as i32).min(monitor.x + monitor.w);
+    let y1 = (max_y.ceil() as i32).min(monitor.y + monitor.h);
+
+    let w = (x1 - x0).max(128).min(monitor.w);
+    let h = (y1 - y0).max(128).min(monitor.h);
+    let clamped_x = x0.min(monitor.x + monitor.w - w).max(monitor.x);
+    let clamped_y = y0.min(monitor.y + monitor.h - h).max(monitor.y);
+
+    Rect {
+        x: clamped_x,
+        y: clamped_y,
+        w,
+        h,
+    }
+}
 
 /// Premultiplied BGRA8 software canvas anchored at physical desktop `(origin_x, origin_y)`.
 pub struct HudCanvas {
@@ -123,25 +197,170 @@ impl HudCanvas {
         }
     }
 
-    /// Filled rectangle with 1px chamfered corners for crisp modern pill styling.
+    /// Filled rectangle with 1px chamfered corners for debug pills.
     pub fn fill_pill_local(&mut self, x: i32, y: i32, w: i32, h: i32, fill: Rgba, border: Rgba) {
         if w < 4 || h < 4 {
             self.fill_rect_local(x, y, w, h, fill);
             return;
         }
-        // Interior fill excluding 4 corner pixels
         self.fill_rect_local(x + 1, y + 1, w - 2, h - 2, fill);
 
         let bsrc = border.premultiply();
-        // Top & bottom border (chamfered 1px at corners)
         for px in (x + 1)..(x + w - 1) {
             self.blend_pixel_local(px, y, bsrc);
             self.blend_pixel_local(px, y + h - 1, bsrc);
         }
-        // Left & right border
         for py in (y + 1)..(y + h - 1) {
             self.blend_pixel_local(x, py, bsrc);
             self.blend_pixel_local(x + w - 1, py, bsrc);
+        }
+    }
+
+    /// Anti-aliased SDF rounded pill with crisp 1.25px border and soft shadow.
+    pub fn draw_rounded_pill_local(
+        &mut self,
+        x: f32,
+        y: f32,
+        w: f32,
+        h: f32,
+        radius: f32,
+        fill: Rgba,
+        border: Rgba,
+    ) {
+        let r = radius.min(w * 0.5).min(h * 0.5).max(1.0);
+        let hw = w * 0.5 - r;
+        let hh = h * 0.5 - r;
+        let cx = x + w * 0.5;
+        let cy = y + h * 0.5;
+
+        let x0 = ((x - 4.0).floor() as i32).max(0);
+        let y0 = ((y - 4.0).floor() as i32).max(0);
+        let x1 = ((x + w + 5.0).ceil() as i32).min(self.width);
+        let y1 = ((y + h + 6.0).ceil() as i32).min(self.height);
+
+        for py in y0..y1 {
+            let fy = py as f32 + 0.5;
+            for px in x0..x1 {
+                let fx = px as f32 + 0.5;
+                let qx = (fx - cx).abs() - hw;
+                let qy = (fy - cy).abs() - hh;
+                let outside = (qx.max(0.0).powi(2) + qy.max(0.0).powi(2)).sqrt();
+                let inside = qx.max(qy).min(0.0);
+                let sdf = outside + inside - r;
+
+                if sdf > 4.0 {
+                    continue;
+                }
+                if sdf > 0.5 {
+                    // Subtle soft drop shadow
+                    let t = (1.0 - (sdf - 0.5) / 3.5).clamp(0.0, 1.0);
+                    let sh = Rgba::new(2, 6, 16, ((t * t) * 78.0) as u8).with_alpha(fill.a as f32 / 255.0);
+                    self.blend_pixel_local(px, py, sh.premultiply());
+                } else {
+                    let cov = (0.5 - sdf).clamp(0.0, 1.0);
+                    let col = if sdf > -1.4 {
+                        // Crisp glowing edge
+                        border.with_alpha(cov)
+                    } else {
+                        fill.with_alpha(cov)
+                    };
+                    self.blend_pixel_local(px, py, col.premultiply());
+                }
+            }
+        }
+    }
+
+    /// Anti-aliased soft radial glow / disc.
+    pub fn draw_soft_disc_local(&mut self, cx: f32, cy: f32, radius: f32, color: Rgba, softness: f32) {
+        if radius <= 0.2 || color.a == 0 {
+            return;
+        }
+        let x0 = ((cx - radius - 1.0).floor() as i32).max(0);
+        let y0 = ((cy - radius - 1.0).floor() as i32).max(0);
+        let x1 = ((cx + radius + 1.0).ceil() as i32).min(self.width);
+        let y1 = ((cy + radius + 1.0).ceil() as i32).min(self.height);
+        let inner = (radius - softness).max(0.0);
+        let span = (radius - inner).max(0.5);
+
+        for py in y0..y1 {
+            let dy = (py as f32 + 0.5) - cy;
+            for px in x0..x1 {
+                let dx = (px as f32 + 0.5) - cx;
+                let dist = (dx * dx + dy * dy).sqrt();
+                if dist >= radius {
+                    continue;
+                }
+                let t = if dist <= inner {
+                    1.0
+                } else {
+                    let u = 1.0 - (dist - inner) / span;
+                    u * u * (3.0 - 2.0 * u) // smoothstep falloff
+                };
+                self.blend_pixel_local(px, py, color.with_alpha(t).premultiply());
+            }
+        }
+    }
+
+    /// Anti-aliased expanding sonar click ring.
+    pub fn draw_ring_local(&mut self, cx: f32, cy: f32, radius: f32, half_width: f32, color: Rgba) {
+        if radius <= 0.5 || color.a == 0 {
+            return;
+        }
+        let outer = radius + half_width + 1.5;
+        let x0 = ((cx - outer).floor() as i32).max(0);
+        let y0 = ((cy - outer).floor() as i32).max(0);
+        let x1 = ((cx + outer).ceil() as i32).min(self.width);
+        let y1 = ((cy + outer).ceil() as i32).min(self.height);
+
+        for py in y0..y1 {
+            let dy = (py as f32 + 0.5) - cy;
+            for px in x0..x1 {
+                let dx = (px as f32 + 0.5) - cx;
+                let dist = (dx * dx + dy * dy).sqrt();
+                let band = (dist - radius).abs();
+                if band < half_width + 1.2 {
+                    let cov = ((half_width + 1.2 - band) / 1.4).clamp(0.0, 1.0);
+                    self.blend_pixel_local(px, py, color.with_alpha(cov).premultiply());
+                }
+            }
+        }
+    }
+
+    /// Anti-aliased glowing line segment for curved comet flight wake.
+    pub fn draw_capsule_local(
+        &mut self,
+        ax: f32,
+        ay: f32,
+        bx: f32,
+        by: f32,
+        radius: f32,
+        color: Rgba,
+    ) {
+        if color.a == 0 || radius <= 0.2 {
+            return;
+        }
+        let pad = radius + 2.0;
+        let x0 = (ax.min(bx) - pad).floor().max(0.0) as i32;
+        let y0 = (ay.min(by) - pad).floor().max(0.0) as i32;
+        let x1 = ((ax.max(bx) + pad).ceil() as i32).min(self.width);
+        let y1 = ((ay.max(by) + pad).ceil() as i32).min(self.height);
+        let abx = bx - ax;
+        let aby = by - ay;
+        let ab_len_sq = (abx * abx + aby * aby).max(1e-4);
+
+        for py in y0..y1 {
+            let fy = py as f32 + 0.5;
+            for px in x0..x1 {
+                let fx = px as f32 + 0.5;
+                let t = (((fx - ax) * abx + (fy - ay) * aby) / ab_len_sq).clamp(0.0, 1.0);
+                let dx = fx - (ax + abx * t);
+                let dy = fy - (ay + aby * t);
+                let d = (dx * dx + dy * dy).sqrt();
+                if d < radius + 1.2 {
+                    let cov = ((radius + 1.2 - d) / (radius + 1.2)).clamp(0.0, 1.0);
+                    self.blend_pixel_local(px, py, color.with_alpha(cov * cov).premultiply());
+                }
+            }
         }
     }
 
@@ -179,31 +398,169 @@ impl HudCanvas {
         }
     }
 
-    pub fn draw_crosshair_local(&mut self, cx: i32, cy: i32, radius: i32, color: Rgba) {
-        let r = radius.max(6);
-        self.fill_rect_local(cx - r, cy - 1, r * 2 + 1, 3, color);
-        self.fill_rect_local(cx - 1, cy - r, 3, r * 2 + 1, color);
-        self.stroke_rect_local(cx - r / 2, cy - r / 2, r + 1, r + 1, 2, color);
+    /// Render the sleek Skydive/Freefall floating vector agent cursor, comet wake, click ripples, and pill.
+    pub fn render_agent_cursor(&mut self, frame: &CursorRenderFrame) {
+        if frame.opacity <= 0.01 || frame.mood == AgentCursorMood::Hidden {
+            return;
+        }
+        let op = frame.opacity;
+        let (core_fill, accent) = mood_palette(frame.mood);
+        let cx = frame.x - self.origin_x as f32;
+        let cy = frame.y - self.origin_y as f32;
+
+        // 1. Curved comet flight wake behind the swooping pointer
+        if frame.trail.len() >= 2 {
+            for win in frame.trail.windows(2) {
+                let a = &win[0];
+                let b = &win[1];
+                let life = (1.0 - b.age_frac).clamp(0.0, 1.0);
+                let col = accent.with_alpha(life * life * 0.42 * op);
+                let r = 1.5 + life * 4.2;
+                self.draw_capsule_local(
+                    a.x - self.origin_x as f32,
+                    a.y - self.origin_y as f32,
+                    b.x - self.origin_x as f32,
+                    b.y - self.origin_y as f32,
+                    r,
+                    col,
+                );
+            }
+        }
+
+        // 2. Expanding sonar click ripples at target impact point
+        for rip in &frame.ripples {
+            let p = rip.progress;
+            let ease = 1.0 - (1.0 - p).powi(2);
+            let (_, r_accent) = mood_palette(rip.mood);
+            let rx = rip.x - self.origin_x as f32;
+            let ry = rip.y - self.origin_y as f32;
+            let outer_r = 5.0 + ease * 32.0;
+            let fade = (1.0 - p).powf(1.4) * op;
+            self.draw_ring_local(rx, ry, outer_r, 1.6, r_accent.with_alpha(fade * 0.92));
+            if p < 0.45 {
+                let flash = (1.0 - p / 0.45) * op;
+                self.draw_soft_disc_local(rx, ry, 10.0 * (1.0 + p), r_accent.with_alpha(flash * 0.35), 9.0);
+            }
+        }
+
+        // 3. Soft breathing ambient aura behind the cursor tip
+        let breathe = 0.5 + 0.5 * frame.pulse_phase.sin();
+        let aura_r = 16.0 + breathe * 6.0;
+        self.draw_soft_disc_local(
+            cx + 7.0,
+            cy + 9.0,
+            aura_r,
+            accent.with_alpha((0.20 + 0.12 * breathe) * op),
+            aura_r,
+        );
+
+        // 4. Sleek modern Figma/Skydive pointer arrow (tip exact at (cx, cy))
+        // Vertices in local pixels relative to tip (0,0):
+        const POLY: [(f32, f32); 4] = [
+            (0.0, 0.0),
+            (4.8, 22.8),
+            (10.5, 14.8),
+            (20.4, 12.2),
+        ];
+        let x0 = ((cx - 10.0).floor() as i32).max(0);
+        let y0 = ((cy - 10.0).floor() as i32).max(0);
+        let x1 = ((cx + 30.0).ceil() as i32).min(self.width);
+        let y1 = ((cy + 32.0).ceil() as i32).min(self.height);
+
+        for py in y0..y1 {
+            let ly = (py as f32 + 0.5) - cy;
+            for px in x0..x1 {
+                let lx = (px as f32 + 0.5) - cx;
+                let sdf = polygon_sdf_4(lx, ly, &POLY);
+                if sdf > 6.5 {
+                    continue;
+                }
+                if sdf > 0.7 {
+                    // Crisp neon glow + soft elevation shadow around pointer arrow
+                    let t = (1.0 - (sdf - 0.7) / 5.8).clamp(0.0, 1.0);
+                    let glow = accent.with_alpha(t * t * 0.42 * op);
+                    self.blend_pixel_local(px, py, glow.premultiply());
+                } else {
+                    let cov = (0.7 - sdf).clamp(0.0, 1.0) * op;
+                    let col = if sdf > -1.7 {
+                        // Crisp white outer stroke so pointer stands out on light AND dark apps!
+                        Rgba::new(255, 255, 255, 252).with_alpha(cov)
+                    } else {
+                        // Subtle highlight gradient from tip downward
+                        let g_t = ((lx + ly) / 26.0).clamp(0.0, 1.0);
+                        let r = (core_fill.r as f32 * (1.0 - g_t) + accent.r as f32 * g_t) as u8;
+                        let g = (core_fill.g as f32 * (1.0 - g_t) + accent.g as f32 * g_t) as u8;
+                        let b = (core_fill.b as f32 * (1.0 - g_t) + accent.b as f32 * g_t) as u8;
+                        Rgba::new(r, g, b, 250).with_alpha(cov)
+                    };
+                    self.blend_pixel_local(px, py, col.premultiply());
+                }
+            }
+        }
+
+        // 5. Minimal floating status tag trailing cleanly below-right of the cursor
+        if let Some(ref raw_label) = frame.label {
+            if !raw_label.is_empty() {
+                let text = truncate_ascii(raw_label, 24);
+                let scale = 2;
+                let (tw, th) = measure_text(&text, scale);
+                let pw = tw + 26;
+                let ph = th + 12;
+
+                // Flip left/up cleanly if close to monitor edge
+                let mut px = (cx + 18.0).round() as i32;
+                let mut py = (cy + 18.0).round() as i32;
+                if px + pw + 8 > self.width {
+                    px = (cx as i32 - pw - 10).max(6);
+                }
+                if py + ph + 8 > self.height {
+                    py = (cy as i32 - ph - 10).max(6);
+                }
+
+                let bg = if frame.mood == AgentCursorMood::Abort {
+                    BG_STATUS_ABORT
+                } else {
+                    BG_PILL
+                };
+                self.draw_rounded_pill_local(
+                    px as f32,
+                    py as f32,
+                    pw as f32,
+                    ph as f32,
+                    8.0,
+                    bg.with_alpha(op),
+                    accent.with_alpha(0.85 * op),
+                );
+                // Live glowing status dot inside pill
+                self.draw_soft_disc_local(
+                    px as f32 + 10.5,
+                    py as f32 + ph as f32 * 0.5,
+                    3.8,
+                    accent.with_alpha((0.8 + 0.2 * breathe) * op),
+                    1.2,
+                );
+                self.draw_text_local(px + 18, py + 6, &text, scale, TEXT_WHITE.with_alpha(op));
+            }
+        }
     }
 
-    /// Render the complete HUD scene into this canvas (returns count of drawn `#N` badges).
+    /// Render the complete HUD scene into this canvas (returns count of drawn debug `#N` badges).
     pub fn render_scene(&mut self, input: &OverlayRenderInput) -> usize {
         self.clear();
 
-        // 1. Optional 16x9 SIAN dirty-tile overlay
+        // 1. Optional debug 16x9 SIAN dirty-tile overlay (opt-in only)
         if let Some(ref dirty) = input.dirty_tiles {
             self.render_dirty_tiles(dirty);
         }
 
-        // 2. Subtle hairline around the active inspected window
-        if let Some(wb) = input.window_bounds {
-            let (lx, ly) = self.to_local(wb.x, wb.y);
-            self.stroke_rect_local(lx, ly, wb.w, wb.h, 1, WINDOW_FRAME);
-        }
-
-        // 3. #1..#N element outlines + collision-avoided badge pills
+        // 2. Optional debug #1..#N element boxes (opt-in only — OFF by default!)
         let mut drawn_badges = 0usize;
         if input.show_badges && !input.badges.is_empty() {
+            if let Some(wb) = input.window_bounds {
+                let (lx, ly) = self.to_local(wb.x, wb.y);
+                self.stroke_rect_local(lx, ly, wb.w, wb.h, 1, WINDOW_FRAME);
+            }
+
             let scale = (input.badge_scale as i32).clamp(1, 3);
             let placements = layout_badge_pills(
                 &input.badges,
@@ -215,7 +572,6 @@ impl HudCanvas {
                 input.max_badges,
             );
 
-            // First pass: subtle element bounding boxes
             for (badge, _) in &placements {
                 let (lx, ly) = self.to_local(badge.bounds.x, badge.bounds.y);
                 let outline = if badge.sensitive {
@@ -228,7 +584,6 @@ impl HudCanvas {
                 self.stroke_rect_local(lx, ly, badge.bounds.w, badge.bounds.h, 1, outline);
             }
 
-            // Second pass: crisp #N pills on top so text is never obscured by outlines
             let pad_x = 4 * scale;
             let pad_y = 2 * scale;
             for (badge, pill_rect) in &placements {
@@ -254,57 +609,32 @@ impl HudCanvas {
                 );
                 drawn_badges += 1;
             }
-        }
 
-        // 4. Active target highlight (Dry-Run amber, Live emerald, Confirm crimson)
-        if let Some(ref hl) = input.highlight {
-            let (border, fill, tag) = match hl.kind {
-                HighlightKind::DryRun => (AMBER_BORDER, AMBER_FILL, "DRY-RUN"),
-                HighlightKind::Live => (EMERALD_BORDER, EMERALD_FILL, "LIVE"),
-                HighlightKind::AwaitingConfirm => (CRIMSON_BORDER, CRIMSON_FILL, "CONFIRM"),
-                HighlightKind::Abort => (CRIMSON_BORDER, CRIMSON_FILL, "ABORT"),
-            };
-
-            if let Some(rect) = hl.bounds {
-                let (lx, ly) = self.to_local(rect.x, rect.y);
-                self.fill_rect_local(lx, ly, rect.w, rect.h, fill);
-                self.stroke_rect_local(lx - 2, ly - 2, rect.w + 4, rect.h + 4, 3, border);
-            }
-            if let Some((px, py)) = hl.point {
-                let (lx, ly) = self.to_local(px, py);
-                self.draw_crosshair_local(lx, ly, 12, border);
-            }
-
-            // Floating callout pill anchored above target rect (or top-center fallback)
-            let callout_text = truncate_ascii(&format!("{tag}: {}", hl.label), 54);
-            let scale = 2;
-            let (tw, th) = measure_text(&callout_text, scale);
-            let pw = tw + 20;
-            let ph = th + 12;
-            let (cx, cy) = if let Some(rect) = hl.bounds {
-                let (lx, ly) = self.to_local(rect.x, rect.y);
-                let px = lx.clamp(12, (self.width - pw - 12).max(12));
-                let py = if ly >= ph + 14 {
-                    ly - ph - 8
-                } else {
-                    (ly + rect.h + 8).min(self.height - ph - 12)
+            // Debug target outline when badges are explicitly turned on
+            if let Some(ref hl) = input.highlight {
+                let (border, fill) = match hl.kind {
+                    HighlightKind::DryRun => (AMBER_BORDER, AMBER_FILL),
+                    HighlightKind::Live => (EMERALD_BORDER, EMERALD_FILL),
+                    HighlightKind::AwaitingConfirm | HighlightKind::Abort => {
+                        (CRIMSON_BORDER, CRIMSON_FILL)
+                    }
                 };
-                (px, py.max(12))
-            } else if let Some((px_abs, py_abs)) = hl.point {
-                let (lx, ly) = self.to_local(px_abs, py_abs);
-                (
-                    (lx - pw / 2).clamp(12, (self.width - pw - 12).max(12)),
-                    (ly - ph - 18).clamp(12, (self.height - ph - 12).max(12)),
-                )
-            } else {
-                ((self.width - pw) / 2, 56)
-            };
-            self.fill_pill_local(cx, cy, pw, ph, BG_PILL, border);
-            self.draw_text_local(cx + 10, cy + 6, &callout_text, scale, TEXT_WHITE);
+                if let Some(rect) = hl.bounds {
+                    let (lx, ly) = self.to_local(rect.x, rect.y);
+                    self.fill_rect_local(lx, ly, rect.w, rect.h, fill);
+                    self.stroke_rect_local(lx - 1, ly - 1, rect.w + 2, rect.h + 2, 2, border);
+                }
+            }
+
+            self.render_debug_status_pill(input, drawn_badges);
+        } else if input.dirty_tiles.is_some() {
+            self.render_debug_status_pill(input, 0);
         }
 
-        // 5. Minimal top-right HUD status pill (always crisp & unobtrusive)
-        self.render_status_pill(input, drawn_badges);
+        // 3. Primary Skydive/Freefall floating Agent Cursor (always drawn crisp on top!)
+        if let Some(ref cur) = input.cursor {
+            self.render_agent_cursor(cur);
+        }
 
         drawn_badges
     }
@@ -334,21 +664,17 @@ impl HudCanvas {
         }
     }
 
-    fn render_status_pill(&mut self, input: &OverlayRenderInput, drawn_badges: usize) {
+    fn render_debug_status_pill(&mut self, input: &OverlayRenderInput, drawn_badges: usize) {
         let scale = 2;
         let (bg, border, text) = if let Some(ref banner) = input.abort_banner {
             (
                 BG_STATUS_ABORT,
                 CRIMSON_BORDER,
-                truncate_ascii(&format!("ABORT | {banner}"), 48),
+                truncate_ascii(&format!("ABORT | {banner}"), 44),
             )
         } else {
             let mode = if input.dry_run { "DRY-RUN" } else { "LIVE" };
-            let accent = if input.dry_run {
-                AMBER_BORDER
-            } else {
-                EMERALD_BORDER
-            };
+            let accent = if input.dry_run { AMBER_BORDER } else { EMERALD_BORDER };
             let mut parts = vec![format!("EH | {mode}")];
             if drawn_badges > 0 {
                 parts.push(format!("{drawn_badges} NODES"));
@@ -367,38 +693,9 @@ impl HudCanvas {
         let y = 14;
 
         self.fill_pill_local(x, y, pw, ph, bg, border);
-        // Mode indicator dot on the left side of the status pill
         self.fill_rect_local(x + 7, y + ph / 2 - 3, 6, 6, border);
-        let text_color = if input.abort_banner.is_some() {
-            TEXT_WHITE
-        } else {
-            TEXT_WHITE
-        };
-        self.draw_text_local(x + 17, y + 7, &text, scale, text_color);
+        self.draw_text_local(x + 17, y + 7, &text, scale, TEXT_WHITE);
 
-        let mut next_y = y + ph + 4;
-
-        // Optional live Voice / Whistle transcript pill right under the main status pill
-        if let Some(ref voice) = input.voice_banner {
-            if !voice.is_empty() && input.abort_banner.is_none() {
-                let vtxt = truncate_ascii(voice, 46);
-                let (vw, vh) = measure_text(&vtxt, 2);
-                let vpw = vw + 22;
-                let vph = vh + 10;
-                let vx = (self.width - vpw - 18).max(12);
-                let vborder = if vtxt.starts_with("MIC: SPEAKING") {
-                    EMERALD_BORDER
-                } else {
-                    CYAN_BORDER
-                };
-                self.fill_pill_local(vx, next_y, vpw, vph, BG_STATUS_NORMAL, vborder);
-                self.fill_rect_local(vx + 7, next_y + vph / 2 - 3, 6, 6, vborder);
-                self.draw_text_local(vx + 17, next_y + 5, &vtxt, 2, TEXT_WHITE);
-                next_y += vph + 4;
-            }
-        }
-
-        // Optional subtle app title caption right below the pills when badges are visible
         if let Some(ref title) = input.window_label {
             if !title.is_empty() && input.abort_banner.is_none() {
                 let cap = truncate_ascii(title, 36);
@@ -406,14 +703,45 @@ impl HudCanvas {
                 let cpw = cw + 12;
                 let cph = ch + 6;
                 let cx = (self.width - cpw - 18).max(12);
-                self.fill_pill_local(cx, next_y, cpw, cph, BG_STATUS_NORMAL, WINDOW_FRAME);
-                self.draw_text_local(cx + 6, next_y + 3, &cap, 1, TEXT_MUTED);
+                self.fill_pill_local(cx, y + ph + 4, cpw, cph, BG_STATUS_NORMAL, WINDOW_FRAME);
+                self.draw_text_local(cx + 6, y + ph + 7, &cap, 1, TEXT_MUTED);
             }
         }
     }
 }
 
-/// Greedily place `#N` badge pills in local canvas coordinates while avoiding overlap on dense toolbars.
+/// Exact signed distance from `(px, py)` to a 4-vertex closed polygon (negative inside, positive outside).
+#[inline]
+fn polygon_sdf_4(px: f32, py: f32, v: &[(f32, f32); 4]) -> f32 {
+    let mut d_sq = f32::MAX;
+    let mut inside = false;
+    let mut j = 3;
+    for i in 0..4 {
+        let (xi, yi) = v[i];
+        let (xj, yj) = v[j];
+        let ex = xj - xi;
+        let ey = yj - yi;
+        let wx = px - xi;
+        let wy = py - yi;
+        let denom = (ex * ex + ey * ey).max(1e-6);
+        let h = ((wx * ex + wy * ey) / denom).clamp(0.0, 1.0);
+        let bx = wx - ex * h;
+        let by = wy - ey * h;
+        let cur = bx * bx + by * by;
+        if cur < d_sq {
+            d_sq = cur;
+        }
+        let cond = ((yi > py) != (yj > py)) && (px < (xj - xi) * (py - yi) / (yj - yi) + xi);
+        if cond {
+            inside = !inside;
+        }
+        j = i;
+    }
+    let dist = d_sq.sqrt();
+    if inside { -dist } else { dist }
+}
+
+/// Greedily place `#N` badge pills in local canvas coordinates while avoiding overlap (debug mode).
 pub fn layout_badge_pills<'a>(
     badges: &'a [BadgeItem],
     origin_x: i32,
@@ -443,12 +771,10 @@ pub fn layout_badge_pills<'a>(
         let lx = badge.bounds.x - origin_x;
         let ly = badge.bounds.y - origin_y;
 
-        // Skip badges completely off this monitor
         if lx + badge.bounds.w < 0 || ly + badge.bounds.h < 0 || lx >= canvas_w || ly >= canvas_h {
             continue;
         }
 
-        // Try top-left, then top-right, then bottom-left, then small horizontal/vertical nudges
         let candidates = [
             (lx, ly),
             (lx + badge.bounds.w - pw, ly),
@@ -509,6 +835,7 @@ fn truncate_ascii(s: &str, max_chars: usize) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::cursor::{RippleSnapshot, TrailSample};
     use crate::TargetHighlight;
 
     #[test]
@@ -536,16 +863,11 @@ mod tests {
 
         let placements = layout_badge_pills(&badges, 0, 0, 640, 360, 2, 80);
         assert_eq!(placements.len(), 3);
-        assert!(
-            !rects_overlap(placements[0].1, placements[1].1),
-            "adjacent badges should de-overlap: {:?} vs {:?}",
-            placements[0].1,
-            placements[1].1
-        );
+        assert!(!rects_overlap(placements[0].1, placements[1].1));
 
         let mut canvas = HudCanvas::new(0, 0, 640, 360);
         let input = OverlayRenderInput {
-            dry_run: true,
+            dry_run: false,
             show_badges: true,
             max_badges: 80,
             badge_scale: 2,
@@ -553,14 +875,33 @@ mod tests {
             window_label: Some("VS Code — event-horizon".into()),
             badges,
             highlight: Some(TargetHighlight {
-                kind: HighlightKind::DryRun,
+                kind: HighlightKind::Live,
                 bounds: Some(Rect { x: 100, y: 100, w: 60, h: 30 }),
                 point: Some((130, 115)),
-                label: "press #1 'Explorer'".into(),
+                label: "Settings".into(),
             }),
             dirty_tiles: None,
             abort_banner: None,
             voice_banner: None,
+            cursor: Some(CursorRenderFrame {
+                x: 240.0,
+                y: 180.0,
+                mood: AgentCursorMood::Acting,
+                opacity: 1.0,
+                pulse_phase: 1.2,
+                label: Some("Settings".into()),
+                trail: vec![
+                    TrailSample { x: 160.0, y: 150.0, age_frac: 0.7 },
+                    TrailSample { x: 200.0, y: 165.0, age_frac: 0.35 },
+                    TrailSample { x: 240.0, y: 180.0, age_frac: 0.0 },
+                ],
+                ripples: vec![RippleSnapshot {
+                    x: 240.0,
+                    y: 180.0,
+                    progress: 0.35,
+                    mood: AgentCursorMood::Acting,
+                }],
+            }),
         };
 
         let drawn = canvas.render_scene(&input);
@@ -574,7 +915,49 @@ mod tests {
                 nonzero += 1;
             }
         }
-        assert!(nonzero > 500, "expected rendered HUD pixels, got {nonzero}");
+        assert!(nonzero > 500, "expected rendered pixels, got {nonzero}");
+    }
+
+    #[test]
+    fn clean_agent_cursor_renders_without_boxes_and_computes_tight_bounds() {
+        let frame = CursorRenderFrame {
+            x: 620.0,
+            y: 410.0,
+            mood: AgentCursorMood::Thinking,
+            opacity: 1.0,
+            pulse_phase: 0.8,
+            label: Some("Thinking...".into()),
+            trail: vec![],
+            ripples: vec![],
+        };
+        let mon = Rect { x: 0, y: 0, w: 2560, h: 1440 };
+        let bounds = cursor_scene_bounds(&frame, mon);
+        assert!(bounds.w < 700 && bounds.h < 300, "expected compact cursor rect, got {bounds:?}");
+
+        let mut canvas = HudCanvas::new(bounds.x, bounds.y, bounds.w, bounds.h);
+        let input = OverlayRenderInput {
+            dry_run: false,
+            show_badges: false,
+            max_badges: 80,
+            badge_scale: 2,
+            window_bounds: Some(Rect { x: 0, y: 0, w: 1920, h: 1080 }),
+            window_label: Some("Edge".into()),
+            badges: vec![],
+            highlight: None,
+            dirty_tiles: None,
+            abort_banner: None,
+            voice_banner: None,
+            cursor: Some(frame),
+        };
+        assert_eq!(canvas.render_scene(&input), 0);
+        // Verify arrow interior near cursor tip (626, 421) is opaque and premultiplied valid
+        let lx = 626 - bounds.x;
+        let ly = 421 - bounds.y;
+        let idx = ((ly as usize) * (bounds.w as usize) + (lx as usize)) * 4;
+        assert!(canvas.bgra[idx + 3] > 200, "expected solid agent cursor body pixel");
+        for px in canvas.bgra.chunks_exact(4) {
+            assert!(px[0] <= px[3] && px[1] <= px[3] && px[2] <= px[3]);
+        }
     }
 
     #[test]
@@ -597,6 +980,7 @@ mod tests {
             dirty_tiles: None,
             abort_banner: None,
             voice_banner: None,
+            cursor: None,
         };
         assert_eq!(canvas.render_scene(&input), 1);
     }
@@ -609,11 +993,10 @@ mod tests {
             total_tiles: DirtyTileMask::TOTAL_TILES as u32,
             dirty_bounds: None,
         };
-        // Mark tile (row=4, col=8) in a 320x180 canvas (each tile is 20x20)
         mask.set_dirty(4 * DirtyTileMask::GRID_W + 8);
         let mut canvas = HudCanvas::new(0, 0, 320, 180);
         let input = OverlayRenderInput {
-            dry_run: true,
+            dry_run: false,
             show_badges: false,
             max_badges: 80,
             badge_scale: 1,
@@ -627,13 +1010,12 @@ mod tests {
             }),
             abort_banner: None,
             voice_banner: None,
+            cursor: None,
         };
         canvas.render_scene(&input);
 
-        // Inside marked tile (x=170, y=90) -> non-zero alpha
         let inside_idx = (90 * 320 + 170) * 4;
         assert!(canvas.bgra[inside_idx + 3] > 0);
-        // Far away clean tile (x=10, y=150) -> transparent alpha == 0
         let clean_idx = (150 * 320 + 10) * 4;
         assert_eq!(canvas.bgra[clean_idx + 3], 0);
     }

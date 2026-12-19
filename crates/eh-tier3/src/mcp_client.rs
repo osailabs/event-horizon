@@ -388,13 +388,15 @@ impl McpClientPool {
         out
     }
 
-    /// Invoke one MCP tool under Event Horizon's risk & dry-run safety policy.
+    /// Invoke one MCP tool under Event Horizon's risk & dry-run policy.
+    #[allow(clippy::too_many_arguments)]
     pub fn call_tool(
         &mut self,
         server_name: &str,
         tool_name: &str,
         arguments: Value,
         daemon_dry_run: bool,
+        require_confirmation: bool,
         confirmed: bool,
         allow_live: bool,
     ) -> Result<McpCallResponse, Tier3Error> {
@@ -415,7 +417,10 @@ impl McpClientPool {
 
         let effective_dry_run = daemon_dry_run && !allow_live && risk != RiskClass::ReadOnly;
 
-        if matches!(risk, RiskClass::Sensitive | RiskClass::Irreversible) && !confirmed {
+        if require_confirmation
+            && matches!(risk, RiskClass::Sensitive | RiskClass::Irreversible)
+            && !confirmed
+        {
             return Ok(McpCallResponse {
                 server: server_name.into(),
                 tool: tool_name.into(),

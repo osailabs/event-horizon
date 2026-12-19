@@ -25,7 +25,7 @@ use eh_proto::Tier2StatusResponse;
 use thiserror::Error;
 
 use crate::http::{get_health, post_chat_completions_stream, ParsedEndpoint};
-use crate::schema::{build_chat_request_body, parse_tier2_output};
+use crate::schema::{build_chat_request_body, build_warmup_request_body, parse_tier2_output};
 use crate::som::{prepare_vision_image, PreparedVisionImage, VisionImageStyle};
 use crate::vram::{detect_quant_format, plan_vram_budget, probe_nvidia_vram, GpuVramInfo, VramPlan};
 
@@ -272,8 +272,34 @@ impl ManagedLlamaServer {
             args.push("--reasoning-budget".into());
             args.push(self.cfg.reasoning_budget.to_string());
         }
+        if self.cfg.reasoning_budget == 0 {
+            args.push("--no-reasoning-preserve".into());
+        }
 
         args
+    }
+
+    fn warmup_system_kv_cache(&self, cancel: &CancelHandle) {
+        let body = build_warmup_request_body(self.cfg.reasoning_budget);
+        if let Ok(body_json) = serde_json::to_string(&body) {
+            let t0 = Instant::now();
+            match post_chat_completions_stream(
+                &self.endpoint,
+                &body_json,
+                cancel,
+                Duration::from_secs(15),
+            ) {
+                Ok(_) => {
+                    tracing::info!(
+                        warmup_ms = format!("{:.1}", t0.elapsed().as_secs_f64() * 1000.0),
+                        "Pre-warmed Tier 2 GPU KV cache (slot 0 system prompt + CUDA graphs)"
+                    );
+                }
+                Err(e) => {
+                    tracing::debug!(error = %e, "Non-fatal Tier 2 KV warmup skip");
+                }
+            }
+        }
     }
 }
 
@@ -416,6 +442,7 @@ impl LocalLlmBackend for ManagedLlamaServer {
             }
             if self.is_process_or_endpoint_healthy() {
                 tracing::info!(endpoint = %self.endpoint.url(), "Managed llama-server sidecar is healthy and ready");
+                self.warmup_system_kv_cache(cancel);
                 return Ok(self.status());
             }
             {
@@ -431,7 +458,7 @@ impl LocalLlmBackend for ManagedLlamaServer {
                     }
                 }
             }
-            std::thread::sleep(Duration::from_millis(200));
+            std::thread::sleep(Duration::from_millis(60));
         }
 
         let msg = "timed out waiting for llama-server /health to become ready".to_string();

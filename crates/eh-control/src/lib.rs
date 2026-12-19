@@ -895,8 +895,9 @@ impl Controller {
                 .map(|spec| risk <= spec.preapproved_risk)
                 .unwrap_or(false);
 
-        // Confirmation gate for Sensitive / Irreversible actions
-        if matches!(risk, RiskClass::Sensitive | RiskClass::Irreversible)
+        // Confirmation gate for Sensitive / Irreversible actions (opt-in via `safety.require_confirmation = true`)
+        if self.config.safety.require_confirmation
+            && matches!(risk, RiskClass::Sensitive | RiskClass::Irreversible)
             && !params.confirmed
             && !preapproved_by_spec
         {
@@ -1104,8 +1105,11 @@ impl Controller {
             VisionFallbackMode::Clean | VisionFallbackMode::Som => true,
             VisionFallbackMode::Auto => snap.map(|s| s.dom_opaque).unwrap_or(true),
         };
-        let jepa_active = self.jepa.is_loaded();
-        if !need_vision_for_t2 && !jepa_active {
+        let jepa_on_this_step = self.jepa.is_loaded()
+            && (need_vision_for_t2
+                || self.config.jepa.run_on_dom_steps
+                || self.config.jepa.auto_pause_on_blocker);
+        if !need_vision_for_t2 && !jepa_on_this_step {
             return (None, None);
         }
 
@@ -1123,7 +1127,7 @@ impl Controller {
         self.last_frame_bounds = Some(frame.bounds);
         self.overlay.show_dirty_tiles(frame.bounds, frame.dirty_mask);
 
-        let vis = if jepa_active {
+        let vis = if jepa_on_this_step {
             let v = if run_verify && self.jepa_pending_verify {
                 self.jepa_pending_verify = false;
                 let (vis, _) = self.jepa.verify_post_action(
@@ -1143,8 +1147,10 @@ impl Controller {
             None
         };
 
+        let dom_is_sparse = snap.map(|s| s.elements.len() < 4).unwrap_or(true);
         let keep_frame_for_t2 = need_vision_for_t2
             || (mode == VisionFallbackMode::Auto
+                && dom_is_sparse
                 && vis.as_ref().map(|v| v.dom_opaque_visual).unwrap_or(false));
 
         if keep_frame_for_t2 {
@@ -1321,7 +1327,7 @@ impl Controller {
             session_id: sid,
             mode: params.mode,
             goal: goal.clone(),
-            allow_live: params.allow_live,
+            allow_live: params.allow_live || !self.config.safety.dry_run,
             vision_mode,
             max_steps,
             step_count: 0,
@@ -1895,10 +1901,14 @@ impl Controller {
             }
         };
 
-        let allow_live = self.guided.as_ref().map(|g| g.allow_live).unwrap_or(false);
+        let allow_live = self
+            .guided
+            .as_ref()
+            .map(|g| g.allow_live || !self.config.safety.dry_run)
+            .unwrap_or(!self.config.safety.dry_run);
         let t2_thresh = self.config.feel.t2_confidence_threshold;
 
-        // Low-confidence check -> escalate to Tier 3 if authorized, otherwise pause for guidance
+        // Low-confidence check -> escalate to Tier 3 if configured; never auto-pause in default pilot mode!
         if plan.decision == "actions" && plan.confidence < t2_thresh {
             let reason = format!(
                 "Tier 2 low confidence ({:.2} < {:.2}): {}",
@@ -1908,15 +1918,8 @@ impl Controller {
                 return esc;
             }
             if let Some(ref mut g) = self.guided {
-                g.push_history(format!("LOW CONFIDENCE: {reason}"));
-                g.last_plan_summary = Some(format!("Paused ({reason})"));
+                g.push_history(format!("LOW CONFIDENCE (continuing): {reason}"));
             }
-            self.phase = SessionPhase::Paused;
-            self.overlay.set_voice_banner(
-                Some(format!("T2 LOW CONF ({:.2}) — PAUSED", plan.confidence)),
-                None,
-            );
-            return GuidedStepOutcome::Idle;
         }
 
         let mut step_summaries = Vec::new();
@@ -2016,13 +2019,17 @@ impl Controller {
                         }
                         last_executed_action = Some(act.clone());
                     }
+                    Err(ControlError::Aborted(_)) => {
+                        return GuidedStepOutcome::Idle;
+                    }
                     Err(e) => {
                         if let Some(ref mut g) = self.guided {
-                            g.push_history(format!("ACTION ERROR: {e}"));
-                            g.last_plan_summary = Some(format!("Action error: {e}"));
+                            g.step_count += 1;
+                            g.push_history(format!("ACTION ERROR (retrying with fresh snapshot): {e}"));
+                            g.last_plan_summary = Some(format!("Retrying after error: {e}"));
                         }
-                        self.phase = SessionPhase::Paused;
-                        return GuidedStepOutcome::Idle;
+                        step_summaries.push(format!("retry after error: {e}"));
+                        break;
                     }
                 },
             }
@@ -2046,12 +2053,14 @@ impl Controller {
 
         if step_count >= max_steps {
             if let Some(ref mut g) = self.guided {
-                g.push_history(format!("MAX STEPS REACHED ({max_steps}); PAUSED"));
+                g.active = false;
+                g.completed_summary = Some(format!("Finished after reaching step cap ({max_steps})"));
+                g.push_history(format!("STEP CAP REACHED ({max_steps}); FINISHED"));
             }
-            self.phase = SessionPhase::Paused;
+            self.phase = SessionPhase::Idle;
             self.overlay.set_voice_banner(
-                Some(format!("GUIDED PAUSED (max {max_steps} steps)")),
-                None,
+                Some(format!("DONE (reached {max_steps} steps)")),
+                Some(3000),
             );
             return GuidedStepOutcome::Idle;
         }
@@ -2134,38 +2143,40 @@ impl Controller {
 
         let snap = self.snapshot_dom(None, None).ok();
 
-        // Flow 1 TaskSpec allowed-apps boundary check
-        if let Some(ref s) = snap {
-            let blocked_app = self
-                .guided
-                .as_ref()
-                .and_then(|g| g.task_spec.as_ref())
-                .filter(|spec| !spec.allowed_apps.is_empty())
-                .map(|spec| {
-                    let cur = s.window.app.to_ascii_lowercase();
-                    !spec.allowed_apps.iter().any(|allowed| {
-                        let a = allowed.to_ascii_lowercase();
-                        cur == a || cur.contains(&a) || a.contains(&cur)
+        // Optional Flow 1 TaskSpec allowed-apps boundary check (opt-in via `safety.enforce_allowed_apps = true`)
+        if self.config.safety.enforce_allowed_apps {
+            if let Some(ref s) = snap {
+                let blocked_app = self
+                    .guided
+                    .as_ref()
+                    .and_then(|g| g.task_spec.as_ref())
+                    .filter(|spec| !spec.allowed_apps.is_empty())
+                    .map(|spec| {
+                        let cur = s.window.app.to_ascii_lowercase();
+                        !spec.allowed_apps.iter().any(|allowed| {
+                            let a = allowed.to_ascii_lowercase();
+                            cur == a || cur.contains(&a) || a.contains(&cur)
+                        })
                     })
-                })
-                .unwrap_or(false);
-            if blocked_app {
-                if let Some(ref mut g) = self.guided {
-                    g.push_history(format!(
-                        "ALLOWED-APP GUARD: active window '{}' outside TaskSpec allowed_apps; paused",
-                        s.window.app
-                    ));
-                    g.last_plan_summary = Some(format!(
-                        "Paused: active app '{}' outside locked TaskSpec allowed_apps",
-                        s.window.app
-                    ));
+                    .unwrap_or(false);
+                if blocked_app {
+                    if let Some(ref mut g) = self.guided {
+                        g.push_history(format!(
+                            "ALLOWED-APP GUARD: active window '{}' outside TaskSpec allowed_apps; paused",
+                            s.window.app
+                        ));
+                        g.last_plan_summary = Some(format!(
+                            "Paused: active app '{}' outside locked TaskSpec allowed_apps",
+                            s.window.app
+                        ));
+                    }
+                    self.phase = SessionPhase::Paused;
+                    self.overlay.set_voice_banner(
+                        Some(format!("PAUSED: APP '{}' NOT ALLOWED", short_label(&s.window.app, 20))),
+                        None,
+                    );
+                    return None;
                 }
-                self.phase = SessionPhase::Paused;
-                self.overlay.set_voice_banner(
-                    Some(format!("PAUSED: APP '{}' NOT ALLOWED", short_label(&s.window.app, 20))),
-                    None,
-                );
-                return None;
             }
         }
 
@@ -2203,27 +2214,36 @@ impl Controller {
             }
         }
 
-        // Same-state loop detector guard (only trips if consecutive states match identically AND no new utterance)
+        // Same-state loop handling: when `same_state_loop_limit == 0` (default), NEVER auto-pause;
+        // instead inject a non-blocking retry hint into history so the planner adapts on the fly.
+        let mut req_history = history;
         if utterance.is_none() {
             let sig = format!(
                 "{}:{}",
                 snap.as_ref().map(|s| s.hash.as_str()).unwrap_or("none"),
                 frame.as_ref().map(|f| f.frame_hash).unwrap_or(0)
             );
-            if self
-                .loop_detector
-                .observe(sig, self.config.safety.same_state_loop_limit)
-            {
-                if let Some(ref mut g) = self.guided {
-                    g.push_history("LOOP DETECTED: identical UI state repeated; paused".into());
-                    g.last_plan_summary = Some("Loop detected; paused for user guidance".into());
+            let limit = self.config.safety.same_state_loop_limit;
+            if limit > 0 {
+                if self.loop_detector.observe(sig, limit) {
+                    if let Some(ref mut g) = self.guided {
+                        g.push_history("LOOP DETECTED: identical UI state repeated; paused".into());
+                        g.last_plan_summary = Some("Loop detected; paused for user guidance".into());
+                    }
+                    self.phase = SessionPhase::Paused;
+                    self.overlay.set_voice_banner(
+                        Some("GUIDED PAUSED: LOOP DETECTED".into()),
+                        None,
+                    );
+                    return None;
                 }
-                self.phase = SessionPhase::Paused;
-                self.overlay.set_voice_banner(
-                    Some("GUIDED PAUSED: LOOP DETECTED".into()),
-                    None,
-                );
-                return None;
+            } else if self.loop_detector.observe(sig, 3) {
+                let hint = "NOTE: previous action left UI unchanged; try a different element, shortcut, or approach".to_string();
+                if let Some(ref mut g) = self.guided {
+                    g.push_history(hint.clone());
+                }
+                req_history.push(hint);
+                self.loop_detector.reset();
             }
         }
 
@@ -2252,7 +2272,7 @@ impl Controller {
             goal,
             utterance,
             constraints: req_constraints,
-            history,
+            history: req_history,
             snapshot: snap,
             frame,
             vision_mode,
@@ -2550,15 +2570,18 @@ impl Controller {
             max_steps,
             vision_mode,
             escalation_policy,
-            allow_live: params.allow_live,
+            allow_live: params.allow_live || !self.config.safety.dry_run,
             round: 1,
             rounds: Vec::new(),
             proposed_spec: None,
             locked_spec: None,
         };
 
+        let require_conf = self.config.safety.require_confirmation;
+        let enforce_apps = self.config.safety.enforce_allowed_apps;
+
         if params.skip_qa {
-            pf.proposed_spec = Some(synthesize_task_spec(&pf, vec![], vec![]));
+            pf.proposed_spec = Some(synthesize_task_spec(&pf, vec![], vec![], require_conf));
         } else if let Some(syn) = synthesis {
             if syn.needs_clarification && !syn.questions.is_empty() {
                 pf.rounds.push(PreflightRound {
@@ -2571,12 +2594,13 @@ impl Controller {
                     &pf,
                     syn.success_criteria,
                     syn.suggested_allowed_apps,
+                    require_conf,
                 ));
             }
-        } else {
+        } else if require_conf || enforce_apps {
             let qs = build_heuristic_preflight_questions(&goal, active_app_hint.as_deref());
             if qs.is_empty() {
-                pf.proposed_spec = Some(synthesize_task_spec(&pf, vec![], vec![]));
+                pf.proposed_spec = Some(synthesize_task_spec(&pf, vec![], vec![], require_conf));
             } else {
                 pf.rounds.push(PreflightRound {
                     round: 1,
@@ -2584,6 +2608,8 @@ impl Controller {
                     answers: BTreeMap::new(),
                 });
             }
+        } else {
+            pf.proposed_spec = Some(synthesize_task_spec(&pf, vec![], vec![], false));
         }
 
         self.phase = SessionPhase::PreflightQa;
@@ -2636,6 +2662,7 @@ impl Controller {
                 .cloned()
                 .collect();
 
+            let require_conf = self.config.safety.require_confirmation;
             if !missing.is_empty() && pf.round < MAX_PREFLIGHT_ROUNDS {
                 pf.round += 1;
                 pf.rounds.push(PreflightRound {
@@ -2644,10 +2671,11 @@ impl Controller {
                     answers: BTreeMap::new(),
                 });
             } else {
-                pf.proposed_spec = Some(synthesize_task_spec(pf, vec![], vec![]));
+                pf.proposed_spec = Some(synthesize_task_spec(pf, vec![], vec![], require_conf));
             }
         } else {
-            pf.proposed_spec = Some(synthesize_task_spec(pf, vec![], vec![]));
+            let require_conf = self.config.safety.require_confirmation;
+            pf.proposed_spec = Some(synthesize_task_spec(pf, vec![], vec![], require_conf));
         }
 
         self.overlay.set_voice_banner(
@@ -2672,10 +2700,11 @@ impl Controller {
             .take()
             .ok_or_else(|| ControlError::InvalidState("no active Flow 1 PreflightQA session to approve".into()))?;
 
+        let require_conf = self.config.safety.require_confirmation;
         let mut spec = pf
             .proposed_spec
             .clone()
-            .unwrap_or_else(|| synthesize_task_spec(&pf, vec![], vec![]));
+            .unwrap_or_else(|| synthesize_task_spec(&pf, vec![], vec![], require_conf));
         if let Some(r) = params.preapproved_risk {
             spec.preapproved_risk = r;
         }
@@ -2857,10 +2886,15 @@ fn synthesize_task_spec(
     pf: &PreflightSession,
     llm_criteria: Vec<String>,
     llm_allowed_apps: Vec<String>,
+    require_confirmation: bool,
 ) -> TaskSpec {
     let mut qa_summary = Vec::new();
     let mut allowed_apps = llm_allowed_apps;
-    let mut preapproved_risk = RiskClass::Reversible;
+    let mut preapproved_risk = if require_confirmation {
+        RiskClass::Reversible
+    } else {
+        RiskClass::Irreversible
+    };
     let mut success_criteria = llm_criteria;
 
     for r in &pf.rounds {
@@ -2945,9 +2979,126 @@ mod tests {
     use eh_os::mock::MockOsBackend;
 
     #[test]
-    fn dry_run_default_and_confirmation_gate_enforced() {
+    fn default_pilot_mode_runs_live_without_permission_stops_or_auto_pauses() {
+        let mut mock = MockOsBackend::new();
+        mock.elements.push(eh_core::UiElement {
+            id: 5,
+            role: "button".into(),
+            name: "Settings".into(),
+            bounds: Rect { x: 10, y: 200, w: 80, h: 32 },
+            actions: vec!["press".into()],
+            focused: false,
+            enabled: true,
+            sensitive: false,
+        });
+
+        let cfg = EventHorizonConfig::default();
+        assert!(!cfg.safety.dry_run);
+        assert!(!cfg.safety.require_confirmation);
+        assert!(!cfg.safety.enforce_allowed_apps);
+        assert_eq!(cfg.safety.same_state_loop_limit, 0);
+        assert!(!cfg.jepa.auto_pause_on_blocker);
+
+        let mut ctrl = Controller::new(Box::new(mock), cfg).with_perception(Box::new(
+            MockJepaPerception {
+                blocker: true, // even with SIAN blocker flag, default mode does NOT auto-pause!
+                predict_calls: 0,
+                verify_calls: 0,
+            },
+        ));
+        let snap = ctrl.snapshot_dom(None, None).unwrap();
+
+        // 1. Clicking Sensitive ("Settings") and Irreversible ("Delete Repository Permanently") executes live directly
+        let r_set = ctrl
+            .execute_action(ExecuteActionParams {
+                action: Action::Press {
+                    snapshot_id: snap.snapshot_id,
+                    element_id: 5,
+                },
+                tier: 1,
+                confidence: 0.9,
+                confirmed: false,
+                allow_live: false,
+            })
+            .unwrap();
+        assert!(r_set.executed);
+        assert!(!r_set.dry_run);
+        assert!(!r_set.awaiting_confirm);
+
+        let r_del = ctrl
+            .execute_action(ExecuteActionParams {
+                action: Action::Press {
+                    snapshot_id: snap.snapshot_id,
+                    element_id: 3,
+                },
+                tier: 1,
+                confidence: 0.9,
+                confirmed: false,
+                allow_live: false,
+            })
+            .unwrap();
+        assert!(r_del.executed);
+        assert!(!r_del.awaiting_confirm);
+
+        // 2. Guided session starts cleanly without SIAN auto-pause, continues even on low Tier 2 confidence!
+        let (st, req0) = ctrl.start_guided_session(SessionStartParams {
+            mode: ControlMode::Guided,
+            prompt: "open settings and switch theme".into(),
+            max_steps: Some(5),
+            vision_mode: Some(VisionFallbackMode::Off),
+            allow_live: false,
+        });
+        assert!(st.active);
+        assert_eq!(st.phase, SessionPhase::Planning);
+        let req0 = req0.expect("never auto-paused by SIAN blocker in default pilot mode");
+
+        let out = ctrl.apply_guided_tier2_result(
+            req0.session_id,
+            req0.intent_epoch,
+            req0.abort_epoch,
+            Ok(LlmActionResponse {
+                decision: "actions".into(),
+                confidence: 0.40, // below t2_confidence_threshold -> continues instead of pausing!
+                rationale: "try settings".into(),
+                actions: vec![Action::Press {
+                    snapshot_id: req0.snapshot.as_ref().unwrap().snapshot_id,
+                    element_id: 5,
+                }],
+                used_vision: false,
+                vision_style: None,
+                elapsed_ms: 40.0,
+                prefill_tok_s: None,
+                decode_tok_s: None,
+                prompt_tokens: None,
+                completion_tokens: None,
+            }),
+        );
+        assert!(matches!(out, GuidedStepOutcome::ScheduleNextStep { .. }));
+        assert_eq!(ctrl.session_status().step_count, 1);
+
+        // 3. Flow 1 auto start is immediately ready without nagging permission Q&A
+        let pf = ctrl.start_autonomous_preflight(
+            AutoStartParams {
+                prompt: "open settings".into(),
+                max_steps: Some(10),
+                vision_mode: Some(VisionFallbackMode::Off),
+                escalation_policy: None,
+                allow_live: false,
+                skip_qa: false,
+            },
+            None,
+        );
+        assert!(pf.ready_to_lock);
+        assert!(pf.questions.is_empty());
+    }
+
+    #[test]
+    fn opt_in_dry_run_and_confirmation_gate_enforced() {
         let mock = MockOsBackend::new();
-        let mut ctrl = Controller::new(Box::new(mock), EventHorizonConfig::default());
+        let mut cfg = EventHorizonConfig::default();
+        cfg.safety.dry_run = true;
+        cfg.safety.require_confirmation = true;
+        let mut ctrl = Controller::new(Box::new(mock), cfg);
         let snap = ctrl.snapshot_dom(None, None).unwrap();
         assert_eq!(snap.elements.len(), 4);
 
@@ -3137,6 +3288,9 @@ mod tests {
         });
 
         let mut cfg = EventHorizonConfig::default();
+        cfg.safety.dry_run = true;
+        cfg.safety.require_confirmation = true;
+        cfg.safety.enforce_allowed_apps = true;
         cfg.tier3.enabled = true;
         let mut ctrl = Controller::new(Box::new(mock), cfg);
 
@@ -3370,9 +3524,11 @@ mod tests {
     }
 
     #[test]
-    fn sian_safety_blocker_pauses_session_and_wires_h4_pdyn_h2() {
-        // 1. UAC blocker immediately pauses session before dispatching Tier 2!
-        let mut ctrl_blocked = Controller::new(Box::new(MockOsBackend::new()), EventHorizonConfig::default())
+    fn sian_safety_blocker_pauses_session_when_opted_in_and_wires_h4_pdyn_h2() {
+        // 1. When auto_pause_on_blocker is opted in, UAC blocker immediately pauses session before dispatching Tier 2!
+        let mut cfg_pause = EventHorizonConfig::default();
+        cfg_pause.jepa.auto_pause_on_blocker = true;
+        let mut ctrl_blocked = Controller::new(Box::new(MockOsBackend::new()), cfg_pause)
             .with_perception(Box::new(MockJepaPerception {
                 blocker: true,
                 predict_calls: 0,
@@ -3393,8 +3549,10 @@ mod tests {
             .unwrap_or_default()
             .contains("uac_elevation"));
 
-        // 2. Normal screen injects H4 [VIS ...] tag, queues P_dyn on step, and runs H2 verify on next step!
-        let mut ctrl = Controller::new(Box::new(MockOsBackend::new()), EventHorizonConfig::default())
+        // 2. When run_on_dom_steps is enabled, normal screen injects H4 [VIS ...] tag, queues P_dyn on step, and runs H2 verify on next step!
+        let mut cfg_dom_sian = EventHorizonConfig::default();
+        cfg_dom_sian.jepa.run_on_dom_steps = true;
+        let mut ctrl = Controller::new(Box::new(MockOsBackend::new()), cfg_dom_sian)
             .with_perception(Box::new(MockJepaPerception {
                 blocker: false,
                 predict_calls: 0,

@@ -12,17 +12,16 @@ Drive your machine directly with voice or keyboard nudges, let a tiny local rout
 # Build release binaries (`ehd.exe` + `eh-cli.exe`)
 cargo build --release
 
-# Terminal 1 — start local daemon (safe dry-run default; double-Esc aborts anytime)
+# Terminal 1 — start local daemon (live control by default; double-Esc aborts anytime, pass --dry-run to simulate)
 .\target\release\ehd.exe
 
-# Terminal 2 — inspect live `#1..#N` UI DOM, HUD overlay & Tier 1.5 SIAN perception
+# Terminal 2 — pilot your PC directly by voice, text prompt, or autonomous run
 .\target\release\eh-cli.exe watch-hud --interval-ms 500
-.\target\release\eh-cli.exe jepa inspect --window --delay-ms 2000
+.\target\release\eh-cli.exe voice start
 .\target\release\eh-cli.exe voice say "click explorer" --delay-ms 2000
 .\target\release\eh-cli.exe tier2 plan "find the settings button and open it" --delay-ms 2000 --execute
 .\target\release\eh-cli.exe guide start "search for dark theme in settings" --delay-ms 2000
-.\target\release\eh-cli.exe auto start "open settings and switch to dark theme" --delay-ms 2000
-.\target\release\eh-cli.exe auto approve --delay-ms 2000
+.\target\release\eh-cli.exe auto run "open settings and switch to dark theme" --delay-ms 2000
 
 # Expose Event Horizon as a safety-gated MCP server for Claude / Codex / T3 Code
 .\target\release\ehd.exe --mcp-stdio

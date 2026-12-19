@@ -324,6 +324,18 @@ enum Command {
 
 #[derive(Debug, Subcommand)]
 enum AutoCmd {
+    /// Launch an autonomous end-to-end task immediately (no Q&A, no permission stops).
+    Run {
+        prompt: String,
+        #[arg(long)]
+        max_steps: Option<u32>,
+        #[arg(long, value_enum)]
+        vision: Option<CliVisionMode>,
+        #[arg(long, value_enum)]
+        escalation: Option<CliEscalation>,
+        #[arg(long, default_value_t = 0)]
+        delay_ms: u64,
+    },
     /// Start Flow 1 PreflightQA for an autonomous end-to-end task.
     Start {
         prompt: String,
@@ -588,9 +600,9 @@ enum OverlayCmd {
     Clear,
     /// Show HUD overlay status and capture-exclusion flag.
     Status,
-    /// Render a sample `#1..#4` + dry-run callout HUD preview on screen.
+    /// Preview the 60 FPS Skydive/Freefall floating agent cursor swooping across 3 targets with click ripples.
     Demo,
-    /// Toggle automatic `#N` element badges (`on` or `off`).
+    /// Toggle optional debug `#N` element box overlay (`on` or `off`; off by default).
     Badges { state: String },
     /// Toggle 16x9 SIAN dirty-tile overlay rendering on `capture` (`on` or `off`).
     Tiles { state: String },
@@ -807,6 +819,45 @@ async fn main() {
             println!("Available Audio Input Microphones ({}):", devs.len());
             for (i, d) in devs.iter().enumerate() {
                 println!("  [{}] {}", i + 1, d);
+            }
+        }
+        return;
+    }
+
+    if let Command::Auto {
+        action:
+            AutoCmd::Run {
+                prompt,
+                max_steps,
+                vision,
+                escalation: _,
+                delay_ms,
+            },
+    } = &cli.cmd
+    {
+        if *delay_ms > 0 {
+            tokio::time::sleep(Duration::from_millis(*delay_ms)).await;
+        }
+        // Single-RPC autonomous start (zero PreflightQA round-trip, zero duplicate DOM snapshot!)
+        let start_params = serde_json::to_value(SessionStartParams {
+            mode: ControlMode::Autonomous,
+            prompt: prompt.clone(),
+            max_steps: *max_steps,
+            vision_mode: vision.map(Into::into),
+            allow_live: true,
+        })
+        .unwrap();
+        match rpc_call(&pipe_name, methods::SESSION_START, start_params).await {
+            Ok(result) => {
+                if cli.json {
+                    println!("{}", serde_json::to_string_pretty(&result).unwrap());
+                } else if let Ok(st) = serde_json::from_value::<SessionStatusResponse>(result) {
+                    print_session_status(&st);
+                }
+            }
+            Err(e) => {
+                eprintln!("Error: {e}");
+                std::process::exit(1);
             }
         }
         return;
@@ -1215,6 +1266,7 @@ async fn main() {
             ),
         },
         Command::Auto { action } => match action {
+            AutoCmd::Run { .. } => unreachable!(),
             AutoCmd::Start {
                 prompt,
                 max_steps,
@@ -1847,6 +1899,7 @@ async fn main() {
         },
 
         Command::Auto { action } => match action {
+            AutoCmd::Run { .. } => {}
             AutoCmd::Approve { .. } => {
                 if let Some(pf_val) = result.get("preflight") {
                     if let Ok(pf) = serde_json::from_value::<PreflightStatusResponse>(pf_val.clone()) {

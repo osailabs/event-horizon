@@ -92,6 +92,43 @@ pub fn tier2_response_format() -> Value {
     })
 }
 
+/// Static Tier 2 system prompt kept bit-identical between startup KV warmup and live turns
+/// so `llama-server` (`cache_prompt: true`, `id_slot: 0`) always hits 100% GPU KV prefix cache.
+pub const TIER2_SYSTEM_PROMPT: &str = concat!(
+    "You are Event Horizon Tier 2, an ultra-fast desktop control planner. Reply with ONE JSON object ONLY (no markdown).\n",
+    "Format: {\"decision\":\"actions\"|\"complete\"|\"ask_user\"|\"escalate\",\"confidence\":0.0-1.0,\"rationale\":\"<=6 words\",\"actions\":[...],\"summary\":\"(if complete)\"}\n",
+    "Action kinds: {\"kind\":\"press\",\"elementId\":N} | {\"kind\":\"set_value\",\"elementId\":N,\"text\":\"...\",\"submit\":true} | ",
+    "{\"kind\":\"pointer_click\",\"x\":X,\"y\":Y,\"button\":\"left\",\"count\":1} | {\"kind\":\"scroll\",\"dx\":0,\"dy\":3} | ",
+    "{\"kind\":\"key_chord\",\"keys\":[\"ctrl\",\"l\"]} | {\"kind\":\"type_text\",\"text\":\"...\"} | {\"kind\":\"wait\",\"ms\":300}\n",
+    "Rules:\n",
+    "1. Prefer `press` or `set_value` with `#N` (`elementId`) from UI whenever listed; never invent IDs.\n",
+    "2. Use `pointer_click` ONLY if `dom_opaque=true` or target is visible in the screenshot but absent from UI.\n",
+    "3. Emit 1-3 concrete next steps in one turn when deterministic (max 5). Keep `rationale` <= 6 words.\n",
+    "4. Obey CONSTRAINTS and never undo RECENT USER STEERING.\n",
+    "5. Use decision=\"actions\" whenever ANY step remains. Use decision=\"complete\" (actions=[]) ONLY once the goal is ALREADY done on screen."
+);
+
+/// Tiny 1-token warmup request sent right after `llama-server` boots to pre-fill the static
+/// `TIER2_SYSTEM_PROMPT` into slot 0's GPU KV cache and warm CUDA graphs before TTFA.
+pub fn build_warmup_request_body(reasoning_budget: i32) -> Value {
+    let enable_thinking = reasoning_budget != 0;
+    json!({
+        "messages": [
+            { "role": "system", "content": TIER2_SYSTEM_PROMPT },
+            { "role": "user", "content": "GOAL: warmup\nOutput JSON." }
+        ],
+        "stream": true,
+        "cache_prompt": true,
+        "id_slot": 0,
+        "temperature": 0.0,
+        "max_tokens": 1,
+        "chat_template_kwargs": {
+            "enable_thinking": enable_thinking
+        },
+        "response_format": { "type": "json_object" }
+    })
+}
+
 /// Build the OpenAI-compatible `/v1/chat/completions` JSON request body for `llama-server`.
 pub fn build_chat_request_body(
     req: &LlmActionRequest,
@@ -99,20 +136,6 @@ pub fn build_chat_request_body(
     reasoning_budget: i32,
     max_tokens: u32,
 ) -> Value {
-    let system_prompt = concat!(
-        "You are Event Horizon Tier 2, a fast, exact local desktop control planner.\n",
-        "Return ONLY valid JSON matching the schema. Keep rationale under 15 words.\n",
-        "Rules:\n",
-        "1. Prefer semantic `press` ({kind:'press',elementId}) or `set_value` ({kind:'set_value',elementId,text,submit:true/false}) using `#N` (`elementId`) from the live UI DOM whenever the target exists in the DOM.\n",
-        "2. Use `pointer_click` ONLY when `dom_opaque` is true or the target is visible in the screenshot but absent from the DOM.\n",
-        "3. Emit 1 to 3 concrete next steps (max 5). Never invent elementIds that are not listed.\n",
-        "4. Respect all user LIVE CONSTRAINTS and RECENT STEERING CORRECTIONS strictly—never undo a user correction.\n",
-        "5. CRITICAL: Return decision=\"actions\" whenever ANY action still needs to be executed right now! Return decision=\"complete\" ONLY if the goal was ALREADY completed in RECENT STEPS & STEERING and zero further actions are needed (actions=[]).\n",
-        "6. If critical user input is missing, return decision=\"ask_user\" with a concise question (actions=[]).\n",
-        "7. If the task requires external APIs, sending email, or multi-file coding beyond local GUI actions, return decision=\"escalate\" with escalateReason (actions=[]).\n",
-        "8. Never guess passwords or interact with redacted [SENSITIVE] regions without asking."
-    );
-
     let user_text = format_user_context(req, vision);
 
     let user_content = if let Some(img) = vision {
@@ -139,11 +162,13 @@ pub fn build_chat_request_body(
 
     json!({
         "messages": [
-            { "role": "system", "content": system_prompt },
+            { "role": "system", "content": TIER2_SYSTEM_PROMPT },
             { "role": "user", "content": user_content }
         ],
         "stream": true,
         "stream_options": { "include_usage": true },
+        "cache_prompt": true,
+        "id_slot": 0,
         "temperature": temp,
         "top_p": top_p,
         "top_k": 20,
@@ -153,26 +178,20 @@ pub fn build_chat_request_body(
         "chat_template_kwargs": {
             "enable_thinking": enable_thinking
         },
-        "response_format": tier2_response_format()
+        "response_format": { "type": "json_object" }
     })
 }
 
 fn format_user_context(req: &LlmActionRequest, vision: Option<&PreparedVisionImage>) -> String {
-    let mut s = String::with_capacity(2048);
+    let mut s = String::with_capacity(1536);
+
+    // 1. Static / goal prefix FIRST for deep llama.cpp LCP KV-cache reuse across steps
     s.push_str("GOAL: ");
     s.push_str(req.goal.trim());
     s.push('\n');
 
-    if let Some(utt) = &req.utterance {
-        if !utt.trim().is_empty() && utt.trim() != req.goal.trim() {
-            s.push_str("LATEST USER UTTERANCE: ");
-            s.push_str(utt.trim());
-            s.push('\n');
-        }
-    }
-
     if !req.constraints.is_empty() {
-        s.push_str("LIVE CONSTRAINTS (MUST OBEY):\n");
+        s.push_str("CONSTRAINTS:\n");
         for c in &req.constraints {
             s.push_str("- ");
             s.push_str(c);
@@ -180,32 +199,20 @@ fn format_user_context(req: &LlmActionRequest, vision: Option<&PreparedVisionIma
         }
     }
 
-    if !req.history.is_empty() {
-        s.push_str("RECENT STEPS & STEERING:\n");
-        for h in req.history.iter().rev().take(8).rev() {
-            s.push_str("- ");
-            s.push_str(h);
-            s.push('\n');
-        }
-    }
-
+    // 2. Compact active window + UI elements (omit pixel bounds in DOM-only mode to save ~1,000+ prefill tokens!)
+    let include_bounds = vision.is_some();
     if let Some(snap) = &req.snapshot {
         s.push_str(&format!(
-            "ACTIVE WINDOW: app='{}' title='{}' bounds=({},{},{}x{}) snapshotId={} dom_opaque={}\n",
+            "WINDOW: app='{}' title='{}' opaque={}\n",
             snap.window.app,
-            snap.window.title,
-            snap.window.bounds.x,
-            snap.window.bounds.y,
-            snap.window.bounds.w,
-            snap.window.bounds.h,
-            snap.snapshot_id,
+            snap.window.title.chars().take(60).collect::<String>(),
             snap.dom_opaque
         ));
         if snap.elements.is_empty() {
-            s.push_str("UI ELEMENTS: (none exposed by accessibility tree)\n");
+            s.push_str("UI: (none)\n");
         } else {
-            s.push_str("UI ELEMENTS (#id role 'name' [flags]):\n");
-            for el in snap.elements.iter().take(80) {
+            s.push_str("UI:\n");
+            for el in snap.elements.iter().take(64) {
                 let mut flags = Vec::new();
                 if el.focused {
                     flags.push("focused");
@@ -221,40 +228,62 @@ fn format_user_context(req: &LlmActionRequest, vision: Option<&PreparedVisionIma
                 } else {
                     format!(" [{}]", flags.join(","))
                 };
-                let label = if el.sensitive {
-                    "<SENSITIVE_FIELD>".to_string()
+                let label: String = if el.sensitive {
+                    "<SENSITIVE>".to_string()
                 } else {
-                    el.name.chars().take(60).collect()
+                    el.name.chars().take(44).collect()
                 };
-                s.push_str(&format!(
-                    "  #{} {} '{}' ({},{} {}x{}){}\n",
-                    el.id, el.role, label, el.bounds.x, el.bounds.y, el.bounds.w, el.bounds.h, flag_str
-                ));
+                if include_bounds {
+                    s.push_str(&format!(
+                        "#{} {} '{}' ({},{} {}x{}){}\n",
+                        el.id, el.role, label, el.bounds.x, el.bounds.y, el.bounds.w, el.bounds.h, flag_str
+                    ));
+                } else {
+                    s.push_str(&format!("#{} {} '{}'{}", el.id, el.role, label, flag_str));
+                    s.push('\n');
+                }
             }
         }
     } else {
-        s.push_str("ACTIVE WINDOW: (no DOM snapshot available)\n");
+        s.push_str("WINDOW: (no DOM)\n");
     }
 
     if let Some(img) = vision {
         s.push_str(&format!(
-            "VISION SCREENSHOT ATTACHED: style={} size={}x{}px (redacted_sensitive={}). ",
+            "VISION: style={} {}x{}px. ",
             img.style.as_str(),
             img.encoded_w,
             img.encoded_h,
-            img.redacted_regions
         ));
         if img.style == crate::som::VisionImageStyle::SetOfMark {
             s.push_str(&format!(
-                "Set-of-Mark #N tags and/or yellow X/Y pixel reference lines are drawn on the image. For `pointer_click`, return (x, y) in screenshot pixel coordinates 0..{} by 0..{}.\n",
+                "For `pointer_click`, use screenshot pixels 0..{} by 0..{}.\n",
                 img.encoded_w, img.encoded_h
             ));
         } else {
-            s.push_str("For `pointer_click`, return normalized coordinates (x, y) in 0..1000 by 0..1000 (top-left=0,0; center=500,500; bottom-right=1000,1000).\n");
+            s.push_str("For `pointer_click`, use normalized coords 0..1000 by 0..1000.\n");
         }
     }
 
-    s.push_str("Output the JSON decision now.");
+    // 3. Dynamic per-step history / utterance LAST so earlier DOM KV prefix stays cached!
+    if !req.history.is_empty() {
+        s.push_str("RECENT:\n");
+        for h in req.history.iter().rev().take(6).rev() {
+            s.push_str("- ");
+            s.push_str(&h.chars().take(120).collect::<String>());
+            s.push('\n');
+        }
+    }
+
+    if let Some(utt) = &req.utterance {
+        if !utt.trim().is_empty() && utt.trim() != req.goal.trim() {
+            s.push_str("STEER: ");
+            s.push_str(utt.trim());
+            s.push('\n');
+        }
+    }
+
+    s.push_str("JSON:");
     s
 }
 

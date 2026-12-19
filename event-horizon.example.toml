@@ -2,18 +2,22 @@
 # Copy to event-horizon.toml and hot-reload via `eh-cli config-reload`.
 
 [safety]
-# Fresh installs default to dry-run until explicitly switched to live mode.
-dry_run = true
-# Double-Esc kill switch detection window (ms).
+# Live control by default (no dry-run or permission popups). Set true to preview actions on HUD only.
+dry_run = false
+# Set true to pause for explicit confirmation on Sensitive/Irreversible actions (default: false = uninterrupted piloting).
+require_confirmation = false
+# Set true to auto-pause Flow 1 if focus leaves TaskSpec.allowed_apps (default: false = cross-app piloting).
+enforce_allowed_apps = false
+# Double-Esc kill switch detection window (ms) — always active to halt immediately.
 kill_switch_window_ms = 400
-# Maximum steps per autonomous task before pausing.
-max_steps_per_task = 40
-# Consecutive identical frame+DOM states before halting/escalating.
-same_state_loop_limit = 3
+# Maximum steps per autonomous/guided task.
+max_steps_per_task = 60
+# Consecutive identical frame+DOM states before auto-pausing (0 = never auto-pause; injects retry hint instead).
+same_state_loop_limit = 0
 # Pre-execution staleness tolerance for element center drift (physical px).
 staleness_tolerance_px = 8
-# Apps excluded from capture, DOM export, and telemetry.
-excluded_apps = ["1Password", "KeePass", "Bitwarden"]
+# Optional app process names excluded from DOM/capture (empty by default).
+excluded_apps = []
 
 [os]
 # Per-call accessibility tree walk budget (ms).
@@ -35,7 +39,8 @@ feedback_mode = "hud_minimal"
 
 [overlay]
 enabled = true
-show_badges = true
+# Clean Skydive/Freefall floating agent cursor by default; set show_badges = true only for #N box debugging.
+show_badges = false
 show_dirty_tiles = false
 highlight_ttl_ms = 1800
 max_badges = 80
@@ -58,8 +63,10 @@ exit_depth = 4
 threads = 4
 flag_threshold = 0.50
 blocker_threshold = 0.65
-# Automatically pause Flow 1/2 autonomous runs when SIAN detects UAC, CAPTCHA/MFA, or login blockers.
-auto_pause_on_blocker = true
+# Optional: auto-pause Flow 1/2 runs when SIAN flags UAC/CAPTCHA/login (default: false = advisory [VIS] tag only).
+auto_pause_on_blocker = false
+# Run SIAN BitBlt + H1/H2 on DOM-rich Tier 2 steps even when vision isn't needed (default: false for lowest latency).
+run_on_dom_steps = false
 
 [tier2]
 # Tier 2 local gap-filler & vision fallback (Ternary Bonsai 2.5 27B via PrismML llama-server).
@@ -82,8 +89,8 @@ vision_mode = "auto"
 opaque_use_som = true
 # Automatically escalate low-confidence Tier 1 voice commands to Tier 2.
 auto_escalate_voice = true
-# Keep VRAM at 0 MB until the first Tier 2 / Guided Session call (or `eh-cli tier2 start`).
-lazy_start = true
+# Pre-warm Bonsai 2.5 in the background on `ehd` boot for sub-second TTFA (set true to keep idle VRAM = 0 MB until first call).
+lazy_start = false
 request_timeout_ms = 45000
 
 [privacy]

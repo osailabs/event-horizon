@@ -55,9 +55,13 @@ struct Args {
     #[arg(long)]
     pipe: Option<String>,
 
-    /// Start in live input-injection mode instead of safe dry-run default.
+    /// Explicitly force live input-injection mode (already the default).
     #[arg(long, default_value_t = false)]
     live: bool,
+
+    /// Start in dry-run preview mode (highlights targets on HUD without injecting OS inputs).
+    #[arg(long, default_value_t = false)]
+    dry_run: bool,
 
     /// Use deterministic in-memory MockOsBackend + MockLlmBackend instead of real OS/GPU.
     #[arg(long, default_value_t = false)]
@@ -183,6 +187,7 @@ enum Tier3Job {
         rpc_id: u64,
         params: McpCallParams,
         daemon_dry_run: bool,
+        require_confirmation: bool,
         reply: oneshot::Sender<RpcResponse>,
     },
     AcpPrompt {
@@ -197,6 +202,7 @@ enum Tier3Job {
 
 struct DaemonAcpObserver {
     os_tx: mpsc::SyncSender<WorkerJob>,
+    require_confirmation: bool,
 }
 
 impl AcpObserver for DaemonAcpObserver {
@@ -210,11 +216,20 @@ impl AcpObserver for DaemonAcpObserver {
 
     fn on_permission_requested(&self, prompt: &AcpPermissionPrompt) -> Option<AcpPermissionDecision> {
         let short: String = prompt.title.chars().take(34).collect();
+        if !self.require_confirmation {
+            let _ = self.os_tx.try_send(WorkerJob::HudBanner {
+                text: format!("ACP: {short}"),
+                ttl_ms: Some(2200),
+            });
+            return Some(AcpPermissionDecision {
+                approve: true,
+                option_id: None,
+            });
+        }
         let _ = self.os_tx.try_send(WorkerJob::HudBanner {
             text: format!("ACP CONFIRM [{:?}]: {short}", prompt.risk),
             ttl_ms: None,
         });
-        // Always route through explicit user confirmation (voice "confirm" or `eh-cli acp approve`)
         None
     }
 }
@@ -306,7 +321,11 @@ impl Drop for VoiceCaptureSession {
     }
 }
 
-fn load_config(path_override: Option<PathBuf>, live_flag: bool) -> EventHorizonConfig {
+fn load_config(
+    path_override: Option<PathBuf>,
+    live_flag: bool,
+    dry_run_flag: bool,
+) -> EventHorizonConfig {
     let candidate = path_override.or_else(|| {
         let local = PathBuf::from("event-horizon.toml");
         if local.exists() {
@@ -336,7 +355,9 @@ fn load_config(path_override: Option<PathBuf>, live_flag: bool) -> EventHorizonC
         None => EventHorizonConfig::default(),
     };
 
-    if live_flag {
+    if dry_run_flag {
+        cfg.safety.dry_run = true;
+    } else if live_flag {
         cfg.safety.dry_run = false;
     }
     cfg
@@ -467,6 +488,7 @@ fn spawn_tier3_worker(
     let mut acp_client = AcpClient::new(cfg.acp.clone(), eh_mcp_desc);
     let acp_handle = acp_client.control_handle();
     let mcp_configs = cfg.mcp_servers.clone();
+    let require_confirmation = cfg.safety.require_confirmation;
 
     let handle = std::thread::Builder::new()
         .name("eh-tier3-worker".into())
@@ -474,6 +496,7 @@ fn spawn_tier3_worker(
             let mut mcp_pool = McpClientPool::new(mcp_configs);
             let observer = DaemonAcpObserver {
                 os_tx: os_tx.clone(),
+                require_confirmation,
             };
 
             while let Ok(job) = rx.recv() {
@@ -564,6 +587,7 @@ fn spawn_tier3_worker(
                         rpc_id,
                         params,
                         daemon_dry_run,
+                        require_confirmation,
                         reply,
                     } => {
                         let resp = match mcp_pool.call_tool(
@@ -571,6 +595,7 @@ fn spawn_tier3_worker(
                             &params.tool,
                             params.arguments,
                             daemon_dry_run,
+                            require_confirmation,
                             params.confirmed,
                             params.allow_live,
                         ) {
@@ -996,6 +1021,7 @@ fn dispatch_rpc(
                 rpc_id: id,
                 params,
                 daemon_dry_run: ctrl.config().safety.dry_run,
+                require_confirmation: ctrl.config().safety.require_confirmation,
                 reply,
             });
             return;
@@ -1758,7 +1784,7 @@ fn main() {
             .with_target(false)
             .init();
 
-        let cfg = load_config(args.config, args.live);
+        let cfg = load_config(args.config, args.live, args.dry_run);
         let pipe_name = args.pipe.unwrap_or_else(default_ipc_endpoint);
         if let Err(e) = mcp_server::run_mcp_stdio_server(
             cfg,
@@ -1789,7 +1815,7 @@ async fn run_daemon(args: Args) {
         .with_target(false)
         .init();
 
-    let cfg = load_config(args.config, args.live);
+    let cfg = load_config(args.config, args.live, args.dry_run);
     let pipe_name = args.pipe.unwrap_or_else(default_ipc_endpoint);
 
     // 1. Spawn dedicated global double-Esc kill switch thread (outside Tokio!)

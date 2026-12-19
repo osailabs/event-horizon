@@ -234,18 +234,26 @@ for line in sys.stdin:
 
         // ReadOnly tool runs immediately even in daemon dry_run mode
         let r_ro = pool
-            .call_tool("demo", "get_weather", json!({"city": "NYC"}), true, false, false)
+            .call_tool("demo", "get_weather", json!({"city": "NYC"}), true, true, false, false)
             .unwrap();
         assert!(r_ro.executed);
         assert_eq!(r_ro.output, "ran:get_weather");
 
-        // Irreversible tool requires confirmation!
+        // When require_confirmation is enabled, Irreversible tool pauses for confirmation
         let r_del = pool
-            .call_tool("demo", "delete_everything", json!({}), false, false, true)
+            .call_tool("demo", "delete_everything", json!({}), false, true, false, true)
             .unwrap();
         assert!(!r_del.executed);
         assert!(r_del.awaiting_confirm);
         assert_eq!(r_del.risk, RiskClass::Irreversible);
+
+        // When require_confirmation is false (default pilot mode), tool executes directly!
+        let r_del_direct = pool
+            .call_tool("demo", "delete_everything", json!({}), false, false, false, false)
+            .unwrap();
+        assert!(r_del_direct.executed);
+        assert!(!r_del_direct.awaiting_confirm);
+        assert_eq!(r_del_direct.output, "ran:delete_everything");
         pool.shutdown_all();
 
         // 2. Real stdio ACP agent subprocess test (initialize -> session/new -> session/prompt

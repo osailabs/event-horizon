@@ -427,9 +427,15 @@ impl Default for EventHorizonConfig {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(default)]
 pub struct SafetyConfig {
+    /// When true, simulate actions on HUD without emitting OS input events (default: false = live control).
     pub dry_run: bool,
+    /// When true, pause for explicit user confirmation on Sensitive/Irreversible actions (default: false = no permission stops).
+    pub require_confirmation: bool,
+    /// When true, auto-pause Flow 1 runs if focus leaves `TaskSpec.allowed_apps` (default: false = free cross-app piloting).
+    pub enforce_allowed_apps: bool,
     pub kill_switch_window_ms: u64,
     pub max_steps_per_task: u32,
+    /// Consecutive identical frame+DOM states before auto-pausing (`0` = never auto-pause; inject retry hint instead).
     pub same_state_loop_limit: u32,
     pub staleness_tolerance_px: i32,
     pub excluded_apps: Vec<String>,
@@ -438,16 +444,14 @@ pub struct SafetyConfig {
 impl Default for SafetyConfig {
     fn default() -> Self {
         Self {
-            dry_run: true,
+            dry_run: false,
+            require_confirmation: false,
+            enforce_allowed_apps: false,
             kill_switch_window_ms: 400,
-            max_steps_per_task: 40,
-            same_state_loop_limit: 3,
+            max_steps_per_task: 60,
+            same_state_loop_limit: 0,
             staleness_tolerance_px: 8,
-            excluded_apps: vec![
-                "1Password".into(),
-                "KeePass".into(),
-                "Bitwarden".into(),
-            ],
+            excluded_apps: Vec::new(),
         }
     }
 }
@@ -519,7 +523,7 @@ impl Default for OverlayConfig {
     fn default() -> Self {
         Self {
             enabled: true,
-            show_badges: true,
+            show_badges: false,
             show_dirty_tiles: false,
             highlight_ttl_ms: 1800,
             max_badges: 80,
@@ -576,6 +580,8 @@ pub struct JepaConfig {
     pub blocker_threshold: f32,
     /// Automatically pause Flow 1/2 sessions when SIAN detects a safety blocker.
     pub auto_pause_on_blocker: bool,
+    /// Run SIAN screen capture & H1/H2 classification on DOM-rich Tier 2 steps even when vision isn't needed (default: false for minimum TTFA).
+    pub run_on_dom_steps: bool,
 }
 
 impl Default for JepaConfig {
@@ -587,7 +593,8 @@ impl Default for JepaConfig {
             threads: 4,
             flag_threshold: 0.50,
             blocker_threshold: 0.65,
-            auto_pause_on_blocker: true,
+            auto_pause_on_blocker: false,
+            run_on_dom_steps: false,
         }
     }
 }
@@ -655,7 +662,7 @@ impl Default for Tier2Config {
             vision_mode: VisionFallbackMode::Auto,
             opaque_use_som: true,
             auto_escalate_voice: true,
-            lazy_start: true,
+            lazy_start: false,
             request_timeout_ms: 45_000,
         }
     }

@@ -1,7 +1,10 @@
-//! Native Win32 transparent, click-through, capture-excluded HUD layered window.
+//! Native Win32 transparent, click-through, capture-excluded 60 FPS Agent Cursor layered window.
 //!
-//! Runs on a dedicated `eh-overlay-ui` OS thread with its own message pump so HUD repaints
-//! never block Tokio IPC or the COM/UIA worker thread.
+//! Runs on a dedicated `eh-overlay-ui` OS thread with its own message pump:
+//! - In default Skydive/Freefall cursor mode (`!show_badges && !show_dirty_tiles`), allocates only
+//!   a tiny compact DIB around the cursor + trail + click ripple (~0.2-0.5 MB) and animates smoothly
+//!   at 60 FPS (~0.2% CPU), dropping to 0% CPU and 0 MB DIB automatically when hidden/idle.
+//! - Uses `WDA_EXCLUDEFROMCAPTURE` so screen capture, SIAN, and Bonsai vision never see the cursor.
 
 use std::cell::RefCell;
 use std::ffi::c_void;
@@ -32,12 +35,14 @@ use windows::Win32::UI::WindowsAndMessaging::{
     WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_EX_TRANSPARENT, WS_POPUP,
 };
 
-use crate::canvas::HudCanvas;
+use crate::canvas::{cursor_scene_bounds, HudCanvas};
 use crate::{OverlaySharedState, OverlaySink};
 
 const WM_APP_REFRESH: u32 = WM_APP + 1;
 const WM_APP_SHUTDOWN: u32 = WM_APP + 2;
 const TIMER_EXPIRE_ID: usize = 1;
+const TIMER_ANIM_ID: usize = 2;
+const ANIM_INTERVAL_MS: u32 = 16; // ~60 FPS smooth cursor flight & float
 
 struct CachedDib {
     width: i32,
@@ -118,6 +123,8 @@ struct ThreadRenderer {
     shared: Arc<Mutex<OverlaySharedState>>,
     canvas: Option<HudCanvas>,
     dib: Option<CachedDib>,
+    anim_timer_active: bool,
+    shown: bool,
 }
 
 thread_local! {
@@ -159,6 +166,20 @@ fn target_monitor_rect(anchor: Option<Rect>) -> Rect {
     }
 }
 
+/// Round compact cursor viewport size up to 64px buckets so hover/float never reallocates the DIB.
+fn quantize_viewport(bounds: Rect, mon: Rect) -> Rect {
+    let qw = (((bounds.w + 63) / 64) * 64).clamp(192, mon.w);
+    let qh = (((bounds.h + 63) / 64) * 64).clamp(160, mon.h);
+    let qx = bounds.x.min(mon.x + mon.w - qw).max(mon.x);
+    let qy = bounds.y.min(mon.y + mon.h - qh).max(mon.y);
+    Rect {
+        x: qx,
+        y: qy,
+        w: qw,
+        h: qh,
+    }
+}
+
 unsafe fn repaint_overlay(hwnd: HWND) {
     RENDERER.with(|cell| {
         let mut guard = cell.borrow_mut();
@@ -166,7 +187,7 @@ unsafe fn repaint_overlay(hwnd: HWND) {
             return;
         };
 
-        let (render_opt, next_expiry_ms) = {
+        let (render_opt, next_expiry_ms, cursor_active) = {
             let mut st = match renderer.shared.lock() {
                 Ok(g) => g,
                 Err(_) => return,
@@ -174,55 +195,92 @@ unsafe fn repaint_overlay(hwnd: HWND) {
             st.prune_expired();
             let expiry = st.next_expiry_ms();
             let input = st.build_render_input();
+            let c_active = st.cursor.active && st.config.enabled;
             if input.is_none() {
                 st.visible = false;
                 st.drawn_badges = 0;
             }
-            (input, expiry)
+            (input, expiry, c_active)
         };
 
-        // Schedule or cancel auto-expire timer for transient highlights / abort flashes
+        // Start/stop 60 FPS animation timer ONLY while agent cursor is alive (0% CPU when idle!)
+        if cursor_active && !renderer.anim_timer_active {
+            let _ = SetTimer(hwnd, TIMER_ANIM_ID, ANIM_INTERVAL_MS, None);
+            renderer.anim_timer_active = true;
+        } else if !cursor_active && renderer.anim_timer_active {
+            let _ = KillTimer(hwnd, TIMER_ANIM_ID);
+            renderer.anim_timer_active = false;
+        }
+
+        // Schedule auto-expire timer only when static debug overlays need expiry without 60 FPS ticking
         let _ = KillTimer(hwnd, TIMER_EXPIRE_ID);
-        if let Some(ms) = next_expiry_ms {
-            let _ = SetTimer(hwnd, TIMER_EXPIRE_ID, ms.clamp(40, 60_000) as u32, None);
+        if !cursor_active {
+            if let Some(ms) = next_expiry_ms {
+                let _ = SetTimer(hwnd, TIMER_EXPIRE_ID, ms.clamp(40, 60_000) as u32, None);
+            }
         }
 
         let Some(input) = render_opt else {
-            let _ = ShowWindow(hwnd, SW_HIDE);
+            if renderer.shown {
+                let _ = ShowWindow(hwnd, SW_HIDE);
+                renderer.shown = false;
+            }
             // Release backing DIB when hidden so idle memory usage is 0 MB
             renderer.dib = None;
             renderer.canvas = None;
             return;
         };
 
-        // Pick monitor containing active highlight, window, or first badge
+        // Pick monitor containing active cursor, highlight, window, or first badge
         let anchor = input
-            .highlight
+            .cursor
             .as_ref()
-            .and_then(|h| h.bounds)
+            .map(|c| Rect {
+                x: c.x.round() as i32,
+                y: c.y.round() as i32,
+                w: 1,
+                h: 1,
+            })
+            .or_else(|| input.highlight.as_ref().and_then(|h| h.bounds))
             .or(input.window_bounds)
             .or_else(|| input.badges.first().map(|b| b.bounds));
         let mon = target_monitor_rect(anchor);
 
-        // Reuse or allocate canvas & DIB matching this monitor's physical dimensions
+        // In clean Agent Cursor mode (no debug boxes/tiles), render ONLY a compact tight viewport
+        // around the cursor + trail + ripples so 60 FPS costs < 0.2 ms/frame!
+        let need_fullscreen = (input.show_badges && !input.badges.is_empty()) || input.dirty_tiles.is_some();
+        let viewport = if !need_fullscreen {
+            if let Some(ref cur) = input.cursor {
+                quantize_viewport(cursor_scene_bounds(cur, mon), mon)
+            } else {
+                mon
+            }
+        } else {
+            mon
+        };
+
+        // Reuse existing canvas/DIB when dimensions match (only update origin_x/origin_y on smooth float!)
         let need_alloc = renderer
             .canvas
             .as_ref()
-            .map(|c| c.width != mon.w || c.height != mon.h || c.origin_x != mon.x || c.origin_y != mon.y)
+            .map(|c| c.width != viewport.w || c.height != viewport.h)
             .unwrap_or(true);
 
         if need_alloc {
-            renderer.canvas = Some(HudCanvas::new(mon.x, mon.y, mon.w, mon.h));
+            renderer.canvas = Some(HudCanvas::new(viewport.x, viewport.y, viewport.w, viewport.h));
+        } else if let Some(ref mut c) = renderer.canvas {
+            c.origin_x = viewport.x;
+            c.origin_y = viewport.y;
         }
 
         let need_dib = renderer
             .dib
             .as_ref()
-            .map(|d| d.width != mon.w || d.height != mon.h)
+            .map(|d| d.width != viewport.w || d.height != viewport.h)
             .unwrap_or(true);
 
         if need_dib {
-            match CachedDib::create(mon.w, mon.h) {
+            match CachedDib::create(viewport.w, viewport.h) {
                 Ok(d) => renderer.dib = Some(d),
                 Err(e) => {
                     tracing::warn!(error = %e, "HUD overlay DIB allocation failed");
@@ -235,13 +293,16 @@ unsafe fn repaint_overlay(hwnd: HWND) {
         let drawn = canvas.render_scene(&input);
 
         let dib = renderer.dib.as_ref().unwrap();
-        let byte_len = (mon.w as usize) * (mon.h as usize) * 4;
+        let byte_len = (viewport.w as usize) * (viewport.h as usize) * 4;
         std::ptr::copy_nonoverlapping(canvas.bgra.as_ptr(), dib.bits_ptr, byte_len);
 
-        let pt_dst = POINT { x: mon.x, y: mon.y };
+        let pt_dst = POINT {
+            x: viewport.x,
+            y: viewport.y,
+        };
         let size = SIZE {
-            cx: mon.w,
-            cy: mon.h,
+            cx: viewport.w,
+            cy: viewport.h,
         };
         let pt_src = POINT { x: 0, y: 0 };
         let blend = BLENDFUNCTION {
@@ -264,16 +325,19 @@ unsafe fn repaint_overlay(hwnd: HWND) {
         );
 
         if res.is_ok() {
-            let _ = ShowWindow(hwnd, SW_SHOWNOACTIVATE);
-            let _ = SetWindowPos(
-                hwnd,
-                HWND_TOPMOST,
-                0,
-                0,
-                0,
-                0,
-                SWP_NOACTIVATE | SWP_NOMOVE | SWP_NOSIZE | SWP_SHOWWINDOW,
-            );
+            if !renderer.shown {
+                let _ = ShowWindow(hwnd, SW_SHOWNOACTIVATE);
+                let _ = SetWindowPos(
+                    hwnd,
+                    HWND_TOPMOST,
+                    0,
+                    0,
+                    0,
+                    0,
+                    SWP_NOACTIVATE | SWP_NOMOVE | SWP_NOSIZE | SWP_SHOWWINDOW,
+                );
+                renderer.shown = true;
+            }
             if let Ok(mut st) = renderer.shared.lock() {
                 st.visible = true;
                 st.drawn_badges = drawn;
@@ -298,6 +362,7 @@ unsafe extern "system" fn overlay_wndproc(
         }
         WM_APP_SHUTDOWN => {
             let _ = KillTimer(hwnd, TIMER_EXPIRE_ID);
+            let _ = KillTimer(hwnd, TIMER_ANIM_ID);
             let _ = DestroyWindow(hwnd);
             LRESULT(0)
         }
@@ -309,19 +374,18 @@ unsafe extern "system" fn overlay_wndproc(
     }
 }
 
-/// Live Windows click-through HUD overlay handle backed by a dedicated OS UI thread.
+/// Live Windows click-through Agent Cursor overlay handle backed by a dedicated OS UI thread.
 pub struct Win32HudOverlay {
     hwnd_raw: usize,
     shared: Arc<Mutex<OverlaySharedState>>,
     thread: Option<thread::JoinHandle<()>>,
 }
 
-// `HWND` is only ever messaged thread-safely via `PostMessageW`.
 unsafe impl Send for Win32HudOverlay {}
 
 impl Win32HudOverlay {
     pub fn spawn(config: eh_core::OverlayConfig) -> Result<Self, String> {
-        let shared = Arc::new(Mutex::new(OverlaySharedState::new(config, "win32_layered")));
+        let shared = Arc::new(Mutex::new(OverlaySharedState::new(config, "win32_agent_cursor")));
         let shared_for_thread = Arc::clone(&shared);
         let (init_tx, init_rx) = mpsc::sync_channel::<Result<(usize, bool), String>>(1);
 
@@ -334,7 +398,7 @@ impl Win32HudOverlay {
                     .map(|m| m.into())
                     .unwrap_or_default();
 
-                let class_name: Vec<u16> = "EventHorizonHudOverlay\0".encode_utf16().collect();
+                let class_name: Vec<u16> = "EventHorizonAgentCursor\0".encode_utf16().collect();
                 let wc = WNDCLASSEXW {
                     cbSize: size_of::<WNDCLASSEXW>() as u32,
                     lpfnWndProc: Some(overlay_wndproc),
@@ -342,7 +406,6 @@ impl Win32HudOverlay {
                     lpszClassName: PCWSTR(class_name.as_ptr()),
                     ..Default::default()
                 };
-                // RegisterClassExW returns 0 if already registered in this process, which is fine
                 let _ = RegisterClassExW(&wc);
 
                 let ex_style = WS_EX_LAYERED
@@ -351,7 +414,7 @@ impl Win32HudOverlay {
                     | WS_EX_TOOLWINDOW
                     | WS_EX_NOACTIVATE;
 
-                let title: Vec<u16> = "Event Horizon HUD\0".encode_utf16().collect();
+                let title: Vec<u16> = "Event Horizon Cursor\0".encode_utf16().collect();
                 let hwnd = match CreateWindowExW(
                     ex_style,
                     PCWSTR(class_name.as_ptr()),
@@ -373,7 +436,7 @@ impl Win32HudOverlay {
                     }
                 };
 
-                // Exclude HUD from BitBlt / DXGI capture so Event Horizon & SIAN never see their own overlay!
+                // Exclude agent cursor from BitBlt / DXGI capture so Event Horizon & SIAN never see it!
                 let excluded = SetWindowDisplayAffinity(hwnd, WDA_EXCLUDEFROMCAPTURE).is_ok();
                 if let Ok(mut st) = shared_for_thread.lock() {
                     st.excluded_from_capture = excluded;
@@ -384,6 +447,8 @@ impl Win32HudOverlay {
                         shared: Arc::clone(&shared_for_thread),
                         canvas: None,
                         dib: None,
+                        anim_timer_active: false,
+                        shown: false,
                     });
                 });
 
@@ -405,7 +470,7 @@ impl Win32HudOverlay {
             Ok(Ok((hwnd_raw, excluded))) => {
                 tracing::info!(
                     excluded_from_capture = excluded,
-                    "Win32 click-through HUD overlay initialized on dedicated UI thread"
+                    "Win32 60 FPS Skydive/Freefall agent cursor overlay initialized"
                 );
                 Ok(Self {
                     hwnd_raw,
