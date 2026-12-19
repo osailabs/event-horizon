@@ -101,6 +101,10 @@ pub struct LlmActionRequest {
     pub frame: Option<CapturedFrame>,
     pub vision_mode: VisionFallbackMode,
     pub opaque_use_som: bool,
+    /// Actions already tried on the exact current unchanged screen with zero visual/DOM change.
+    pub failed_actions: Vec<String>,
+    /// Extra sampling temperature bump count when recovering from repeated blocked actions.
+    pub retry_temp_bump: u8,
 }
 
 /// Structured result returned by Tier 2.
@@ -225,6 +229,10 @@ impl ManagedLlamaServer {
             self.vram_plan.n_ctx.to_string(),
             "-np".into(),
             "1".into(),
+            "-b".into(),
+            "2048".into(),
+            "-ub".into(),
+            "1024".into(),
             "--host".into(),
             self.endpoint.host.clone(),
             "--port".into(),
@@ -474,9 +482,10 @@ impl LocalLlmBackend for ManagedLlamaServer {
         self.ensure_started(cancel)?;
 
         let vision_style = resolve_vision_style(req, self.assets.mmproj_path.is_some());
+        let max_dim = self.cfg.vision_max_dim.clamp(384, 1920);
         let prepared_vision: Option<PreparedVisionImage> = match (vision_style, req.frame.as_ref()) {
             (Some(style), Some(frame)) => {
-                match prepare_vision_image(frame, req.snapshot.as_ref(), style, 1280) {
+                match prepare_vision_image(frame, req.snapshot.as_ref(), style, max_dim) {
                     Ok(img) => Some(img),
                     Err(e) => {
                         tracing::warn!(error = %e, "Failed preparing vision screenshot; continuing DOM-only");
@@ -990,6 +999,8 @@ mod tests {
             frame: None,
             vision_mode: VisionFallbackMode::Off,
             opaque_use_som: false,
+            failed_actions: vec![],
+            retry_temp_bump: 0,
         };
 
         let h = std::thread::spawn(move || b2.generate_action(&req, &c2));

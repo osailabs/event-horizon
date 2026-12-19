@@ -286,7 +286,7 @@ impl VoiceCaptureSession {
                             }
                         }
                     }
-                    std::thread::sleep(Duration::from_millis(20));
+                    std::thread::sleep(Duration::from_millis(10));
                 }
 
                 if let Some(pcm) = vad.flush() {
@@ -1525,17 +1525,21 @@ fn spawn_os_worker(
                                     && ctrl.config().tier2.enabled
                                     && ctrl.config().tier2.auto_escalate_voice
                                 {
-                                    if let Ok(llm_req) =
-                                        ctrl.prepare_single_tier2_request(&res.transcript, None)
-                                    {
-                                        let _ = tier2_tx.send(Tier2Job::SinglePlan {
-                                            rpc_id: 0,
-                                            req: llm_req,
-                                            execute: true,
-                                            confirmed: false,
+                                    // Escalate voice intent into a live Guided Session so both single-step
+                                    // vision clicks and multi-step goals ("open settings and switch to dark mode")
+                                    // complete end-to-end and remain steerable mid-flight by voice!
+                                    let (_st, maybe_req) = ctrl.start_guided_session_opts(
+                                        SessionStartParams {
+                                            mode: eh_core::ControlMode::Guided,
+                                            prompt: res.transcript.clone(),
+                                            max_steps: None,
+                                            vision_mode: None,
                                             allow_live,
-                                            reply: None,
-                                        });
+                                        },
+                                        true,
+                                    );
+                                    if let Some(llm_req) = maybe_req {
+                                        let _ = tier2_tx.send(Tier2Job::GuidedPlan { req: llm_req });
                                     }
                                 }
                             }

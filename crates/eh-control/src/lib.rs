@@ -100,6 +100,16 @@ struct GuidedSession {
     last_plan_summary: Option<String>,
     completed_summary: Option<String>,
     task_spec: Option<TaskSpec>,
+    /// `(dom_hash, frame_hash)` observed when dispatching the previous Tier 2 step.
+    last_state_sig: Option<(String, Option<u64>)>,
+    /// Canonical fingerprint of the last executed action (checked for zero-change no-op on next observation).
+    last_action_fingerprint: Option<String>,
+    /// True if the last executed action was a semantic DOM action (`Press` / `SetValue`).
+    last_action_was_dom: bool,
+    /// Deduped action fingerprints that caused zero DOM & pixel change on the current unchanged screen.
+    failed_actions_here: Vec<String>,
+    /// Consecutive blocked-duplicate rejections on the current unchanged screen (bumps retry temperature).
+    consecutive_blocked_rejects: u8,
 }
 
 impl GuidedSession {
@@ -1198,6 +1208,8 @@ impl Controller {
             frame,
             vision_mode: mode,
             opaque_use_som: self.config.tier2.opaque_use_som,
+            failed_actions: vec![],
+            retry_temp_bump: 0,
         })
     }
 
@@ -1305,6 +1317,16 @@ impl Controller {
         &mut self,
         params: SessionStartParams,
     ) -> (SessionStatusResponse, Option<LlmActionRequest>) {
+        self.start_guided_session_opts(params, false)
+    }
+
+    /// Start a Flow 2 (`Prompt + Live Guide`) session, optionally reusing the just-captured
+    /// DOM snapshot (saves 40–100 ms when escalating directly from live voice routing).
+    pub fn start_guided_session_opts(
+        &mut self,
+        params: SessionStartParams,
+        reuse_last_snapshot: bool,
+    ) -> (SessionStatusResponse, Option<LlmActionRequest>) {
         let abort_ep = self.sync_abort_state().unwrap_or_else(|_| abort_epoch());
         self.loop_detector.reset();
         self.pending_confirm = None;
@@ -1318,11 +1340,19 @@ impl Controller {
             .clamp(1, 200);
         let vision_mode = params.vision_mode.unwrap_or(self.config.tier2.vision_mode);
 
-        let snap = self.snapshot_dom(None, None).ok();
+        let snap = if reuse_last_snapshot && self.last_snapshot.is_some() {
+            self.last_snapshot.clone()
+        } else {
+            self.snapshot_dom(None, None).ok()
+        };
         let (frame, vis) = self.observe_visual_state(snap.as_ref(), vision_mode, false);
         let used_vision = frame.is_some();
 
         let goal = params.prompt.trim().to_string();
+        let initial_state_sig = (
+            snap.as_ref().map(|s| s.hash.clone()).unwrap_or_else(|| "none".into()),
+            frame.as_ref().map(|f| f.frame_hash),
+        );
         let mut session = GuidedSession {
             session_id: sid,
             mode: params.mode,
@@ -1341,6 +1371,11 @@ impl Controller {
             last_plan_summary: None,
             completed_summary: None,
             task_spec: None,
+            last_state_sig: Some(initial_state_sig),
+            last_action_fingerprint: None,
+            last_action_was_dom: false,
+            failed_actions_here: Vec::new(),
+            consecutive_blocked_rejects: 0,
         };
 
         // SIAN Tier 1.5 real-time safety-blocker watchdog (UAC / login / CAPTCHA)
@@ -1394,6 +1429,8 @@ impl Controller {
             frame,
             vision_mode,
             opaque_use_som: self.config.tier2.opaque_use_som,
+            failed_actions: vec![],
+            retry_temp_bump: 0,
         };
 
         (self.session_status(), Some(req))
@@ -1888,6 +1925,33 @@ impl Controller {
             Err(LlmError::Cancelled) => {
                 return GuidedStepOutcome::Idle;
             }
+            Err(LlmError::InvalidOutput(msg)) => {
+                let capped = if let Some(ref mut g) = self.guided {
+                    g.step_count += 1;
+                    g.push_history(format!(
+                        "INVALID JSON OUTPUT (reply with ONE valid JSON object only): {}",
+                        short_label(&msg, 90)
+                    ));
+                    g.last_plan_summary = Some("Retrying after invalid model JSON".into());
+                    g.step_count >= g.max_steps
+                } else {
+                    true
+                };
+                if capped {
+                    if let Some(ref mut g) = self.guided {
+                        g.active = false;
+                        g.completed_summary = Some("Stopped after reaching step cap".into());
+                    }
+                    self.phase = SessionPhase::Idle;
+                    return GuidedStepOutcome::Idle;
+                }
+                self.phase = SessionPhase::Planning;
+                return GuidedStepOutcome::ScheduleNextStep {
+                    session_id,
+                    expected_epoch: req_intent_epoch,
+                    delay_ms: 100,
+                };
+            }
             Err(e) => {
                 if let Some(ref mut g) = self.guided {
                     g.push_history(format!("TIER 2 ERROR: {e}"));
@@ -1900,6 +1964,72 @@ impl Controller {
                 return GuidedStepOutcome::Idle;
             }
         };
+
+        // Model requested pixels ("need_vision"): immediately upgrade session to Clean screenshots & re-plan!
+        if plan.decision == "need_vision" {
+            if let Some(ref mut g) = self.guided {
+                g.vision_mode = VisionFallbackMode::Clean;
+                g.failed_actions_here.clear();
+                g.consecutive_blocked_rejects = 0;
+                g.last_action_fingerprint = None;
+                g.last_state_sig = None;
+                g.last_plan_summary = Some("Switching to Clean vision screenshots".into());
+                g.push_history(format!(
+                    "VISION ENABLED (model requested screenshot: {})",
+                    plan.rationale
+                ));
+            }
+            self.phase = SessionPhase::Planning;
+            return GuidedStepOutcome::ScheduleNextStep {
+                session_id,
+                expected_epoch: req_intent_epoch,
+                delay_ms: 10,
+            };
+        }
+
+        // Hard runtime anti-loop guardrail: if the first action in the plan is ALREADY known to
+        // cause 0% change on this exact unchanged screen, reject it in 0 ms (no OS inject, no
+        // settle wait) and immediately re-plan with bumped sampling temperature!
+        if plan.decision == "actions" {
+            let blocked_dup = plan
+                .actions
+                .first()
+                .and_then(action_fingerprint)
+                .filter(|fp| {
+                    self.guided
+                        .as_ref()
+                        .map(|g| g.failed_actions_here.contains(fp))
+                        .unwrap_or(false)
+                });
+            if let Some(dup_fp) = blocked_dup {
+                let capped = if let Some(ref mut g) = self.guided {
+                    g.consecutive_blocked_rejects = g.consecutive_blocked_rejects.saturating_add(1);
+                    g.step_count += 1;
+                    g.last_action_fingerprint = None;
+                    g.last_plan_summary = Some(format!("Skipped blocked repeat: {dup_fp}"));
+                    g.push_history(format!(
+                        "REJECTED DUPLICATE: '{dup_fp}' ALREADY failed with 0% change on this screen — pick a DIFFERENT action!"
+                    ));
+                    g.step_count >= g.max_steps
+                } else {
+                    true
+                };
+                if capped {
+                    if let Some(ref mut g) = self.guided {
+                        g.active = false;
+                        g.completed_summary = Some("Finished after reaching step cap".into());
+                    }
+                    self.phase = SessionPhase::Idle;
+                    return GuidedStepOutcome::Idle;
+                }
+                self.phase = SessionPhase::Planning;
+                return GuidedStepOutcome::ScheduleNextStep {
+                    session_id,
+                    expected_epoch: req_intent_epoch,
+                    delay_ms: 10,
+                };
+            }
+        }
 
         let allow_live = self
             .guided
@@ -2038,6 +2168,11 @@ impl Controller {
         // Verify step budget before scheduling next step
         let (step_count, max_steps) = match self.guided.as_mut() {
             Some(g) => {
+                g.last_action_fingerprint = last_executed_action.as_ref().and_then(action_fingerprint);
+                g.last_action_was_dom = matches!(
+                    last_executed_action,
+                    Some(Action::Press { .. } | Action::SetValue { .. })
+                );
                 g.last_plan_summary = Some(format!(
                     "{} ({:.0}ms{})",
                     step_summaries.join("; "),
@@ -2125,7 +2260,18 @@ impl Controller {
         abort_ep: u64,
         utterance: Option<String>,
     ) -> Option<LlmActionRequest> {
-        let (sid, goal, vision_mode, constraints, history, step_count, max_steps) = {
+        let (
+            sid,
+            goal,
+            mut vision_mode,
+            constraints,
+            history,
+            step_count,
+            max_steps,
+            last_action_was_dom,
+            prev_state_sig,
+            prev_action_fp,
+        ) = {
             let g = self.guided.as_ref()?;
             if !g.active {
                 return None;
@@ -2138,10 +2284,30 @@ impl Controller {
                 g.history.clone(),
                 g.step_count,
                 g.max_steps,
+                g.last_action_was_dom,
+                g.last_state_sig.clone(),
+                g.last_action_fingerprint.clone(),
             )
         };
 
-        let snap = self.snapshot_dom(None, None).ok();
+        // Fast-path: in Clean vision mode on the exact same foreground window after a non-DOM
+        // action (e.g. keyboard/arrow keys in a browser game or canvas), reuse the cached DOM
+        // snapshot (< 0.1 ms) instead of paying 60-120 ms per move to re-walk Chrome/Edge UIA!
+        let can_reuse_dom = vision_mode == VisionFallbackMode::Clean
+            && utterance.is_none()
+            && !last_action_was_dom
+            && self.last_snapshot.as_ref().map(|last| {
+                self.os
+                    .active_window()
+                    .map(|w| w.id == last.window.id && w.title == last.window.title)
+                    .unwrap_or(false)
+            }).unwrap_or(false);
+
+        let snap = if can_reuse_dom {
+            self.last_snapshot.clone()
+        } else {
+            self.snapshot_dom(None, None).ok()
+        };
 
         // Optional Flow 1 TaskSpec allowed-apps boundary check (opt-in via `safety.enforce_allowed_apps = true`)
         if self.config.safety.enforce_allowed_apps {
@@ -2180,7 +2346,7 @@ impl Controller {
             }
         }
 
-        let (frame, vis) = self.observe_visual_state(snap.as_ref(), vision_mode, true);
+        let (mut frame, mut vis) = self.observe_visual_state(snap.as_ref(), vision_mode, true);
 
         // SIAN Tier 1.5 real-time safety-blocker watchdog (UAC / login / CAPTCHA)
         if let Some(ref v) = vis {
@@ -2214,15 +2380,49 @@ impl Controller {
             }
         }
 
-        // Same-state loop handling: when `same_state_loop_limit == 0` (default), NEVER auto-pause;
-        // instead inject a non-blocking retry hint into history so the planner adapts on the fly.
+        // Instant Step-1 no-op detection + same-state loop handling:
+        // Compare `(dom_hash, frame_hash)` + `dirty_mask.dirty_count == 0` against the previous step.
+        // If an action left the screen 100% unchanged, immediately record it in `failed_actions_here`
+        // so the model (and our hard guardrail) NEVER repeats dead moves!
         let mut req_history = history;
+        let cur_dom_hash = snap
+            .as_ref()
+            .map(|s| s.hash.clone())
+            .unwrap_or_else(|| "none".into());
+        let cur_frame_hash = frame.as_ref().map(|f| f.frame_hash);
+        let dirty_zero = frame
+            .as_ref()
+            .map(|f| f.dirty_mask.dirty_count == 0)
+            .unwrap_or(true);
+
         if utterance.is_none() {
-            let sig = format!(
-                "{}:{}",
-                snap.as_ref().map(|s| s.hash.as_str()).unwrap_or("none"),
-                frame.as_ref().map(|f| f.frame_hash).unwrap_or(0)
-            );
+            let same_as_prev = prev_state_sig
+                .as_ref()
+                .map(|(prev_dom, prev_frame)| {
+                    *prev_dom == cur_dom_hash
+                        && (*prev_frame == cur_frame_hash || (frame.is_some() && dirty_zero))
+                })
+                .unwrap_or(false);
+
+            if same_as_prev {
+                if let Some(fp) = prev_action_fp {
+                    if let Some(ref mut g) = self.guided {
+                        if !g.failed_actions_here.contains(&fp) {
+                            g.failed_actions_here.push(fp.clone());
+                        }
+                        let msg = format!(
+                            "NO-OP: '{fp}' caused 0% screen change on this state — DO NOT repeat it"
+                        );
+                        g.push_history(msg.clone());
+                        req_history.push(msg);
+                    }
+                }
+            } else if let Some(ref mut g) = self.guided {
+                g.failed_actions_here.clear();
+                g.consecutive_blocked_rejects = 0;
+            }
+
+            let sig = format!("{}:{}", cur_dom_hash, cur_frame_hash.unwrap_or(0));
             let limit = self.config.safety.same_state_loop_limit;
             if limit > 0 {
                 if self.loop_detector.observe(sig, limit) {
@@ -2237,14 +2437,34 @@ impl Controller {
                     );
                     return None;
                 }
-            } else if self.loop_detector.observe(sig, 3) {
-                let hint = "NOTE: previous action left UI unchanged; try a different element, shortcut, or approach".to_string();
-                if let Some(ref mut g) = self.guided {
-                    g.push_history(hint.clone());
+            } else if self.loop_detector.observe(sig, 2) {
+                let mut switched_vision = false;
+                if vision_mode == VisionFallbackMode::Auto && frame.is_none() {
+                    if let Some(ref mut g) = self.guided {
+                        g.vision_mode = VisionFallbackMode::Clean;
+                        g.push_history("AUTO-VISION: screen unchanged in DOM mode; switching to live screenshots".into());
+                    }
+                    vision_mode = VisionFallbackMode::Clean;
+                    let (new_frame, new_vis) =
+                        self.observe_visual_state(snap.as_ref(), VisionFallbackMode::Clean, false);
+                    frame = new_frame;
+                    if new_vis.is_some() {
+                        vis = new_vis;
+                    }
+                    switched_vision = true;
                 }
-                req_history.push(hint);
+                if switched_vision {
+                    let hint = "NOTE: switched to live screenshot vision because previous DOM step left screen unchanged".to_string();
+                    if let Some(ref mut g) = self.guided {
+                        g.push_history(hint.clone());
+                    }
+                    req_history.push(hint);
+                }
                 self.loop_detector.reset();
             }
+        } else if let Some(ref mut g) = self.guided {
+            g.failed_actions_here.clear();
+            g.consecutive_blocked_rejects = 0;
         }
 
         let mut req_constraints = constraints;
@@ -2252,9 +2472,15 @@ impl Controller {
             req_constraints.push(v.needle_tag.clone());
         }
 
-        if let Some(ref mut g) = self.guided {
+        let updated_frame_hash = frame.as_ref().map(|f| f.frame_hash);
+        let (failed_actions, retry_temp_bump) = if let Some(ref mut g) = self.guided {
             g.inflight_epoch = Some(epoch);
-        }
+            g.last_state_sig = Some((cur_dom_hash, updated_frame_hash));
+            g.last_action_fingerprint = None;
+            (g.failed_actions_here.clone(), g.consecutive_blocked_rejects)
+        } else {
+            (vec![], 0)
+        };
         self.phase = SessionPhase::Planning;
         self.overlay.set_voice_banner(
             Some(format!(
@@ -2277,6 +2503,8 @@ impl Controller {
             frame,
             vision_mode,
             opaque_use_som: self.config.tier2.opaque_use_som,
+            failed_actions,
+            retry_temp_bump,
         })
     }
 
@@ -2366,6 +2594,16 @@ impl Controller {
             frame,
             vision_mode,
             opaque_use_som: self.config.tier2.opaque_use_som,
+            failed_actions: self
+                .guided
+                .as_ref()
+                .map(|g| g.failed_actions_here.clone())
+                .unwrap_or_default(),
+            retry_temp_bump: self
+                .guided
+                .as_ref()
+                .map(|g| g.consecutive_blocked_rejects)
+                .unwrap_or(0),
         };
 
         Some(GuidedStepOutcome::EscalateToTier3 {
@@ -2761,6 +2999,11 @@ impl Controller {
             last_plan_summary: Some("TaskSpec locked; starting autonomous E2E run".into()),
             completed_summary: None,
             task_spec: Some(spec.clone()),
+            last_state_sig: None,
+            last_action_fingerprint: None,
+            last_action_was_dom: false,
+            failed_actions_here: Vec::new(),
+            consecutive_blocked_rejects: 0,
         };
 
         self.preflight = Some(pf);
@@ -2970,6 +3213,48 @@ fn action_kind_name(action: &Action) -> &'static str {
         Action::Escalate { .. } => "escalate",
         Action::AskUser { .. } => "ask_user",
         Action::Complete { .. } => "complete",
+    }
+}
+
+fn normalize_key_alias(key: &str) -> String {
+    match key.trim().to_ascii_lowercase().as_str() {
+        "arrowleft" | "arrow_left" | "left_arrow" => "left".into(),
+        "arrowright" | "arrow_right" | "right_arrow" => "right".into(),
+        "arrowup" | "arrow_up" | "up_arrow" => "up".into(),
+        "arrowdown" | "arrow_down" | "down_arrow" => "down".into(),
+        "return" => "enter".into(),
+        "spacebar" | " " => "space".into(),
+        "escape" => "esc".into(),
+        "control" | "lctrl" => "ctrl".into(),
+        "lshift" => "shift".into(),
+        "lalt" => "alt".into(),
+        other => other.to_string(),
+    }
+}
+
+/// Canonical action fingerprint used for Step-1 zero-change no-op detection and duplicate-repeat blocking.
+fn action_fingerprint(action: &Action) -> Option<String> {
+    match action {
+        Action::KeyChord { keys } if !keys.is_empty() => {
+            let norm: Vec<String> = keys.iter().map(|k| normalize_key_alias(k)).collect();
+            Some(format!("key_chord [{}]", norm.join("+")))
+        }
+        Action::Press { element_id, .. } => Some(format!("press #{element_id}")),
+        Action::SetValue {
+            element_id, text, ..
+        } => Some(format!("set_value #{element_id}='{}'", short_label(text, 24))),
+        Action::PointerClick {
+            x, y, button, ..
+        } => Some(format!(
+            "pointer_click {button:?} ~({},{})",
+            (x / 16) * 16,
+            (y / 16) * 16
+        )),
+        Action::Scroll { dx, dy, .. } => {
+            Some(format!("scroll dx={} dy={}", dx.signum(), dy.signum()))
+        }
+        Action::TypeText { text } => Some(format!("type_text '{}'", short_label(text, 24))),
+        _ => None,
     }
 }
 
@@ -3606,5 +3891,142 @@ mod tests {
             .recent_history
             .iter()
             .any(|h| h.contains("SIAN H2 VERIFY: NoOp")));
+    }
+
+    #[test]
+    fn need_vision_upgrades_session_to_clean_and_invalid_json_self_heals() {
+        let mut ctrl = Controller::new(Box::new(MockOsBackend::new()), EventHorizonConfig::default());
+
+        // Start in Auto vision mode on a DOM-rich mock window -> starts DOM-only (no frame attached)
+        let (_st, req0) = ctrl.start_guided_session(SessionStartParams {
+            mode: ControlMode::Guided,
+            prompt: "play 2048 using arrow keys".into(),
+            max_steps: Some(10),
+            vision_mode: Some(VisionFallbackMode::Auto),
+            allow_live: true,
+        });
+        let req0 = req0.expect("initial guided request");
+        assert!(req0.frame.is_none());
+        assert_eq!(req0.vision_mode, VisionFallbackMode::Auto);
+
+        // 1. Model returns decision="need_vision" -> session upgrades to Clean and schedules immediate re-plan
+        let out_nv = ctrl.apply_guided_tier2_result(
+            req0.session_id,
+            req0.intent_epoch,
+            req0.abort_epoch,
+            Ok(LlmActionResponse {
+                decision: "need_vision".into(),
+                confidence: 1.0,
+                rationale: "need 2048 board screenshot".into(),
+                actions: vec![],
+                used_vision: false,
+                vision_style: None,
+                elapsed_ms: 95.0,
+                prefill_tok_s: None,
+                decode_tok_s: None,
+                prompt_tokens: None,
+                completion_tokens: None,
+            }),
+        );
+        assert!(matches!(
+            out_nv,
+            GuidedStepOutcome::ScheduleNextStep { delay_ms: 10, .. }
+        ));
+
+        let req1 = ctrl
+            .prepare_guided_next_step(req0.session_id, req0.intent_epoch)
+            .expect("vision-upgraded request");
+        assert_eq!(req1.vision_mode, VisionFallbackMode::Clean);
+        assert!(req1.frame.is_some());
+
+        // 2. Transient InvalidOutput self-heals instead of pausing the session
+        let out_retry = ctrl.apply_guided_tier2_result(
+            req1.session_id,
+            req1.intent_epoch,
+            req1.abort_epoch,
+            Err(LlmError::InvalidOutput("bad json".into())),
+        );
+        assert!(matches!(
+            out_retry,
+            GuidedStepOutcome::ScheduleNextStep { delay_ms: 100, .. }
+        ));
+        assert_eq!(ctrl.session_status().phase, SessionPhase::Planning);
+    }
+
+    #[test]
+    fn noop_action_is_immediately_blocked_and_duplicate_alias_rejected() {
+        let mut ctrl = Controller::new(Box::new(MockOsBackend::new()), EventHorizonConfig::default());
+
+        let (_st, req0) = ctrl.start_guided_session(SessionStartParams {
+            mode: ControlMode::Guided,
+            prompt: "play 2048".into(),
+            max_steps: Some(10),
+            vision_mode: Some(VisionFallbackMode::Clean),
+            allow_live: true,
+        });
+        let req0 = req0.expect("initial clean vision request");
+        assert!(req0.failed_actions.is_empty());
+
+        // Step 1: Execute `key_chord ["left"]` on unchanged mock screen
+        let out1 = ctrl.apply_guided_tier2_result(
+            req0.session_id,
+            req0.intent_epoch,
+            req0.abort_epoch,
+            Ok(LlmActionResponse {
+                decision: "actions".into(),
+                confidence: 0.95,
+                rationale: "slide left".into(),
+                actions: vec![Action::KeyChord {
+                    keys: vec!["left".into()],
+                }],
+                used_vision: true,
+                vision_style: Some("clean".into()),
+                elapsed_ms: 120.0,
+                prefill_tok_s: None,
+                decode_tok_s: None,
+                prompt_tokens: None,
+                completion_tokens: None,
+            }),
+        );
+        assert!(matches!(out1, GuidedStepOutcome::ScheduleNextStep { .. }));
+
+        // Next observation sees identical frame & DOM -> IMMEDIATELY flags `key_chord [left]` as blocked on step 1!
+        let req1 = ctrl
+            .prepare_guided_next_step(req0.session_id, req0.intent_epoch)
+            .expect("step 2 request");
+        assert_eq!(req1.failed_actions, vec!["key_chord [left]".to_string()]);
+        assert_eq!(req1.retry_temp_bump, 0);
+
+        // Step 2: Model stubbornly emits `["ArrowLeft"]` alias -> hard guardrail rejects in 0ms (delay_ms=10) & bumps retry temp!
+        let out2 = ctrl.apply_guided_tier2_result(
+            req1.session_id,
+            req1.intent_epoch,
+            req1.abort_epoch,
+            Ok(LlmActionResponse {
+                decision: "actions".into(),
+                confidence: 0.90,
+                rationale: "slide left".into(),
+                actions: vec![Action::KeyChord {
+                    keys: vec!["ArrowLeft".into()],
+                }],
+                used_vision: true,
+                vision_style: Some("clean".into()),
+                elapsed_ms: 110.0,
+                prefill_tok_s: None,
+                decode_tok_s: None,
+                prompt_tokens: None,
+                completion_tokens: None,
+            }),
+        );
+        assert!(matches!(
+            out2,
+            GuidedStepOutcome::ScheduleNextStep { delay_ms: 10, .. }
+        ));
+
+        let req2 = ctrl
+            .prepare_guided_next_step(req1.session_id, req1.intent_epoch)
+            .expect("step 3 request after duplicate rejection");
+        assert_eq!(req2.failed_actions, vec!["key_chord [left]".to_string()]);
+        assert_eq!(req2.retry_temp_bump, 1);
     }
 }

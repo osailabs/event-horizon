@@ -122,16 +122,53 @@ pub fn prepare_vision_image(
     let src_w = frame.width as usize;
     let src_h = frame.height as usize;
 
-    // Fast box/nearest RGB conversion from BGRA8
-    for y in 0..dst_h as usize {
-        let sy = (y * src_h) / dst_h as usize;
-        for x in 0..dst_w as usize {
-            let sx = (x * src_w) / dst_w as usize;
-            let si = (sy * src_w + sx) * 4;
-            let di = (y * dst_w as usize + x) * 3;
-            rgb[di] = frame.bgra[si + 2]; // R
-            rgb[di + 1] = frame.bgra[si + 1]; // G
-            rgb[di + 2] = frame.bgra[si]; // B
+    // Fast box/area downscale from BGRA8 -> RGB8 (keeps small game tiles & UI text crisp at 896px)
+    if src_w > dst_w as usize || src_h > dst_h as usize {
+        for y in 0..dst_h as usize {
+            let sy0 = (y * src_h) / dst_h as usize;
+            let sy1 = (((y + 1) * src_h) / dst_h as usize).max(sy0 + 1).min(src_h);
+            let sy_mid = (sy0 + sy1 - 1) / 2;
+            let row0 = sy0 * src_w * 4;
+            let row1 = sy_mid * src_w * 4;
+            for x in 0..dst_w as usize {
+                let sx0 = (x * src_w) / dst_w as usize;
+                let sx1 = (((x + 1) * src_w) / dst_w as usize).max(sx0 + 1).min(src_w);
+                let sx_mid = (sx0 + sx1 - 1) / 2;
+                let i00 = row0 + sx0 * 4;
+                let i01 = row0 + sx_mid * 4;
+                let i10 = row1 + sx0 * 4;
+                let i11 = row1 + sx_mid * 4;
+                let di = (y * dst_w as usize + x) * 3;
+                rgb[di] = ((frame.bgra[i00 + 2] as u16
+                    + frame.bgra[i01 + 2] as u16
+                    + frame.bgra[i10 + 2] as u16
+                    + frame.bgra[i11 + 2] as u16
+                    + 2)
+                    >> 2) as u8;
+                rgb[di + 1] = ((frame.bgra[i00 + 1] as u16
+                    + frame.bgra[i01 + 1] as u16
+                    + frame.bgra[i10 + 1] as u16
+                    + frame.bgra[i11 + 1] as u16
+                    + 2)
+                    >> 2) as u8;
+                rgb[di + 2] = ((frame.bgra[i00] as u16
+                    + frame.bgra[i01] as u16
+                    + frame.bgra[i10] as u16
+                    + frame.bgra[i11] as u16
+                    + 2)
+                    >> 2) as u8;
+            }
+        }
+    } else {
+        for y in 0..dst_h as usize {
+            let row = y * src_w * 4;
+            for x in 0..dst_w as usize {
+                let si = row + x * 4;
+                let di = (y * dst_w as usize + x) * 3;
+                rgb[di] = frame.bgra[si + 2]; // R
+                rgb[di + 1] = frame.bgra[si + 1]; // G
+                rgb[di + 2] = frame.bgra[si]; // B
+            }
         }
     }
 

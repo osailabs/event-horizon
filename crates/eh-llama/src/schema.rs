@@ -95,17 +95,16 @@ pub fn tier2_response_format() -> Value {
 /// Static Tier 2 system prompt kept bit-identical between startup KV warmup and live turns
 /// so `llama-server` (`cache_prompt: true`, `id_slot: 0`) always hits 100% GPU KV prefix cache.
 pub const TIER2_SYSTEM_PROMPT: &str = concat!(
-    "You are Event Horizon Tier 2, an ultra-fast desktop control planner. Reply with ONE JSON object ONLY (no markdown).\n",
-    "Format: {\"decision\":\"actions\"|\"complete\"|\"ask_user\"|\"escalate\",\"confidence\":0.0-1.0,\"rationale\":\"<=6 words\",\"actions\":[...],\"summary\":\"(if complete)\"}\n",
-    "Action kinds: {\"kind\":\"press\",\"elementId\":N} | {\"kind\":\"set_value\",\"elementId\":N,\"text\":\"...\",\"submit\":true} | ",
-    "{\"kind\":\"pointer_click\",\"x\":X,\"y\":Y,\"button\":\"left\",\"count\":1} | {\"kind\":\"scroll\",\"dx\":0,\"dy\":3} | ",
-    "{\"kind\":\"key_chord\",\"keys\":[\"ctrl\",\"l\"]} | {\"kind\":\"type_text\",\"text\":\"...\"} | {\"kind\":\"wait\",\"ms\":300}\n",
+    "You are Event Horizon Tier 2 desktop controller. Reply with ONE minified single-line JSON object ONLY (no newlines, markdown, or unused keys; rationale <=3 words).\n",
+    "Example: {\"decision\":\"actions\",\"confidence\":0.95,\"rationale\":\"slide left\",\"actions\":[{\"kind\":\"key_chord\",\"keys\":[\"left\"]}]}\n",
+    "Decisions: \"actions\"|\"need_vision\"|\"complete\"|\"ask_user\"|\"escalate\".\n",
+    "Action kinds: press(elementId) | set_value(elementId,text,submit) | pointer_click(x,y,button,count) | scroll(dx,dy) | key_chord(keys) | type_text(text) | wait(ms).\n",
     "Rules:\n",
-    "1. Prefer `press` or `set_value` with `#N` (`elementId`) from UI whenever listed; never invent IDs.\n",
-    "2. Use `pointer_click` ONLY if `dom_opaque=true` or target is visible in the screenshot but absent from UI.\n",
-    "3. Emit 1-3 concrete next steps in one turn when deterministic (max 5). Keep `rationale` <= 6 words.\n",
-    "4. Obey CONSTRAINTS and never undo RECENT USER STEERING.\n",
-    "5. Use decision=\"actions\" whenever ANY step remains. Use decision=\"complete\" (actions=[]) ONLY once the goal is ALREADY done on screen."
+    "1. Prefer press/set_value with #N when listed; never invent IDs.\n",
+    "2. If NO screenshot is attached and you must see visuals (game board like 2048, canvas, image, video, missing target), return {\"decision\":\"need_vision\",\"confidence\":1.0,\"rationale\":\"need screenshot\",\"actions\":[]}.\n",
+    "3. With a screenshot, use pointer_click (0..1000 norm coords in clean mode) or key_chord (e.g. [\"left\"],[\"down\"],[\"right\"],[\"up\"]).\n",
+    "4. Emit 1-3 steps (1 smart move/turn for turn-based games like 2048). NEVER repeat any action listed under BLOCKED.\n",
+    "5. Obey CONSTRAINTS and never undo RECENT USER STEERING. Use decision=\"complete\" ONLY when the goal is ALREADY done (or game over)."
 );
 
 /// Tiny 1-token warmup request sent right after `llama-server` boots to pre-fill the static
@@ -115,7 +114,7 @@ pub fn build_warmup_request_body(reasoning_budget: i32) -> Value {
     json!({
         "messages": [
             { "role": "system", "content": TIER2_SYSTEM_PROMPT },
-            { "role": "user", "content": "GOAL: warmup\nOutput JSON." }
+            { "role": "user", "content": "GOAL: warmup\nJSON:" }
         ],
         "stream": true,
         "cache_prompt": true,
@@ -136,26 +135,36 @@ pub fn build_chat_request_body(
     reasoning_budget: i32,
     max_tokens: u32,
 ) -> Value {
-    let user_text = format_user_context(req, vision);
+    let (static_prefix, dynamic_tail) = format_user_context_parts(req, vision);
 
+    // Put static GOAL/WINDOW/UI prefix BEFORE the image so the dynamic per-step tail
+    // stays tiny after the image and repeated-screen retries skip ViT re-encoding!
     let user_content = if let Some(img) = vision {
         json!([
+            {
+                "type": "text",
+                "text": static_prefix
+            },
             {
                 "type": "image_url",
                 "image_url": { "url": img.data_uri }
             },
             {
                 "type": "text",
-                "text": user_text
+                "text": dynamic_tail
             }
         ])
     } else {
-        json!(user_text)
+        json!(format!("{static_prefix}{dynamic_tail}"))
     };
 
     let enable_thinking = reasoning_budget != 0;
     let (temp, top_p, presence_penalty) = if enable_thinking {
         (1.0, 0.95, 0.0)
+    } else if req.retry_temp_bump >= 2 {
+        (0.75, 0.92, 0.0)
+    } else if !req.failed_actions.is_empty() || req.retry_temp_bump == 1 {
+        (0.55, 0.90, 0.0)
     } else {
         (0.2, 0.80, 0.0)
     };
@@ -182,37 +191,53 @@ pub fn build_chat_request_body(
     })
 }
 
-fn format_user_context(req: &LlmActionRequest, vision: Option<&PreparedVisionImage>) -> String {
-    let mut s = String::with_capacity(1536);
+fn format_user_context_parts(
+    req: &LlmActionRequest,
+    vision: Option<&PreparedVisionImage>,
+) -> (String, String) {
+    let mut prefix = String::with_capacity(1024);
 
-    // 1. Static / goal prefix FIRST for deep llama.cpp LCP KV-cache reuse across steps
-    s.push_str("GOAL: ");
-    s.push_str(req.goal.trim());
-    s.push('\n');
+    // 1. Static / goal prefix FIRST
+    prefix.push_str("GOAL: ");
+    prefix.push_str(req.goal.trim());
+    prefix.push('\n');
 
     if !req.constraints.is_empty() {
-        s.push_str("CONSTRAINTS:\n");
+        prefix.push_str("CONSTRAINTS:\n");
         for c in &req.constraints {
-            s.push_str("- ");
-            s.push_str(c);
-            s.push('\n');
+            prefix.push_str("- ");
+            prefix.push_str(c);
+            prefix.push('\n');
         }
     }
 
-    // 2. Compact active window + UI elements (omit pixel bounds in DOM-only mode to save ~1,000+ prefill tokens!)
-    let include_bounds = vision.is_some();
+    // 2. Compact active window + UI elements (only include pixel bounds in SetOfMark mode;
+    // cap noisy browser chrome to 20 nodes on opaque Clean-vision windows to keep prefill fast!)
+    let is_clean_vision = matches!(
+        vision.map(|v| v.style),
+        Some(crate::som::VisionImageStyle::Clean)
+    );
+    let include_bounds = matches!(
+        vision.map(|v| v.style),
+        Some(crate::som::VisionImageStyle::SetOfMark)
+    );
     if let Some(snap) = &req.snapshot {
-        s.push_str(&format!(
+        prefix.push_str(&format!(
             "WINDOW: app='{}' title='{}' opaque={}\n",
             snap.window.app,
             snap.window.title.chars().take(60).collect::<String>(),
             snap.dom_opaque
         ));
         if snap.elements.is_empty() {
-            s.push_str("UI: (none)\n");
+            prefix.push_str("UI: (none)\n");
         } else {
-            s.push_str("UI:\n");
-            for el in snap.elements.iter().take(64) {
+            let max_ui = if is_clean_vision && snap.dom_opaque {
+                20
+            } else {
+                64
+            };
+            prefix.push_str("UI:\n");
+            for el in snap.elements.iter().take(max_ui) {
                 let mut flags = Vec::new();
                 if el.focused {
                     flags.push("focused");
@@ -234,57 +259,67 @@ fn format_user_context(req: &LlmActionRequest, vision: Option<&PreparedVisionIma
                     el.name.chars().take(44).collect()
                 };
                 if include_bounds {
-                    s.push_str(&format!(
+                    prefix.push_str(&format!(
                         "#{} {} '{}' ({},{} {}x{}){}\n",
                         el.id, el.role, label, el.bounds.x, el.bounds.y, el.bounds.w, el.bounds.h, flag_str
                     ));
                 } else {
-                    s.push_str(&format!("#{} {} '{}'{}", el.id, el.role, label, flag_str));
-                    s.push('\n');
+                    prefix.push_str(&format!("#{} {} '{}'{}", el.id, el.role, label, flag_str));
+                    prefix.push('\n');
                 }
             }
         }
     } else {
-        s.push_str("WINDOW: (no DOM)\n");
+        prefix.push_str("WINDOW: (no DOM)\n");
     }
 
+    // 3. Tiny dynamic tail AFTER the image
+    let mut tail = String::with_capacity(512);
     if let Some(img) = vision {
-        s.push_str(&format!(
-            "VISION: style={} {}x{}px. ",
-            img.style.as_str(),
-            img.encoded_w,
-            img.encoded_h,
-        ));
         if img.style == crate::som::VisionImageStyle::SetOfMark {
-            s.push_str(&format!(
-                "For `pointer_click`, use screenshot pixels 0..{} by 0..{}.\n",
-                img.encoded_w, img.encoded_h
+            tail.push_str(&format!(
+                "VISION: som {}x{}px. pointer_click uses 0..{} by 0..{}.\n",
+                img.encoded_w, img.encoded_h, img.encoded_w, img.encoded_h
             ));
         } else {
-            s.push_str("For `pointer_click`, use normalized coords 0..1000 by 0..1000.\n");
+            tail.push_str("VISION: clean (pointer_click uses 0..1000 norm coords).\n");
         }
     }
 
-    // 3. Dynamic per-step history / utterance LAST so earlier DOM KV prefix stays cached!
     if !req.history.is_empty() {
-        s.push_str("RECENT:\n");
-        for h in req.history.iter().rev().take(6).rev() {
-            s.push_str("- ");
-            s.push_str(&h.chars().take(120).collect::<String>());
-            s.push('\n');
+        let hist_limit = if vision.is_some() { 4 } else { 6 };
+        tail.push_str("RECENT:\n");
+        for h in req.history.iter().rev().take(hist_limit).rev() {
+            tail.push_str("- ");
+            tail.push_str(&h.chars().take(120).collect::<String>());
+            tail.push('\n');
+        }
+    }
+
+    if !req.failed_actions.is_empty() {
+        tail.push_str("BLOCKED ON THIS UNCHANGED SCREEN (0% change — FORBIDDEN TO REPEAT):\n");
+        for f in &req.failed_actions {
+            tail.push_str("- ");
+            tail.push_str(f);
+            tail.push('\n');
+        }
+        if req.failed_actions.len() >= 4 {
+            tail.push_str("4+ actions had zero effect here: click inside the viewport/board to ensure focus, try another control, or return decision=complete if finished/game over.\n");
+        } else {
+            tail.push_str("You MUST pick a DIFFERENT action not listed in BLOCKED.\n");
         }
     }
 
     if let Some(utt) = &req.utterance {
         if !utt.trim().is_empty() && utt.trim() != req.goal.trim() {
-            s.push_str("STEER: ");
-            s.push_str(utt.trim());
-            s.push('\n');
+            tail.push_str("STEER: ");
+            tail.push_str(utt.trim());
+            tail.push('\n');
         }
     }
 
-    s.push_str("JSON:");
-    s
+    tail.push_str("JSON:");
+    (prefix, tail)
 }
 
 #[derive(Debug, Deserialize)]
@@ -336,6 +371,8 @@ struct RawTier2Action {
     #[serde(default)]
     keys: Option<Vec<String>>,
     #[serde(default)]
+    key: Option<String>,
+    #[serde(default)]
     ms: Option<u32>,
 }
 
@@ -371,6 +408,9 @@ pub fn parse_tier2_output(
     }
 
     match effective_decision.as_str() {
+        "need_vision" => {
+            // Controller will immediately upgrade the session to VisionFallbackMode::Clean and re-plan!
+        }
         "complete" => {
             let summary = parsed
                 .summary
@@ -496,10 +536,11 @@ fn convert_action(
             unit: ScrollUnit::Line,
             at: None,
         }),
-        "key_chord" => {
+        "key_chord" | "key_press" | "press_key" | "key" => {
             let keys = raw
                 .keys
                 .filter(|k| !k.is_empty())
+                .or_else(|| raw.key.filter(|k| !k.trim().is_empty()).map(|k| vec![k]))
                 .ok_or_else(|| LlmError::InvalidOutput("key_chord missing keys".into()))?;
             Ok(Action::KeyChord { keys })
         }
@@ -585,5 +626,22 @@ mod tests {
         let raw = "<think>planning...</think>\n```json\n{\"decision\":\"actions\",\"confidence\":0.8,\"rationale\":\"batch\",\"actions\":[{\"kind\":\"wait\",\"ms\":50},{\"kind\":\"wait\",\"ms\":50},{\"kind\":\"wait\",\"ms\":50},{\"kind\":\"wait\",\"ms\":50},{\"kind\":\"wait\",\"ms\":50},{\"kind\":\"wait\",\"ms\":50}]}\n```";
         let plan = parse_tier2_output(raw, None, None).unwrap();
         assert_eq!(plan.actions.len(), MAX_BATCH);
+    }
+
+    #[test]
+    fn parses_need_vision_and_single_key_press_alias() {
+        let raw_nv = r#"{"decision":"need_vision","confidence":1.0,"rationale":"need 2048 board screenshot","actions":[]}"#;
+        let plan_nv = parse_tier2_output(raw_nv, None, None).unwrap();
+        assert_eq!(plan_nv.decision, "need_vision");
+        assert!(plan_nv.actions.is_empty());
+
+        let raw_key = r#"{"decision":"actions","confidence":0.94,"rationale":"slide tiles left","actions":[{"kind":"key_press","key":"ArrowLeft"}]}"#;
+        let plan_key = parse_tier2_output(raw_key, None, None).unwrap();
+        assert_eq!(
+            plan_key.actions,
+            vec![Action::KeyChord {
+                keys: vec!["ArrowLeft".into()]
+            }]
+        );
     }
 }

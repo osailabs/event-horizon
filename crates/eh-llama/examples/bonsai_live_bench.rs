@@ -87,6 +87,8 @@ fn main() {
         frame: None,
         vision_mode: VisionFallbackMode::Auto,
         opaque_use_som: false,
+        failed_actions: vec![],
+        retry_temp_bump: 0,
     };
     let r_dom = server
         .generate_action(&req_dom, &cancel_never)
@@ -120,6 +122,8 @@ fn main() {
         frame: None,
         vision_mode: VisionFallbackMode::Off,
         opaque_use_som: false,
+        failed_actions: vec![],
+        retry_temp_bump: 0,
     };
     let r_esc = server
         .generate_action(&req_esc, &cancel_never)
@@ -163,6 +167,8 @@ fn main() {
             frame: Some(opaque_frame.clone()),
             vision_mode: mode,
             opaque_use_som: mode == VisionFallbackMode::Som,
+            failed_actions: vec![],
+            retry_temp_bump: 0,
         };
         let rv = server
             .generate_action(&req_v, &cancel_never)
@@ -214,6 +220,8 @@ fn main() {
         frame: Some(opaque_frame),
         vision_mode: VisionFallbackMode::Clean,
         opaque_use_som: false,
+        failed_actions: vec![],
+        retry_temp_bump: 0,
     };
     let srv_bg = Arc::clone(&server);
     let t_p = Instant::now();
@@ -244,6 +252,8 @@ fn main() {
         frame: None,
         vision_mode: VisionFallbackMode::Off,
         opaque_use_som: false,
+        failed_actions: vec![],
+        retry_temp_bump: 0,
     };
     let r_rec = server
         .generate_action(&req_recover, &cancel_never)

@@ -25,7 +25,7 @@ dom_timeout_ms = 150
 # Maximum interactive elements returned per snapshot (#1..#N).
 max_elements = 200
 # Wait time after injecting an action before verifying UI settle (ms).
-post_action_settle_ms = 80
+post_action_settle_ms = 100
 
 [feel]
 vad_endpoint_ms = 240
@@ -78,15 +78,17 @@ port = 18421
 n_ctx = 0
 # Enable Multi-Token Prediction speculative decoding automatically when an -mtp.gguf model is found.
 mtp_enabled = true
-# Max vision tokens per screenshot (1024 = crisp desktop sweet spot; 0 = uncapped).
-image_max_tokens = 1024
+# Max vision tokens per screenshot (640 = fast crisp desktop sweet spot; 0 = uncapped).
+image_max_tokens = 640
+# Max screenshot edge (px) before encoding (896 = ~2x faster vision turns; raise to 1280 for tiny text).
+vision_max_dim = 896
 # Reasoning budget per Tier 2 step (0 = fast non-thinking JSON action mode; >0 = bounded CoT tokens).
 reasoning_budget = 0
 max_tokens = 512
 # Vision fallback mode: "auto" (only when dom_opaque == true), "clean", "som" (#N Set-of-Mark), or "off".
 vision_mode = "auto"
-# When vision_mode = "auto" triggers on an opaque UI, use Set-of-Mark (#N + grid) vs clean screenshot.
-opaque_use_som = true
+# When vision_mode = "auto" triggers on an opaque/canvas UI, use Set-of-Mark (true) vs Clean 0..1000 screenshot (false, recommended).
+opaque_use_som = false
 # Automatically escalate low-confidence Tier 1 voice commands to Tier 2.
 auto_escalate_voice = true
 # Pre-warm Bonsai 2.5 in the background on `ehd` boot for sub-second TTFA (set true to keep idle VRAM = 0 MB until first call).

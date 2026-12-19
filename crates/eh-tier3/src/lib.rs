@@ -168,6 +168,8 @@ mod tests {
             }),
             vision_mode: VisionFallbackMode::Clean,
             opaque_use_som: false,
+            failed_actions: vec![],
+            retry_temp_bump: 0,
         };
 
         let out = prov.plan_action(&req, &CancelHandle::never()).unwrap();

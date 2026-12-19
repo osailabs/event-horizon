@@ -4,14 +4,15 @@ use std::mem::size_of;
 
 use eh_core::{MouseButton, ScrollUnit};
 use windows::Win32::UI::Input::KeyboardAndMouse::{
-    SendInput, INPUT, INPUT_0, INPUT_KEYBOARD, INPUT_MOUSE, KEYBDINPUT, KEYEVENTF_KEYUP,
-    KEYEVENTF_UNICODE, MOUSEEVENTF_ABSOLUTE, MOUSEEVENTF_HWHEEL, MOUSEEVENTF_LEFTDOWN,
-    MOUSEEVENTF_LEFTUP, MOUSEEVENTF_MIDDLEDOWN, MOUSEEVENTF_MIDDLEUP, MOUSEEVENTF_MOVE,
-    MOUSEEVENTF_RIGHTDOWN, MOUSEEVENTF_RIGHTUP, MOUSEEVENTF_VIRTUALDESK, MOUSEEVENTF_WHEEL,
-    MOUSEINPUT, VIRTUAL_KEY, VK_BACK, VK_DELETE, VK_DOWN, VK_END, VK_ESCAPE, VK_F1, VK_F10,
-    VK_F11, VK_F12, VK_F2, VK_F3, VK_F4, VK_F5, VK_F6, VK_F7, VK_F8, VK_F9, VK_HOME, VK_INSERT,
-    VK_LCONTROL, VK_LEFT, VK_LMENU, VK_LSHIFT, VK_LWIN, VK_NEXT, VK_PRIOR, VK_RCONTROL,
-    VK_RETURN, VK_RIGHT, VK_RMENU, VK_RSHIFT, VK_RWIN, VK_SPACE, VK_TAB, VK_UP,
+    MapVirtualKeyW, SendInput, INPUT, INPUT_0, INPUT_KEYBOARD, INPUT_MOUSE, KEYBDINPUT,
+    KEYEVENTF_EXTENDEDKEY, KEYEVENTF_KEYUP, KEYEVENTF_UNICODE, MAPVK_VK_TO_VSC,
+    MOUSEEVENTF_ABSOLUTE, MOUSEEVENTF_HWHEEL, MOUSEEVENTF_LEFTDOWN, MOUSEEVENTF_LEFTUP,
+    MOUSEEVENTF_MIDDLEDOWN, MOUSEEVENTF_MIDDLEUP, MOUSEEVENTF_MOVE, MOUSEEVENTF_RIGHTDOWN,
+    MOUSEEVENTF_RIGHTUP, MOUSEEVENTF_VIRTUALDESK, MOUSEEVENTF_WHEEL, MOUSEINPUT, VIRTUAL_KEY,
+    VK_BACK, VK_DELETE, VK_DOWN, VK_END, VK_ESCAPE, VK_F1, VK_F10, VK_F11, VK_F12, VK_F2, VK_F3,
+    VK_F4, VK_F5, VK_F6, VK_F7, VK_F8, VK_F9, VK_HOME, VK_INSERT, VK_LCONTROL, VK_LEFT, VK_LMENU,
+    VK_LSHIFT, VK_LWIN, VK_NEXT, VK_PRIOR, VK_RCONTROL, VK_RETURN, VK_RIGHT, VK_RMENU, VK_RSHIFT,
+    VK_RWIN, VK_SPACE, VK_TAB, VK_UP,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
     GetSystemMetrics, SM_CXVIRTUALSCREEN, SM_CYVIRTUALSCREEN, SM_XVIRTUALSCREEN, SM_YVIRTUALSCREEN,
@@ -61,18 +62,42 @@ fn mouse_input(dx: i32, dy: i32, mouse_data: u32, flags: windows::Win32::UI::Inp
     }
 }
 
+fn is_extended_vk(vk: VIRTUAL_KEY) -> bool {
+    matches!(
+        vk,
+        VK_UP
+            | VK_DOWN
+            | VK_LEFT
+            | VK_RIGHT
+            | VK_HOME
+            | VK_END
+            | VK_PRIOR
+            | VK_NEXT
+            | VK_INSERT
+            | VK_DELETE
+            | VK_RCONTROL
+            | VK_RMENU
+            | VK_LWIN
+            | VK_RWIN
+    )
+}
+
 fn key_vk_input(vk: VIRTUAL_KEY, key_up: bool) -> INPUT {
+    let scan = unsafe { MapVirtualKeyW(vk.0 as u32, MAPVK_VK_TO_VSC) as u16 };
+    let mut flags = windows::Win32::UI::Input::KeyboardAndMouse::KEYBD_EVENT_FLAGS(0);
+    if is_extended_vk(vk) {
+        flags |= KEYEVENTF_EXTENDEDKEY;
+    }
+    if key_up {
+        flags |= KEYEVENTF_KEYUP;
+    }
     INPUT {
         r#type: INPUT_KEYBOARD,
         Anonymous: INPUT_0 {
             ki: KEYBDINPUT {
                 wVk: vk,
-                wScan: 0,
-                dwFlags: if key_up {
-                    KEYEVENTF_KEYUP
-                } else {
-                    Default::default()
-                },
+                wScan: scan,
+                dwFlags: flags,
                 time: 0,
                 dwExtraInfo: 0x4548_0001,
             },
@@ -186,18 +211,18 @@ pub fn parse_vk(key: &str) -> Result<VIRTUAL_KEY, OsError> {
         "enter" | "return" => VK_RETURN,
         "esc" | "escape" => VK_ESCAPE,
         "tab" => VK_TAB,
-        "space" => VK_SPACE,
-        "backspace" | "bs" => VK_BACK,
+        "space" | "spacebar" | " " => VK_SPACE,
+        "backspace" | "bs" | "back" => VK_BACK,
         "delete" | "del" => VK_DELETE,
         "insert" | "ins" => VK_INSERT,
         "home" => VK_HOME,
         "end" => VK_END,
-        "pageup" | "pgup" => VK_PRIOR,
-        "pagedown" | "pgdn" => VK_NEXT,
-        "up" => VK_UP,
-        "down" => VK_DOWN,
-        "left" => VK_LEFT,
-        "right" => VK_RIGHT,
+        "pageup" | "page_up" | "pgup" => VK_PRIOR,
+        "pagedown" | "page_down" | "pgdn" => VK_NEXT,
+        "up" | "arrowup" | "arrow_up" | "up_arrow" => VK_UP,
+        "down" | "arrowdown" | "arrow_down" | "down_arrow" => VK_DOWN,
+        "left" | "arrowleft" | "arrow_left" | "left_arrow" => VK_LEFT,
+        "right" | "arrowright" | "arrow_right" | "right_arrow" => VK_RIGHT,
         "f1" => VK_F1,
         "f2" => VK_F2,
         "f3" => VK_F3,
@@ -257,4 +282,25 @@ pub fn release_all_inputs_raw() {
         mouse_input(0, 0, 0, MOUSEEVENTF_MIDDLEUP),
     ];
     let _ = unsafe { SendInput(&release_events, size_of::<INPUT>() as i32) };
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parses_arrow_aliases_and_marks_extended_keys() {
+        assert_eq!(parse_vk("left").unwrap(), VK_LEFT);
+        assert_eq!(parse_vk("ArrowLeft").unwrap(), VK_LEFT);
+        assert_eq!(parse_vk("left_arrow").unwrap(), VK_LEFT);
+        assert_eq!(parse_vk("ArrowRight").unwrap(), VK_RIGHT);
+        assert_eq!(parse_vk("arrow_up").unwrap(), VK_UP);
+        assert_eq!(parse_vk("down_arrow").unwrap(), VK_DOWN);
+        assert_eq!(parse_vk("spacebar").unwrap(), VK_SPACE);
+        assert!(is_extended_vk(VK_LEFT));
+        assert!(is_extended_vk(VK_RIGHT));
+        assert!(is_extended_vk(VK_UP));
+        assert!(is_extended_vk(VK_DOWN));
+        assert!(!is_extended_vk(VK_RETURN));
+    }
 }

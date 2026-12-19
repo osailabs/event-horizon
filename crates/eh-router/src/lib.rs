@@ -495,6 +495,40 @@ impl VoiceRouter {
             return dec;
         }
 
+        // Fast-path straight to warm Tier 2 (skipping ~150ms CPU Needle 3 call) for obvious
+        // multi-step compound spoken goals or opaque canvas/game windows where DOM labels are absent.
+        let lc_trimmed = text.trim().to_ascii_lowercase();
+        let word_count = lc_trimmed.split_whitespace().count();
+        let is_compound_goal = word_count >= 6
+            && (lc_trimmed.contains(" and ")
+                || lc_trimmed.contains(" then ")
+                || lc_trimmed.contains(" until "));
+        let is_opaque = snap.map(|s| s.dom_opaque).unwrap_or(false);
+        if is_compound_goal || is_opaque {
+            let reason = if is_compound_goal {
+                "multi-step voice goal routed directly to Tier 2"
+            } else {
+                "opaque viewport routed directly to Tier 2 vision"
+            };
+            let dec = RouteDecision {
+                transcript: text.trim().to_string(),
+                tier: 2,
+                engine: "fast_escalate_t2".into(),
+                confidence: 0.90,
+                route_ms: 0.05,
+                actions: vec![Action::Escalate {
+                    target_tier: 2,
+                    reason: reason.into(),
+                    candidates: vec![],
+                }],
+                special: None,
+                escalated: true,
+                rationale: reason.into(),
+            };
+            self.record_last(&dec);
+            return dec;
+        }
+
         // 2. Tier 1 Needle 3 grammar-constrained CPU router
         if let Some(ref mut engine) = self.cactus {
             if engine.needle_loaded() {
@@ -684,6 +718,13 @@ fn parse_chord_reflex(joined: &str) -> Option<Vec<String>> {
         "forward" | "go forward" => &["alt", "right"],
         "refresh" | "reload" => &["ctrl", "r"],
         "switch window" | "alt tab" => &["alt", "tab"],
+        "reopen tab" => &["ctrl", "shift", "t"],
+        "address bar" | "url bar" => &["ctrl", "l"],
+        "fullscreen" | "full screen" => &["f11"],
+        "arrow left" | "press left" => &["left"],
+        "arrow right" | "press right" => &["right"],
+        "arrow up" | "press up" => &["up"],
+        "arrow down" | "press down" => &["down"],
         _ => return None,
     };
     Some(keys.iter().map(|s| (*s).to_string()).collect())

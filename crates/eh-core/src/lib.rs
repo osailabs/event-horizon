@@ -469,7 +469,7 @@ impl Default for OsConfig {
         Self {
             dom_timeout_ms: 150,
             max_elements: 200,
-            post_action_settle_ms: 80,
+            post_action_settle_ms: 100,
         }
     }
 }
@@ -624,8 +624,10 @@ pub struct Tier2Config {
     pub mmproj_cpu_offload: Option<bool>,
     /// Use experimental Q4_0 KV cache (`--cache-type-k q4_0 --cache-type-v q4_0`). `None` = auto on tight 8 GB VRAM.
     pub kv_q4: Option<bool>,
-    /// Max image tokens per screenshot (`--image-max-tokens`; 1024 recommended, 0 = uncapped).
+    /// Max image tokens per screenshot (`--image-max-tokens`; 640 = fast HD sweet spot, 0 = uncapped).
     pub image_max_tokens: u32,
+    /// Max width/height (px) screenshots are downscaled to before encoding (default: 896 for ~2x faster vision turns).
+    pub vision_max_dim: u32,
     /// Max thinking/reasoning tokens (`0` = fast non-thinking JSON action mode; >0 = bounded CoT).
     pub reasoning_budget: i32,
     /// Max completion tokens per Tier 2 response.
@@ -656,11 +658,12 @@ impl Default for Tier2Config {
             mtp_enabled: true,
             mmproj_cpu_offload: None,
             kv_q4: None,
-            image_max_tokens: 1024,
+            image_max_tokens: 640,
+            vision_max_dim: 896,
             reasoning_budget: 0,
             max_tokens: 512,
             vision_mode: VisionFallbackMode::Auto,
-            opaque_use_som: true,
+            opaque_use_som: false,
             auto_escalate_voice: true,
             lazy_start: false,
             request_timeout_ms: 45_000,

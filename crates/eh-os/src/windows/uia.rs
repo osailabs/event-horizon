@@ -233,7 +233,22 @@ impl UiaState {
             }
         }
 
-        let dom_opaque = elements.len() < 3 && window.bounds.area() > 200_000;
+        // Detect BOTH pure non-DOM windows (games/VMs/RDP) AND hybrid chrome+canvas windows
+        // (e.g. 2048/Figma/Photoshop/video players inside a browser where outer toolbars have UIA
+        // nodes, while the central viewport interior has <= 3 interactive nodes!).
+        let wb = window.bounds;
+        let inner_x0 = wb.x + (wb.w as f64 * 0.10) as i32;
+        let inner_x1 = wb.x + (wb.w as f64 * 0.90) as i32;
+        let inner_y0 = wb.y + (wb.h as f64 * 0.22) as i32;
+        let inner_y1 = wb.y + (wb.h as f64 * 0.92) as i32;
+        let interior_nodes = elements
+            .iter()
+            .filter(|e| {
+                let (cx, cy) = e.bounds.center();
+                cx >= inner_x0 && cx <= inner_x1 && cy >= inner_y0 && cy <= inner_y1
+            })
+            .count();
+        let dom_opaque = wb.area() > 200_000 && (elements.len() < 3 || interior_nodes <= 3);
         let elapsed_ms = (t0.elapsed().as_secs_f64() * 1000.0 * 100.0).round() / 100.0;
 
         Ok(UiSnapshot {
