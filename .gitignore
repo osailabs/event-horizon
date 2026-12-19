@@ -1,0 +1,9 @@
+/target/
+/models/
+**/*.rs.bk
+*.pdb
+*.log
+*.jsonl
+event-horizon.local.toml
+.DS_Store
+Thumbs.db

@@ -1,0 +1,18 @@
+[package]
+name = "eh-cli"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[[bin]]
+name = "eh-cli"
+path = "src/main.rs"
+
+[dependencies]
+clap.workspace = true
+eh-audio.workspace = true
+eh-core.workspace = true
+eh-proto.workspace = true
+eh-telemetry.workspace = true
+serde_json.workspace = true
+tokio.workspace = true

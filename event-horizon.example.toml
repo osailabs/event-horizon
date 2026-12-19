@@ -1,0 +1,119 @@
+# Event Horizon — Default Configuration ("Feel" & Safety Knobs)
+# Copy to event-horizon.toml and hot-reload via `eh-cli config-reload`.
+
+[safety]
+# Fresh installs default to dry-run until explicitly switched to live mode.
+dry_run = true
+# Double-Esc kill switch detection window (ms).
+kill_switch_window_ms = 400
+# Maximum steps per autonomous task before pausing.
+max_steps_per_task = 40
+# Consecutive identical frame+DOM states before halting/escalating.
+same_state_loop_limit = 3
+# Pre-execution staleness tolerance for element center drift (physical px).
+staleness_tolerance_px = 8
+# Apps excluded from capture, DOM export, and telemetry.
+excluded_apps = ["1Password", "KeePass", "Bitwarden"]
+
+[os]
+# Per-call accessibility tree walk budget (ms).
+dom_timeout_ms = 150
+# Maximum interactive elements returned per snapshot (#1..#N).
+max_elements = 200
+# Wait time after injecting an action before verifying UI settle (ms).
+post_action_settle_ms = 80
+
+[feel]
+vad_endpoint_ms = 240
+barge_in_enabled = true
+t0_embed_threshold = 0.84
+t1_confidence_threshold = 0.72
+t2_confidence_threshold = 0.65
+nudge_step_px = 48
+scroll_step_lines = 3
+feedback_mode = "hud_minimal"
+
+[overlay]
+enabled = true
+show_badges = true
+show_dirty_tiles = false
+highlight_ttl_ms = 1800
+max_badges = 80
+badge_scale = 2
+
+[voice]
+cactus_dir = "models/cactus"
+threads = 4
+language = "en"
+dynamic_bias_max_terms = 96
+vad_min_rms = 0.012
+
+[tier2]
+# Tier 2 local gap-filler & vision fallback (Ternary Bonsai 2.5 27B via PrismML llama-server).
+enabled = true
+model_dir = "models/bonsai"
+# Loopback port for the managed llama-server sidecar (avoids clashing with 8080).
+port = 18421
+# Context window (0 = auto-selected from free VRAM: 16384 on >=11 GB, 8192 on 8-10 GB).
+n_ctx = 0
+# Enable Multi-Token Prediction speculative decoding automatically when an -mtp.gguf model is found.
+mtp_enabled = true
+# Max vision tokens per screenshot (1024 = crisp desktop sweet spot; 0 = uncapped).
+image_max_tokens = 1024
+# Reasoning budget per Tier 2 step (0 = fast non-thinking JSON action mode; >0 = bounded CoT tokens).
+reasoning_budget = 0
+max_tokens = 512
+# Vision fallback mode: "auto" (only when dom_opaque == true), "clean", "som" (#N Set-of-Mark), or "off".
+vision_mode = "auto"
+# When vision_mode = "auto" triggers on an opaque UI, use Set-of-Mark (#N + grid) vs clean screenshot.
+opaque_use_som = true
+# Automatically escalate low-confidence Tier 1 voice commands to Tier 2.
+auto_escalate_voice = true
+# Keep VRAM at 0 MB until the first Tier 2 / Guided Session call (or `eh-cli tier2 start`).
+lazy_start = true
+request_timeout_ms = 45000
+
+[privacy]
+# Strict opt-in before any non-local Tier 3 API provider may receive desktop screenshots.
+allow_cloud_screenshots = false
+# Always mask sensitive/password regions in captured screenshots and DOM snapshots.
+redact_sensitive_fields = true
+
+[tier3]
+# Optional OpenAI-compatible external intelligence provider (OpenAI, OpenRouter, vLLM, Ollama, etc.).
+enabled = false
+name = "openai"
+base_url = "https://api.openai.com/v1"
+api_key_env = "OPENAI_API_KEY"
+model = "gpt-4.1-mini"
+supports_vision = true
+supports_json_schema = true
+# Per-provider screenshot opt-in (for cloud URLs, requires privacy.allow_cloud_screenshots = true as well).
+allow_screenshots = false
+timeout_ms = 60000
+max_tokens = 1024
+
+[acp]
+# Optional external Agent Client Protocol (ACP) stdio agent (e.g. Claude Code / Codex / custom ACP agent).
+enabled = false
+name = "acp-agent"
+command = ""
+args = []
+# Pass Event Horizon's own safety-gated `ehd --mcp-stdio` tool server into ACP `session/new`.
+pass_eh_mcp_server = true
+timeout_ms = 120000
+
+# Optional external MCP tool servers (structured non-GUI tools: filesystem, git, calendar, email, etc.).
+# [[mcp_servers]]
+# name = "filesystem"
+# enabled = true
+# transport = "stdio"
+# command = "npx"
+# args = ["-y", "@modelcontextprotocol/server-filesystem", "Z:/event-horizon"]
+# default_risk = "sensitive"
+
+[telemetry]
+# Local ring buffer capacity (in-memory only by default).
+ring_capacity = 512
+# Opt-in local JSONL trace persistence (off by default for privacy).
+persist_jsonl = false

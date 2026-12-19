@@ -1,0 +1,18 @@
+[package]
+name = "eh-control"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+eh-core.workspace = true
+eh-llama.workspace = true
+eh-os.workspace = true
+eh-overlay.workspace = true
+eh-proto.workspace = true
+eh-router.workspace = true
+eh-safety.workspace = true
+eh-telemetry.workspace = true
+eh-tier3.workspace = true
+thiserror.workspace = true
+tracing.workspace = true

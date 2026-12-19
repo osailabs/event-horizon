@@ -1,0 +1,1812 @@
+//! Event Horizon local background daemon (`ehd`).
+//!
+//! Architecture invariants:
+//! - Dedicated OS thread for the Windows `WH_KEYBOARD_LL` double-Esc kill switch (lock-free).
+//! - Dedicated COM MTA OS worker thread (`eh-os-worker`) owning `OsBackend` + `Controller`
+//!   so UIA/Win32 calls stay thread-affine and never block Tokio IPC tasks.
+//! - Dedicated Tier 2 inference worker thread (`eh-tier2-worker`) owning `LocalLlmBackend`
+//!   (Ternary Bonsai 2.5 27B) so long GPU/vision decodes NEVER block `eh-os-worker`.
+//! - Dedicated Tier 3 external intelligence worker thread (`eh-tier3-worker`) owning
+//!   `OpenAiCompatProvider`, `McpClientPool`, and `AcpClient` (bridging ACP permissions into
+//!   `AwaitingConfirm` and propagating `CancelHandle` / `abort_epoch`).
+//! - User-scoped local Named Pipe (`\\.\pipe\event-horizon-<user>`) speaking JSON-RPC 2.0,
+//!   plus `--mcp-stdio` mode exposing safety-gated MCP tools to external agents.
+
+mod mcp_server;
+
+use std::path::PathBuf;
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::{mpsc, Arc};
+use std::time::Duration;
+
+use clap::Parser;
+use eh_audio::{AudioCapture, VadConfig, VadEvent, VoiceActivityDetector};
+use eh_control::{Controller, GuidedStepOutcome};
+use eh_core::EventHorizonConfig;
+use eh_llama::{
+    CancelHandle, LlmActionRequest, LlmActionResponse, LlmError, LocalLlmBackend,
+    ManagedLlamaServer, MockLlmBackend,
+};
+use eh_os::OsBackend;
+use eh_proto::{
+    default_ipc_endpoint, methods, AcpPermissionParams, AcpPermissionPrompt, AcpPromptParams,
+    AutoAnswerParams, AutoApproveParams, AutoStartParams, CaptureFrameParams, DomSnapshotParams,
+    ExecuteActionParams, HelloResponse, McpCallParams, OverlayConfigParams, RpcRequest,
+    RpcResponse, SessionAnswerParams, SessionStartParams, SessionSteerParams, SetDryRunParams,
+    Tier2PlanParams, Tier3PlanParams, VoiceEnrollParams, VoiceRouteTextParams, VoiceStartParams,
+    PROTOCOL_VERSION,
+};
+use eh_tier3::acp::{AcpClient, AcpControlHandle, AcpObserver, AcpPermissionDecision};
+use eh_tier3::mcp_client::McpClientPool;
+use eh_tier3::openai::{OpenAiCompatProvider, Tier3ActionResult};
+use eh_tier3::Tier3Error;
+use serde_json::json;
+use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+use tokio::sync::oneshot;
+
+#[derive(Debug, Parser)]
+#[command(name = "ehd", about = "Event Horizon local computer-use daemon")]
+struct Args {
+    /// Optional path to event-horizon.toml configuration file.
+    #[arg(long)]
+    config: Option<PathBuf>,
+
+    /// Override local IPC endpoint (default: user-scoped Windows Named Pipe).
+    #[arg(long)]
+    pipe: Option<String>,
+
+    /// Start in live input-injection mode instead of safe dry-run default.
+    #[arg(long, default_value_t = false)]
+    live: bool,
+
+    /// Use deterministic in-memory MockOsBackend + MockLlmBackend instead of real OS/GPU.
+    #[arg(long, default_value_t = false)]
+    mock: bool,
+
+    /// Simulated Tier 2 latency in ms when running with `--mock` (useful for testing preemption).
+    #[arg(long, default_value_t = 60)]
+    mock_delay_ms: u64,
+
+    /// Disable the native click-through HUD overlay window.
+    #[arg(long, default_value_t = false)]
+    no_overlay: bool,
+
+    /// Run as an MCP JSON-RPC 2.0 server over stdin/stdout (bridges to running `ehd` unless `--standalone` or `--mock`).
+    #[arg(long, default_value_t = false)]
+    mcp_stdio: bool,
+
+    /// With `--mcp-stdio`, run an embedded in-process Controller instead of bridging to a running `ehd` pipe.
+    #[arg(long, default_value_t = false)]
+    standalone: bool,
+}
+
+enum WorkerJob {
+    Rpc {
+        req: RpcRequest,
+        reply: oneshot::Sender<RpcResponse>,
+    },
+    SyncAbort,
+    VoiceSpeechStart,
+    VoiceUtterance {
+        pcm: Vec<f32>,
+        allow_live: bool,
+    },
+    HudBanner {
+        text: String,
+        ttl_ms: Option<u64>,
+    },
+    SingleTier2Finished {
+        rpc_id: u64,
+        req_intent_epoch: u64,
+        req_abort_epoch: u64,
+        execute: bool,
+        confirmed: bool,
+        allow_live: bool,
+        result: Result<LlmActionResponse, LlmError>,
+        reply: Option<oneshot::Sender<RpcResponse>>,
+    },
+    SingleTier3Finished {
+        rpc_id: u64,
+        req_intent_epoch: u64,
+        req_abort_epoch: u64,
+        execute: bool,
+        confirmed: bool,
+        allow_live: bool,
+        result: Result<Tier3ActionResult, Tier3Error>,
+        reply: oneshot::Sender<RpcResponse>,
+    },
+    GuidedTier2Finished {
+        session_id: u64,
+        req_intent_epoch: u64,
+        req_abort_epoch: u64,
+        result: Result<LlmActionResponse, LlmError>,
+    },
+    GuidedTier3Finished {
+        session_id: u64,
+        req_intent_epoch: u64,
+        req_abort_epoch: u64,
+        result: Result<Tier3ActionResult, Tier3Error>,
+    },
+    GuidedNextStep {
+        session_id: u64,
+        expected_epoch: u64,
+    },
+    Shutdown,
+}
+
+enum Tier2Job {
+    Start {
+        rpc_id: u64,
+        reply: oneshot::Sender<RpcResponse>,
+    },
+    Unload {
+        rpc_id: u64,
+        reply: oneshot::Sender<RpcResponse>,
+    },
+    SinglePlan {
+        rpc_id: u64,
+        req: LlmActionRequest,
+        execute: bool,
+        confirmed: bool,
+        allow_live: bool,
+        reply: Option<oneshot::Sender<RpcResponse>>,
+    },
+    GuidedPlan {
+        req: LlmActionRequest,
+    },
+    Shutdown,
+}
+
+enum Tier3Job {
+    SinglePlan {
+        rpc_id: u64,
+        req: LlmActionRequest,
+        execute: bool,
+        confirmed: bool,
+        allow_live: bool,
+        reply: oneshot::Sender<RpcResponse>,
+    },
+    GuidedEscalate {
+        req: LlmActionRequest,
+        prefer_acp: bool,
+        reason: String,
+    },
+    McpServers {
+        rpc_id: u64,
+        reply: oneshot::Sender<RpcResponse>,
+    },
+    McpTools {
+        rpc_id: u64,
+        reply: oneshot::Sender<RpcResponse>,
+    },
+    McpCall {
+        rpc_id: u64,
+        params: McpCallParams,
+        daemon_dry_run: bool,
+        reply: oneshot::Sender<RpcResponse>,
+    },
+    AcpPrompt {
+        rpc_id: u64,
+        params: AcpPromptParams,
+        expected_intent_epoch: u64,
+        expected_abort_epoch: u64,
+        reply: Option<oneshot::Sender<RpcResponse>>,
+    },
+    Shutdown,
+}
+
+struct DaemonAcpObserver {
+    os_tx: mpsc::SyncSender<WorkerJob>,
+}
+
+impl AcpObserver for DaemonAcpObserver {
+    fn on_update(&self, text: &str) {
+        let short: String = text.chars().take(44).collect();
+        let _ = self.os_tx.try_send(WorkerJob::HudBanner {
+            text: format!("ACP: {short}"),
+            ttl_ms: Some(3200),
+        });
+    }
+
+    fn on_permission_requested(&self, prompt: &AcpPermissionPrompt) -> Option<AcpPermissionDecision> {
+        let short: String = prompt.title.chars().take(34).collect();
+        let _ = self.os_tx.try_send(WorkerJob::HudBanner {
+            text: format!("ACP CONFIRM [{:?}]: {short}", prompt.risk),
+            ttl_ms: None,
+        });
+        // Always route through explicit user confirmation (voice "confirm" or `eh-cli acp approve`)
+        None
+    }
+}
+
+struct VoiceCaptureSession {
+    device_name: String,
+    stop: Arc<AtomicBool>,
+    thread: Option<std::thread::JoinHandle<()>>,
+}
+
+impl VoiceCaptureSession {
+    fn start(
+        device_hint: Option<&str>,
+        vad_cfg: VadConfig,
+        allow_live: bool,
+        worker_tx: mpsc::SyncSender<WorkerJob>,
+    ) -> Result<Self, String> {
+        let stop = Arc::new(AtomicBool::new(false));
+        let stop_bg = Arc::clone(&stop);
+        let hint_owned = device_hint.map(|s| s.to_string());
+        let (init_tx, init_rx) = mpsc::sync_channel::<Result<String, String>>(1);
+
+        let thread = std::thread::Builder::new()
+            .name("eh-voice-mic".into())
+            .spawn(move || {
+                let mut capture = match AudioCapture::start(hint_owned.as_deref()) {
+                    Ok(c) => c,
+                    Err(e) => {
+                        let _ = init_tx.send(Err(e.to_string()));
+                        return;
+                    }
+                };
+                let dev_name = capture.device_name.clone();
+                let _ = init_tx.send(Ok(dev_name));
+
+                let mut vad = VoiceActivityDetector::new(vad_cfg);
+                let mut scratch = Vec::with_capacity(4096);
+
+                while !stop_bg.load(Ordering::Relaxed) {
+                    scratch.clear();
+                    capture.drain_into(&mut scratch);
+                    if !scratch.is_empty() {
+                        for ev in vad.push_samples(&scratch) {
+                            match ev {
+                                VadEvent::SpeechStart => {
+                                    let _ = worker_tx.try_send(WorkerJob::VoiceSpeechStart);
+                                }
+                                VadEvent::UtteranceComplete(pcm) => {
+                                    let _ = worker_tx.try_send(WorkerJob::VoiceUtterance {
+                                        pcm,
+                                        allow_live,
+                                    });
+                                }
+                            }
+                        }
+                    }
+                    std::thread::sleep(Duration::from_millis(20));
+                }
+
+                if let Some(pcm) = vad.flush() {
+                    let _ = worker_tx.try_send(WorkerJob::VoiceUtterance { pcm, allow_live });
+                }
+                tracing::info!("Voice capture thread stopped cleanly");
+            })
+            .map_err(|e| format!("failed spawning eh-voice-mic thread: {e}"))?;
+
+        match init_rx.recv() {
+            Ok(Ok(device_name)) => Ok(Self {
+                device_name,
+                stop,
+                thread: Some(thread),
+            }),
+            Ok(Err(e)) => Err(e),
+            Err(_) => Err("eh-voice-mic thread exited during startup".into()),
+        }
+    }
+
+    fn stop_now(&mut self) {
+        self.stop.store(true, Ordering::SeqCst);
+        if let Some(h) = self.thread.take() {
+            let _ = h.join();
+        }
+    }
+}
+
+impl Drop for VoiceCaptureSession {
+    fn drop(&mut self) {
+        self.stop_now();
+    }
+}
+
+fn load_config(path_override: Option<PathBuf>, live_flag: bool) -> EventHorizonConfig {
+    let candidate = path_override.or_else(|| {
+        let local = PathBuf::from("event-horizon.toml");
+        if local.exists() {
+            Some(local)
+        } else {
+            None
+        }
+    });
+
+    let mut cfg = match candidate {
+        Some(p) => match std::fs::read_to_string(&p) {
+            Ok(text) => match toml::from_str::<EventHorizonConfig>(&text) {
+                Ok(parsed) => {
+                    tracing::info!(path = %p.display(), "Loaded Event Horizon config");
+                    parsed
+                }
+                Err(e) => {
+                    tracing::warn!(path = %p.display(), error = %e, "Invalid config TOML; falling back to defaults");
+                    EventHorizonConfig::default()
+                }
+            },
+            Err(e) => {
+                tracing::warn!(path = %p.display(), error = %e, "Could not read config; falling back to defaults");
+                EventHorizonConfig::default()
+            }
+        },
+        None => EventHorizonConfig::default(),
+    };
+
+    if live_flag {
+        cfg.safety.dry_run = false;
+    }
+    cfg
+}
+
+fn spawn_tier2_worker(
+    backend: Arc<dyn LocalLlmBackend>,
+    intent_epoch: Arc<AtomicU64>,
+    os_tx: mpsc::SyncSender<WorkerJob>,
+) -> Result<(mpsc::Sender<Tier2Job>, std::thread::JoinHandle<()>), String> {
+    let (tx, rx) = mpsc::channel::<Tier2Job>();
+
+    let handle = std::thread::Builder::new()
+        .name("eh-tier2-worker".into())
+        .spawn(move || {
+            while let Ok(job) = rx.recv() {
+                match job {
+                    Tier2Job::Start { rpc_id, reply } => {
+                        let cancel = CancelHandle::never();
+                        let resp = match backend.ensure_started(&cancel) {
+                            Ok(st) => {
+                                RpcResponse::ok(rpc_id, serde_json::to_value(st).unwrap_or(json!({})))
+                            }
+                            Err(e) => RpcResponse::err(rpc_id, -32020, e.to_string()),
+                        };
+                        let _ = reply.send(resp);
+                    }
+                    Tier2Job::Unload { rpc_id, reply } => {
+                        let resp = match backend.unload() {
+                            Ok(()) => RpcResponse::ok(
+                                rpc_id,
+                                serde_json::to_value(backend.status()).unwrap_or(json!({})),
+                            ),
+                            Err(e) => RpcResponse::err(rpc_id, -32021, e.to_string()),
+                        };
+                        let _ = reply.send(resp);
+                    }
+                    Tier2Job::SinglePlan {
+                        rpc_id,
+                        req,
+                        execute,
+                        confirmed,
+                        allow_live,
+                        reply,
+                    } => {
+                        let cancel = CancelHandle::new(
+                            Arc::clone(&intent_epoch),
+                            req.intent_epoch,
+                            req.abort_epoch,
+                        );
+                        let res = if cancel.is_cancelled() {
+                            Err(LlmError::Cancelled)
+                        } else {
+                            backend.generate_action(&req, &cancel)
+                        };
+                        let _ = os_tx.send(WorkerJob::SingleTier2Finished {
+                            rpc_id,
+                            req_intent_epoch: req.intent_epoch,
+                            req_abort_epoch: req.abort_epoch,
+                            execute,
+                            confirmed,
+                            allow_live,
+                            result: res,
+                            reply,
+                        });
+                    }
+                    Tier2Job::GuidedPlan { req } => {
+                        let cancel = CancelHandle::new(
+                            Arc::clone(&intent_epoch),
+                            req.intent_epoch,
+                            req.abort_epoch,
+                        );
+                        let res = if cancel.is_cancelled() {
+                            Err(LlmError::Cancelled)
+                        } else {
+                            backend.generate_action(&req, &cancel)
+                        };
+                        let _ = os_tx.send(WorkerJob::GuidedTier2Finished {
+                            session_id: req.session_id,
+                            req_intent_epoch: req.intent_epoch,
+                            req_abort_epoch: req.abort_epoch,
+                            result: res,
+                        });
+                    }
+                    Tier2Job::Shutdown => {
+                        let _ = backend.unload();
+                        break;
+                    }
+                }
+            }
+            tracing::info!("Tier 2 LLM worker thread exited cleanly");
+        })
+        .map_err(|e| format!("failed spawning eh-tier2-worker: {e}"))?;
+
+    Ok((tx, handle))
+}
+
+fn spawn_tier3_worker(
+    cfg: EventHorizonConfig,
+    pipe_name: String,
+    intent_epoch: Arc<AtomicU64>,
+    os_tx: mpsc::SyncSender<WorkerJob>,
+) -> Result<
+    (
+        mpsc::Sender<Tier3Job>,
+        Arc<OpenAiCompatProvider>,
+        AcpControlHandle,
+        std::thread::JoinHandle<()>,
+    ),
+    String,
+> {
+    let (tx, rx) = mpsc::channel::<Tier3Job>();
+
+    let openai = Arc::new(OpenAiCompatProvider::new(
+        cfg.tier3.clone(),
+        cfg.privacy.clone(),
+        cfg.safety.excluded_apps.clone(),
+    ));
+    let openai_bg = Arc::clone(&openai);
+
+    let exe_path = std::env::current_exe()
+        .map(|p| p.to_string_lossy().into_owned())
+        .unwrap_or_else(|_| "ehd".into());
+    let eh_mcp_desc = Some((
+        exe_path,
+        vec!["--mcp-stdio".into(), "--pipe".into(), pipe_name],
+    ));
+    let mut acp_client = AcpClient::new(cfg.acp.clone(), eh_mcp_desc);
+    let acp_handle = acp_client.control_handle();
+    let mcp_configs = cfg.mcp_servers.clone();
+
+    let handle = std::thread::Builder::new()
+        .name("eh-tier3-worker".into())
+        .spawn(move || {
+            let mut mcp_pool = McpClientPool::new(mcp_configs);
+            let observer = DaemonAcpObserver {
+                os_tx: os_tx.clone(),
+            };
+
+            while let Ok(job) = rx.recv() {
+                match job {
+                    Tier3Job::SinglePlan {
+                        rpc_id,
+                        req,
+                        execute,
+                        confirmed,
+                        allow_live,
+                        reply,
+                    } => {
+                        let cancel = CancelHandle::new(
+                            Arc::clone(&intent_epoch),
+                            req.intent_epoch,
+                            req.abort_epoch,
+                        );
+                        let res = openai_bg.plan_action(&req, &cancel);
+                        let _ = os_tx.send(WorkerJob::SingleTier3Finished {
+                            rpc_id,
+                            req_intent_epoch: req.intent_epoch,
+                            req_abort_epoch: req.abort_epoch,
+                            execute,
+                            confirmed,
+                            allow_live,
+                            result: res,
+                            reply,
+                        });
+                    }
+                    Tier3Job::GuidedEscalate {
+                        req,
+                        prefer_acp,
+                        reason,
+                    } => {
+                        let cancel = CancelHandle::new(
+                            Arc::clone(&intent_epoch),
+                            req.intent_epoch,
+                            req.abort_epoch,
+                        );
+                        let res = if prefer_acp {
+                            let brief = format!(
+                                "Goal: {}\nEscalation reason: {}\nConstraints: {}\nUse the attached event-horizon MCP tools to complete or recover the desktop task safely.",
+                                req.goal,
+                                reason,
+                                req.constraints.join("; ")
+                            );
+                            match acp_client.run_prompt(&brief, None, &cancel, &observer) {
+                                Ok((_sid, summary)) => Ok(Tier3ActionResult {
+                                    provider: "acp".into(),
+                                    model: "acp-agent".into(),
+                                    decision: "complete".into(),
+                                    confidence: 0.95,
+                                    rationale: summary.clone(),
+                                    actions: vec![eh_core::Action::Complete { summary }],
+                                    used_vision: false,
+                                    vision_blocked_by_privacy: false,
+                                    elapsed_ms: 0.0,
+                                    prompt_tokens: None,
+                                    completion_tokens: None,
+                                }),
+                                Err(e) => Err(e),
+                            }
+                        } else {
+                            openai_bg.plan_action(&req, &cancel)
+                        };
+                        let _ = os_tx.send(WorkerJob::GuidedTier3Finished {
+                            session_id: req.session_id,
+                            req_intent_epoch: req.intent_epoch,
+                            req_abort_epoch: req.abort_epoch,
+                            result: res,
+                        });
+                    }
+                    Tier3Job::McpServers { rpc_id, reply } => {
+                        let list = mcp_pool.server_statuses();
+                        let _ = reply.send(RpcResponse::ok(
+                            rpc_id,
+                            serde_json::to_value(list).unwrap_or(json!([])),
+                        ));
+                    }
+                    Tier3Job::McpTools { rpc_id, reply } => {
+                        let tools = mcp_pool.list_all_tools();
+                        let _ = reply.send(RpcResponse::ok(
+                            rpc_id,
+                            serde_json::to_value(tools).unwrap_or(json!([])),
+                        ));
+                    }
+                    Tier3Job::McpCall {
+                        rpc_id,
+                        params,
+                        daemon_dry_run,
+                        reply,
+                    } => {
+                        let resp = match mcp_pool.call_tool(
+                            &params.server,
+                            &params.tool,
+                            params.arguments,
+                            daemon_dry_run,
+                            params.confirmed,
+                            params.allow_live,
+                        ) {
+                            Ok(r) => {
+                                RpcResponse::ok(rpc_id, serde_json::to_value(r).unwrap_or(json!({})))
+                            }
+                            Err(e) => RpcResponse::err(rpc_id, -32030, e.to_string()),
+                        };
+                        let _ = reply.send(resp);
+                    }
+                    Tier3Job::AcpPrompt {
+                        rpc_id,
+                        params,
+                        expected_intent_epoch,
+                        expected_abort_epoch,
+                        reply,
+                    } => {
+                        let cancel = CancelHandle::new(
+                            Arc::clone(&intent_epoch),
+                            expected_intent_epoch,
+                            expected_abort_epoch,
+                        );
+                        let out = acp_client.run_prompt(
+                            &params.prompt,
+                            params.resume_session_id.as_deref(),
+                            &cancel,
+                            &observer,
+                        );
+                        if let Some(tx_reply) = reply {
+                            let resp = match out {
+                                Ok((sid, summary)) => RpcResponse::ok(
+                                    rpc_id,
+                                    json!({
+                                        "sessionId": sid,
+                                        "summary": summary,
+                                        "status": acp_client.status()
+                                    }),
+                                ),
+                                Err(e) => RpcResponse::err(rpc_id, -32031, e.to_string()),
+                            };
+                            let _ = tx_reply.send(resp);
+                        }
+                    }
+                    Tier3Job::Shutdown => {
+                        acp_client.shutdown();
+                        mcp_pool.shutdown_all();
+                        break;
+                    }
+                }
+            }
+            tracing::info!("Tier 3 external worker thread exited cleanly");
+        })
+        .map_err(|e| format!("failed spawning eh-tier3-worker: {e}"))?;
+
+    Ok((tx, openai, acp_handle, handle))
+}
+
+#[allow(clippy::too_many_arguments)]
+fn dispatch_rpc(
+    ctrl: &mut Controller,
+    pipe_name: &str,
+    voice_session: &mut Option<VoiceCaptureSession>,
+    worker_tx: &mpsc::SyncSender<WorkerJob>,
+    tier2_backend: &Arc<dyn LocalLlmBackend>,
+    tier2_tx: &mpsc::Sender<Tier2Job>,
+    tier3_provider: &Arc<OpenAiCompatProvider>,
+    acp_handle: &AcpControlHandle,
+    tier3_tx: &mpsc::Sender<Tier3Job>,
+    req: RpcRequest,
+    reply: oneshot::Sender<RpcResponse>,
+) {
+    let id = req.id;
+    let sync_resp = match req.method.as_str() {
+        methods::HELLO => {
+            let resp = HelloResponse {
+                protocol_version: PROTOCOL_VERSION.to_string(),
+                daemon_version: env!("CARGO_PKG_VERSION").to_string(),
+                capabilities: ctrl.os().capabilities(),
+                dry_run: ctrl.config().safety.dry_run,
+                pipe_name: pipe_name.to_string(),
+            };
+            RpcResponse::ok(id, serde_json::to_value(resp).unwrap_or(json!({})))
+        }
+
+        methods::STATUS => {
+            let st = ctrl.status();
+            RpcResponse::ok(id, serde_json::to_value(st).unwrap_or(json!({})))
+        }
+
+        methods::DOM_SNAPSHOT => {
+            let params: DomSnapshotParams = if req.params.is_null() {
+                DomSnapshotParams {
+                    max_elements: None,
+                    timeout_ms: None,
+                }
+            } else {
+                match serde_json::from_value(req.params) {
+                    Ok(p) => p,
+                    Err(e) => {
+                        let _ = reply.send(RpcResponse::err(id, -32602, format!("invalid params: {e}")));
+                        return;
+                    }
+                }
+            };
+            match ctrl.snapshot_dom(params.max_elements, params.timeout_ms) {
+                Ok(snap) => RpcResponse::ok(id, serde_json::to_value(snap).unwrap_or(json!({}))),
+                Err(e) => RpcResponse::err(id, -32000, e.to_string()),
+            }
+        }
+
+        methods::CAPTURE_FRAME => {
+            let params: CaptureFrameParams = if req.params.is_null() {
+                CaptureFrameParams {
+                    active_window_only: false,
+                    since_hash: None,
+                }
+            } else {
+                match serde_json::from_value(req.params) {
+                    Ok(p) => p,
+                    Err(e) => {
+                        let _ = reply.send(RpcResponse::err(id, -32602, format!("invalid params: {e}")));
+                        return;
+                    }
+                }
+            };
+            match ctrl.capture_frame(params) {
+                Ok(res) => RpcResponse::ok(id, serde_json::to_value(res).unwrap_or(json!({}))),
+                Err(e) => RpcResponse::err(id, -32000, e.to_string()),
+            }
+        }
+
+        methods::ACTION_EXECUTE => {
+            let params: ExecuteActionParams = match serde_json::from_value(req.params) {
+                Ok(p) => p,
+                Err(e) => {
+                    let _ = reply.send(RpcResponse::err(id, -32602, format!("invalid action params: {e}")));
+                    return;
+                }
+            };
+            match ctrl.execute_action(params) {
+                Ok(res) => RpcResponse::ok(id, serde_json::to_value(res).unwrap_or(json!({}))),
+                Err(e) => RpcResponse::err(id, -32001, e.to_string()),
+            }
+        }
+
+        methods::MODE_SET_DRY_RUN => {
+            let params: SetDryRunParams = match serde_json::from_value(req.params) {
+                Ok(p) => p,
+                Err(e) => {
+                    let _ = reply.send(RpcResponse::err(id, -32602, format!("invalid params: {e}")));
+                    return;
+                }
+            };
+            ctrl.set_dry_run(params.dry_run);
+            RpcResponse::ok(id, json!({ "dryRun": ctrl.config().safety.dry_run }))
+        }
+
+        methods::SESSION_ABORT => {
+            let reason = req
+                .params
+                .get("reason")
+                .and_then(|v| v.as_str())
+                .unwrap_or("rpc session.abort");
+            let epoch = ctrl.abort_now(reason);
+            RpcResponse::ok(id, json!({ "abortEpoch": epoch }))
+        }
+
+        methods::SESSION_START => {
+            let params: SessionStartParams = match serde_json::from_value(req.params) {
+                Ok(p) => p,
+                Err(e) => {
+                    let _ = reply.send(RpcResponse::err(id, -32602, format!("invalid session.start params: {e}")));
+                    return;
+                }
+            };
+            let (st, maybe_req) = ctrl.start_guided_session(params);
+            if let Some(llm_req) = maybe_req {
+                let _ = tier2_tx.send(Tier2Job::GuidedPlan { req: llm_req });
+            }
+            RpcResponse::ok(id, serde_json::to_value(st).unwrap_or(json!({})))
+        }
+
+        methods::SESSION_STEER => {
+            let params: SessionSteerParams = match serde_json::from_value(req.params) {
+                Ok(p) => p,
+                Err(e) => {
+                    let _ = reply.send(RpcResponse::err(id, -32602, format!("invalid session.steer params: {e}")));
+                    return;
+                }
+            };
+            let (steer_resp, maybe_req) = ctrl.steer_session(params);
+            if let Some(llm_req) = maybe_req {
+                let _ = tier2_tx.send(Tier2Job::GuidedPlan { req: llm_req });
+            }
+            RpcResponse::ok(id, serde_json::to_value(steer_resp).unwrap_or(json!({})))
+        }
+
+        methods::SESSION_STATUS => {
+            let st = ctrl.session_status();
+            RpcResponse::ok(id, serde_json::to_value(st).unwrap_or(json!({})))
+        }
+
+        methods::SESSION_PAUSE => {
+            let st = ctrl.pause_session();
+            RpcResponse::ok(id, serde_json::to_value(st).unwrap_or(json!({})))
+        }
+
+        methods::SESSION_RESUME => {
+            let (st, maybe_req) = ctrl.resume_session();
+            if let Some(llm_req) = maybe_req {
+                let _ = tier2_tx.send(Tier2Job::GuidedPlan { req: llm_req });
+            }
+            RpcResponse::ok(id, serde_json::to_value(st).unwrap_or(json!({})))
+        }
+
+        methods::SESSION_ANSWER => {
+            let params: SessionAnswerParams = match serde_json::from_value(req.params) {
+                Ok(p) => p,
+                Err(e) => {
+                    let _ = reply.send(RpcResponse::err(id, -32602, format!("invalid session.answer params: {e}")));
+                    return;
+                }
+            };
+            let (st, executions, maybe_req) = ctrl.answer_session(params);
+            if let Some(llm_req) = maybe_req {
+                let _ = tier2_tx.send(Tier2Job::GuidedPlan { req: llm_req });
+            }
+            RpcResponse::ok(
+                id,
+                json!({
+                    "session": st,
+                    "executions": executions
+                }),
+            )
+        }
+
+        // ---- Phase 3: Flow 1 (`Autonomous E2E` PreflightQA -> TaskSpec) ----
+        methods::AUTO_START => {
+            let params: AutoStartParams = match serde_json::from_value(req.params) {
+                Ok(p) => p,
+                Err(e) => {
+                    let _ = reply.send(RpcResponse::err(id, -32602, format!("invalid auto.start params: {e}")));
+                    return;
+                }
+            };
+            let st = ctrl.start_autonomous_preflight(params, None);
+            RpcResponse::ok(id, serde_json::to_value(st).unwrap_or(json!({})))
+        }
+
+        methods::AUTO_ANSWER => {
+            let params: AutoAnswerParams = match serde_json::from_value(req.params) {
+                Ok(p) => p,
+                Err(e) => {
+                    let _ = reply.send(RpcResponse::err(id, -32602, format!("invalid auto.answer params: {e}")));
+                    return;
+                }
+            };
+            match ctrl.answer_autonomous_preflight(params) {
+                Ok(st) => RpcResponse::ok(id, serde_json::to_value(st).unwrap_or(json!({}))),
+                Err(e) => RpcResponse::err(id, -32032, e.to_string()),
+            }
+        }
+
+        methods::AUTO_APPROVE => {
+            let params: AutoApproveParams = if req.params.is_null() {
+                AutoApproveParams::default()
+            } else {
+                match serde_json::from_value(req.params) {
+                    Ok(p) => p,
+                    Err(e) => {
+                        let _ = reply.send(RpcResponse::err(id, -32602, format!("invalid auto.approve params: {e}")));
+                        return;
+                    }
+                }
+            };
+            match ctrl.approve_autonomous_task(params) {
+                Ok((pf_st, sess_st, llm_req)) => {
+                    let _ = tier2_tx.send(Tier2Job::GuidedPlan { req: llm_req });
+                    RpcResponse::ok(
+                        id,
+                        json!({
+                            "preflight": pf_st,
+                            "session": sess_st
+                        }),
+                    )
+                }
+                Err(e) => RpcResponse::err(id, -32033, e.to_string()),
+            }
+        }
+
+        methods::AUTO_STATUS => {
+            let st = ctrl.preflight_status();
+            RpcResponse::ok(id, serde_json::to_value(st).unwrap_or(json!({})))
+        }
+
+        // ---- Tier 2 (Local Ternary Bonsai 2.5 27B) ----
+        methods::TIER2_STATUS => {
+            let st = tier2_backend.status();
+            RpcResponse::ok(id, serde_json::to_value(st).unwrap_or(json!({})))
+        }
+
+        methods::TIER2_START => {
+            let _ = tier2_tx.send(Tier2Job::Start { rpc_id: id, reply });
+            return;
+        }
+
+        methods::TIER2_UNLOAD => {
+            let _ = tier2_tx.send(Tier2Job::Unload { rpc_id: id, reply });
+            return;
+        }
+
+        methods::TIER2_PLAN => {
+            let params: Tier2PlanParams = match serde_json::from_value(req.params) {
+                Ok(p) => p,
+                Err(e) => {
+                    let _ = reply.send(RpcResponse::err(id, -32602, format!("invalid tier2.plan params: {e}")));
+                    return;
+                }
+            };
+            match ctrl.prepare_single_tier2_request(&params.prompt, params.vision_mode) {
+                Ok(llm_req) => {
+                    let _ = tier2_tx.send(Tier2Job::SinglePlan {
+                        rpc_id: id,
+                        req: llm_req,
+                        execute: params.execute,
+                        confirmed: params.confirmed,
+                        allow_live: params.allow_live,
+                        reply: Some(reply),
+                    });
+                    return;
+                }
+                Err(e) => RpcResponse::err(id, -32022, e.to_string()),
+            }
+        }
+
+        // ---- Phase 3: Tier 3 OpenAI-compatible API, MCP Client, ACP Client ----
+        methods::TIER3_STATUS => {
+            let st = tier3_provider.status();
+            RpcResponse::ok(id, serde_json::to_value(st).unwrap_or(json!({})))
+        }
+
+        methods::TIER3_PLAN => {
+            let params: Tier3PlanParams = match serde_json::from_value(req.params) {
+                Ok(p) => p,
+                Err(e) => {
+                    let _ = reply.send(RpcResponse::err(id, -32602, format!("invalid tier3.plan params: {e}")));
+                    return;
+                }
+            };
+            match ctrl.prepare_single_tier2_request(&params.prompt, params.vision_mode) {
+                Ok(llm_req) => {
+                    let _ = tier3_tx.send(Tier3Job::SinglePlan {
+                        rpc_id: id,
+                        req: llm_req,
+                        execute: params.execute,
+                        confirmed: params.confirmed,
+                        allow_live: params.allow_live,
+                        reply,
+                    });
+                    return;
+                }
+                Err(e) => RpcResponse::err(id, -32034, e.to_string()),
+            }
+        }
+
+        methods::MCP_SERVERS => {
+            let _ = tier3_tx.send(Tier3Job::McpServers { rpc_id: id, reply });
+            return;
+        }
+
+        methods::MCP_TOOLS => {
+            let _ = tier3_tx.send(Tier3Job::McpTools { rpc_id: id, reply });
+            return;
+        }
+
+        methods::MCP_CALL => {
+            let params: McpCallParams = match serde_json::from_value(req.params) {
+                Ok(p) => p,
+                Err(e) => {
+                    let _ = reply.send(RpcResponse::err(id, -32602, format!("invalid mcp.call params: {e}")));
+                    return;
+                }
+            };
+            let _ = tier3_tx.send(Tier3Job::McpCall {
+                rpc_id: id,
+                params,
+                daemon_dry_run: ctrl.config().safety.dry_run,
+                reply,
+            });
+            return;
+        }
+
+        methods::ACP_STATUS => {
+            let st = acp_handle.status();
+            RpcResponse::ok(id, serde_json::to_value(st).unwrap_or(json!({})))
+        }
+
+        methods::ACP_PROMPT => {
+            let params: AcpPromptParams = match serde_json::from_value(req.params) {
+                Ok(p) => p,
+                Err(e) => {
+                    let _ = reply.send(RpcResponse::err(id, -32602, format!("invalid acp.prompt params: {e}")));
+                    return;
+                }
+            };
+            let ep = ctrl.bump_intent_epoch();
+            let ab = eh_safety::abort_epoch();
+            if params.wait {
+                let _ = tier3_tx.send(Tier3Job::AcpPrompt {
+                    rpc_id: id,
+                    params,
+                    expected_intent_epoch: ep,
+                    expected_abort_epoch: ab,
+                    reply: Some(reply),
+                });
+                return;
+            } else {
+                let _ = tier3_tx.send(Tier3Job::AcpPrompt {
+                    rpc_id: id,
+                    params,
+                    expected_intent_epoch: ep,
+                    expected_abort_epoch: ab,
+                    reply: None,
+                });
+                RpcResponse::ok(
+                    id,
+                    json!({
+                        "dispatched": true,
+                        "intentEpoch": ep,
+                        "status": acp_handle.status()
+                    }),
+                )
+            }
+        }
+
+        methods::ACP_PERMISSION => {
+            let params: AcpPermissionParams = match serde_json::from_value(req.params) {
+                Ok(p) => p,
+                Err(e) => {
+                    let _ = reply.send(RpcResponse::err(id, -32602, format!("invalid acp.permission params: {e}")));
+                    return;
+                }
+            };
+            match acp_handle.resolve_permission(AcpPermissionDecision {
+                approve: params.approve,
+                option_id: params.option_id,
+            }) {
+                Ok(msg) => {
+                    ctrl.set_voice_hud(Some(msg.clone()), Some(2400));
+                    RpcResponse::ok(
+                        id,
+                        json!({
+                            "message": msg,
+                            "status": acp_handle.status()
+                        }),
+                    )
+                }
+                Err(e) => RpcResponse::err(id, -32035, e.to_string()),
+            }
+        }
+
+        methods::STATS => {
+            let stats = ctrl.stats();
+            RpcResponse::ok(id, serde_json::to_value(stats).unwrap_or(json!({})))
+        }
+
+        methods::OVERLAY_CONFIG => {
+            let params: OverlayConfigParams = if req.params.is_null() {
+                OverlayConfigParams::default()
+            } else {
+                match serde_json::from_value(req.params) {
+                    Ok(p) => p,
+                    Err(e) => {
+                        let _ = reply.send(RpcResponse::err(id, -32602, format!("invalid overlay config: {e}")));
+                        return;
+                    }
+                }
+            };
+            let st = ctrl.overlay_config(params);
+            RpcResponse::ok(id, serde_json::to_value(st).unwrap_or(json!({})))
+        }
+
+        methods::OVERLAY_CLEAR => {
+            let st = ctrl.overlay_clear();
+            RpcResponse::ok(id, serde_json::to_value(st).unwrap_or(json!({})))
+        }
+
+        methods::OVERLAY_STATUS => {
+            let st = ctrl.overlay_status();
+            RpcResponse::ok(id, serde_json::to_value(st).unwrap_or(json!({})))
+        }
+
+        methods::OVERLAY_DEMO => {
+            let st = ctrl.overlay_demo();
+            RpcResponse::ok(id, serde_json::to_value(st).unwrap_or(json!({})))
+        }
+
+        methods::VOICE_STATUS => {
+            let listening = voice_session.is_some();
+            let dev = voice_session.as_ref().map(|v| v.device_name.clone());
+            let st = ctrl.voice_status(listening, dev);
+            RpcResponse::ok(id, serde_json::to_value(st).unwrap_or(json!({})))
+        }
+
+        methods::VOICE_ROUTE_TEXT => {
+            let params: VoiceRouteTextParams = match serde_json::from_value(req.params) {
+                Ok(p) => p,
+                Err(e) => {
+                    let _ = reply.send(RpcResponse::err(id, -32602, format!("invalid voice route params: {e}")));
+                    return;
+                }
+            };
+            // Allow voice confirm/cancel to resolve a live ACP permission gate directly!
+            let lc = params.text.trim().to_ascii_lowercase();
+            if acp_handle.has_pending_permission() {
+                if matches!(lc.as_str(), "confirm" | "approve" | "yes" | "proceed") {
+                    if let Ok(msg) = acp_handle.resolve_permission(AcpPermissionDecision {
+                        approve: true,
+                        option_id: None,
+                    }) {
+                        ctrl.set_voice_hud(Some(msg.clone()), Some(2400));
+                        let _ = reply.send(RpcResponse::ok(
+                            id,
+                            json!({
+                                "transcript": params.text,
+                                "tier": 0,
+                                "engine": "acp_permission_bridge",
+                                "confidence": 0.99,
+                                "routeMs": 0.1,
+                                "actions": [],
+                                "escalated": false,
+                                "rationale": msg,
+                                "executions": []
+                            }),
+                        ));
+                        return;
+                    }
+                } else if matches!(lc.as_str(), "cancel" | "deny" | "no" | "reject") {
+                    if let Ok(msg) = acp_handle.resolve_permission(AcpPermissionDecision {
+                        approve: false,
+                        option_id: None,
+                    }) {
+                        ctrl.set_voice_hud(Some(msg.clone()), Some(2400));
+                        let _ = reply.send(RpcResponse::ok(
+                            id,
+                            json!({
+                                "transcript": params.text,
+                                "tier": 0,
+                                "engine": "acp_permission_bridge",
+                                "confidence": 0.99,
+                                "routeMs": 0.1,
+                                "actions": [],
+                                "escalated": false,
+                                "rationale": msg,
+                                "executions": []
+                            }),
+                        ));
+                        return;
+                    }
+                }
+            }
+
+            let res = ctrl.route_text_utterance(params);
+            RpcResponse::ok(id, serde_json::to_value(res).unwrap_or(json!({})))
+        }
+
+        methods::VOICE_START => {
+            let params: VoiceStartParams = if req.params.is_null() {
+                VoiceStartParams::default()
+            } else {
+                match serde_json::from_value(req.params) {
+                    Ok(p) => p,
+                    Err(e) => {
+                        let _ = reply.send(RpcResponse::err(id, -32602, format!("invalid voice start params: {e}")));
+                        return;
+                    }
+                }
+            };
+            if let Some(mut old) = voice_session.take() {
+                old.stop_now();
+            }
+            let dev_hint = params
+                .device
+                .as_deref()
+                .or(ctrl.config().voice.input_device.as_deref());
+            let vad_cfg = VadConfig {
+                endpoint_ms: ctrl.config().feel.vad_endpoint_ms,
+                min_rms: ctrl.config().voice.vad_min_rms,
+                min_speech_ms: 140,
+            };
+            match VoiceCaptureSession::start(dev_hint, vad_cfg, params.allow_live, worker_tx.clone())
+            {
+                Ok(session) => {
+                    let dev = session.device_name.clone();
+                    *voice_session = Some(session);
+                    ctrl.set_voice_hud(Some("MIC: LISTENING".into()), None);
+                    let st = ctrl.voice_status(true, Some(dev));
+                    RpcResponse::ok(id, serde_json::to_value(st).unwrap_or(json!({})))
+                }
+                Err(e) => RpcResponse::err(id, -32010, format!("voice start failed: {e}")),
+            }
+        }
+
+        methods::VOICE_STOP => {
+            if let Some(mut s) = voice_session.take() {
+                s.stop_now();
+            }
+            ctrl.set_voice_hud(None, None);
+            let st = ctrl.voice_status(false, None);
+            RpcResponse::ok(id, serde_json::to_value(st).unwrap_or(json!({})))
+        }
+
+        methods::VOICE_ENROLL => {
+            let params: VoiceEnrollParams = match serde_json::from_value(req.params) {
+                Ok(p) => p,
+                Err(e) => {
+                    let _ = reply.send(RpcResponse::err(id, -32602, format!("invalid enroll params: {e}")));
+                    return;
+                }
+            };
+            if voice_session.is_some() {
+                let _ = reply.send(RpcResponse::err(
+                    id,
+                    -32011,
+                    "stop live voice listening (`eh-cli voice stop`) before enrolling a reflex",
+                ));
+                return;
+            }
+            let dev_hint = params
+                .device
+                .as_deref()
+                .or(ctrl.config().voice.input_device.as_deref());
+            ctrl.set_voice_hud(
+                Some(format!("ENROLLING: SAY '{}'...", params.command)),
+                None,
+            );
+            match eh_audio::record_fixed_pcm(params.duration_ms, dev_hint) {
+                Ok(pcm) => match ctrl.enroll_voice_reflex(params.command, &pcm) {
+                    Ok(resp) => RpcResponse::ok(id, serde_json::to_value(resp).unwrap_or(json!({}))),
+                    Err(e) => {
+                        ctrl.set_voice_hud(None, None);
+                        RpcResponse::err(id, -32012, format!("enroll failed: {e}"))
+                    }
+                },
+                Err(e) => {
+                    ctrl.set_voice_hud(None, None);
+                    RpcResponse::err(id, -32012, format!("mic recording failed: {e}"))
+                }
+            }
+        }
+
+        other => RpcResponse::err(id, -32601, format!("method not found: {other}")),
+    };
+
+    let _ = reply.send(sync_resp);
+}
+
+fn handle_guided_outcome(
+    outcome: GuidedStepOutcome,
+    tx_self: &mpsc::SyncSender<WorkerJob>,
+    tier3_tx: &mpsc::Sender<Tier3Job>,
+    rt_handle: &tokio::runtime::Handle,
+) {
+    match outcome {
+        GuidedStepOutcome::ScheduleNextStep {
+            session_id,
+            expected_epoch,
+            delay_ms,
+        } => {
+            let tx_delay = tx_self.clone();
+            rt_handle.spawn(async move {
+                tokio::time::sleep(Duration::from_millis(delay_ms)).await;
+                let _ = tx_delay.try_send(WorkerJob::GuidedNextStep {
+                    session_id,
+                    expected_epoch,
+                });
+            });
+        }
+        GuidedStepOutcome::EscalateToTier3 {
+            req,
+            prefer_acp,
+            reason,
+            ..
+        } => {
+            let _ = tier3_tx.send(Tier3Job::GuidedEscalate {
+                req,
+                prefer_acp,
+                reason,
+            });
+        }
+        GuidedStepOutcome::Idle => {}
+    }
+}
+
+fn spawn_os_worker(
+    cfg: EventHorizonConfig,
+    pipe_name: String,
+    use_mock: bool,
+    mock_delay_ms: u64,
+    no_overlay: bool,
+    rt_handle: tokio::runtime::Handle,
+) -> Result<(mpsc::SyncSender<WorkerJob>, std::thread::JoinHandle<()>), String> {
+    let (tx, rx) = mpsc::sync_channel::<WorkerJob>(128);
+    let tx_self = tx.clone();
+    let (init_tx, init_rx) = mpsc::sync_channel::<Result<(), String>>(1);
+
+    let handle = std::thread::Builder::new()
+        .name("eh-os-worker".into())
+        .spawn(move || {
+            let backend: Box<dyn OsBackend> = if use_mock {
+                Box::new(eh_os::mock::MockOsBackend::new())
+            } else {
+                match eh_os::create_default_backend() {
+                    Ok(b) => b,
+                    Err(e) => {
+                        let _ = init_tx.send(Err(e.to_string()));
+                        return;
+                    }
+                }
+            };
+
+            let mut cfg = cfg;
+            if no_overlay {
+                cfg.overlay.enabled = false;
+            }
+            let overlay = eh_overlay::create_default_overlay(
+                cfg.overlay.clone(),
+                use_mock || no_overlay,
+            );
+            let ov_status = overlay.status();
+
+            let tier2_backend: Arc<dyn LocalLlmBackend> = if use_mock {
+                Arc::new(MockLlmBackend::new(mock_delay_ms))
+            } else {
+                Arc::new(ManagedLlamaServer::new(cfg.tier2.clone()))
+            };
+            let t2_st = tier2_backend.status();
+            let eager_start_t2 = cfg.tier2.enabled && !cfg.tier2.lazy_start && !use_mock;
+            let cfg_for_t3 = cfg.clone();
+
+            let caps = backend.capabilities();
+            let mut ctrl = Controller::with_overlay(backend, overlay, cfg);
+            let intent_epoch_handle = ctrl.intent_epoch_handle();
+
+            let (tier2_tx, tier2_handle) = match spawn_tier2_worker(
+                Arc::clone(&tier2_backend),
+                Arc::clone(&intent_epoch_handle),
+                tx_self.clone(),
+            ) {
+                Ok(pair) => pair,
+                Err(e) => {
+                    let _ = init_tx.send(Err(e));
+                    return;
+                }
+            };
+
+            let (tier3_tx, tier3_provider, acp_handle, tier3_handle) = match spawn_tier3_worker(
+                cfg_for_t3,
+                pipe_name.clone(),
+                intent_epoch_handle,
+                tx_self.clone(),
+            ) {
+                Ok(quad) => quad,
+                Err(e) => {
+                    let _ = init_tx.send(Err(e));
+                    return;
+                }
+            };
+
+            let voice_st = ctrl.voice_status(false, None);
+            let t3_st = tier3_provider.status();
+            let acp_st = acp_handle.status();
+            tracing::info!(
+                platform = %caps.platform,
+                dry_run = ctrl.config().safety.dry_run,
+                overlay_backend = %ov_status.backend,
+                whistle_loaded = voice_st.whistle_loaded,
+                needle_loaded = voice_st.needle_loaded,
+                tier2_backend = %t2_st.backend,
+                tier2_quant = %t2_st.quant_format,
+                tier3_enabled = t3_st.enabled,
+                acp_enabled = acp_st.enabled,
+                mcp_servers = ctrl.config().mcp_servers.len(),
+                "Event Horizon worker initialized (Phases 0-3 active)"
+            );
+
+            if eager_start_t2 {
+                let (dummy_tx, _dummy_rx) = oneshot::channel();
+                let _ = tier2_tx.send(Tier2Job::Start {
+                    rpc_id: 0,
+                    reply: dummy_tx,
+                });
+            }
+
+            let _ = init_tx.send(Ok(()));
+            let mut voice_session: Option<VoiceCaptureSession> = None;
+
+            while let Ok(job) = rx.recv() {
+                match job {
+                    WorkerJob::Rpc { req, reply } => {
+                        dispatch_rpc(
+                            &mut ctrl,
+                            &pipe_name,
+                            &mut voice_session,
+                            &tx_self,
+                            &tier2_backend,
+                            &tier2_tx,
+                            &tier3_provider,
+                            &acp_handle,
+                            &tier3_tx,
+                            req,
+                            reply,
+                        );
+                    }
+                    WorkerJob::SyncAbort => {
+                        let _ = ctrl.sync_abort_state();
+                    }
+                    WorkerJob::HudBanner { text, ttl_ms } => {
+                        ctrl.set_voice_hud(Some(text), ttl_ms);
+                    }
+                    WorkerJob::VoiceSpeechStart => {
+                        ctrl.barge_in();
+                    }
+                    WorkerJob::VoiceUtterance { pcm, allow_live } => {
+                        let still_listening = voice_session.is_some();
+
+                        // If an ACP permission prompt is awaiting user approval, handle voice confirm/deny first!
+                        if acp_handle.has_pending_permission() {
+                            if let Ok(text) = ctrl.transcribe_voice_audio(&pcm) {
+                                let lc = text.trim().to_ascii_lowercase();
+                                if matches!(lc.as_str(), "confirm" | "approve" | "yes" | "proceed") {
+                                    if let Ok(msg) = acp_handle.resolve_permission(AcpPermissionDecision {
+                                        approve: true,
+                                        option_id: None,
+                                    }) {
+                                        ctrl.set_voice_hud(Some(msg), Some(2400));
+                                    }
+                                    continue;
+                                } else if matches!(lc.as_str(), "cancel" | "deny" | "no" | "reject") {
+                                    if let Ok(msg) = acp_handle.resolve_permission(AcpPermissionDecision {
+                                        approve: false,
+                                        option_id: None,
+                                    }) {
+                                        ctrl.set_voice_hud(Some(msg), Some(2400));
+                                    }
+                                    continue;
+                                }
+                            }
+                        }
+
+                        if ctrl.has_active_guided_session() {
+                            match ctrl.transcribe_voice_audio(&pcm) {
+                                Ok(text) if !text.is_empty() => {
+                                    let (steer_resp, maybe_req) = ctrl.steer_session(SessionSteerParams {
+                                        text,
+                                        allow_live,
+                                    });
+                                    tracing::info!(
+                                        kind = ?steer_resp.kind,
+                                        cancelled_inflight = steer_resp.cancelled_inflight,
+                                        epoch = steer_resp.intent_epoch,
+                                        "Active session steered by voice"
+                                    );
+                                    if let Some(llm_req) = maybe_req {
+                                        let _ = tier2_tx.send(Tier2Job::GuidedPlan { req: llm_req });
+                                    }
+                                }
+                                Ok(_) => {
+                                    if still_listening {
+                                        ctrl.set_voice_hud(Some("MIC: LISTENING".into()), None);
+                                    }
+                                }
+                                Err(e) => {
+                                    tracing::warn!(error = %e, "Voice steering transcription failed");
+                                }
+                            }
+                            continue;
+                        }
+
+                        match ctrl.process_voice_audio(&pcm, allow_live, still_listening) {
+                            Ok(res) if !res.transcript.is_empty() => {
+                                if res.escalated
+                                    && ctrl.config().tier2.enabled
+                                    && ctrl.config().tier2.auto_escalate_voice
+                                {
+                                    if let Ok(llm_req) =
+                                        ctrl.prepare_single_tier2_request(&res.transcript, None)
+                                    {
+                                        let _ = tier2_tx.send(Tier2Job::SinglePlan {
+                                            rpc_id: 0,
+                                            req: llm_req,
+                                            execute: true,
+                                            confirmed: false,
+                                            allow_live,
+                                            reply: None,
+                                        });
+                                    }
+                                }
+                            }
+                            Ok(_) => {}
+                            Err(e) => {
+                                tracing::warn!(error = %e, "Voice utterance routing failed");
+                                if still_listening {
+                                    ctrl.set_voice_hud(Some("MIC: LISTENING".into()), None);
+                                }
+                            }
+                        }
+                    }
+                    WorkerJob::SingleTier2Finished {
+                        rpc_id,
+                        req_intent_epoch,
+                        req_abort_epoch,
+                        execute,
+                        confirmed,
+                        allow_live,
+                        result,
+                        reply,
+                    } => {
+                        let resp = match result {
+                            Ok(llm_res) => {
+                                let out = ctrl.apply_single_tier2_result(
+                                    req_intent_epoch,
+                                    req_abort_epoch,
+                                    llm_res,
+                                    execute,
+                                    confirmed,
+                                    allow_live,
+                                );
+                                RpcResponse::ok(rpc_id, serde_json::to_value(out).unwrap_or(json!({})))
+                            }
+                            Err(e) => {
+                                ctrl.set_voice_hud(Some(format!("T2 ERR: {e}")), Some(3000));
+                                RpcResponse::err(rpc_id, -32023, e.to_string())
+                            }
+                        };
+                        if let Some(tx_reply) = reply {
+                            let _ = tx_reply.send(resp);
+                        }
+                    }
+                    WorkerJob::SingleTier3Finished {
+                        rpc_id,
+                        req_intent_epoch,
+                        req_abort_epoch,
+                        execute,
+                        confirmed,
+                        allow_live,
+                        result,
+                        reply,
+                    } => {
+                        let resp = match result {
+                            Ok(t3_res) => {
+                                let out = ctrl.apply_single_tier3_result(
+                                    req_intent_epoch,
+                                    req_abort_epoch,
+                                    t3_res,
+                                    execute,
+                                    confirmed,
+                                    allow_live,
+                                );
+                                RpcResponse::ok(rpc_id, serde_json::to_value(out).unwrap_or(json!({})))
+                            }
+                            Err(e) => {
+                                ctrl.set_voice_hud(Some(format!("T3 ERR: {e}")), Some(3000));
+                                RpcResponse::err(rpc_id, -32036, e.to_string())
+                            }
+                        };
+                        let _ = reply.send(resp);
+                    }
+                    WorkerJob::GuidedTier2Finished {
+                        session_id,
+                        req_intent_epoch,
+                        req_abort_epoch,
+                        result,
+                    } => {
+                        let outcome = ctrl.apply_guided_tier2_result(
+                            session_id,
+                            req_intent_epoch,
+                            req_abort_epoch,
+                            result,
+                        );
+                        handle_guided_outcome(outcome, &tx_self, &tier3_tx, &rt_handle);
+                    }
+                    WorkerJob::GuidedTier3Finished {
+                        session_id,
+                        req_intent_epoch,
+                        req_abort_epoch,
+                        result,
+                    } => {
+                        let outcome = ctrl.apply_guided_tier3_result(
+                            session_id,
+                            req_intent_epoch,
+                            req_abort_epoch,
+                            result,
+                        );
+                        handle_guided_outcome(outcome, &tx_self, &tier3_tx, &rt_handle);
+                    }
+                    WorkerJob::GuidedNextStep {
+                        session_id,
+                        expected_epoch,
+                    } => {
+                        if let Some(llm_req) =
+                            ctrl.prepare_guided_next_step(session_id, expected_epoch)
+                        {
+                            let _ = tier2_tx.send(Tier2Job::GuidedPlan { req: llm_req });
+                        }
+                    }
+                    WorkerJob::Shutdown => {
+                        break;
+                    }
+                }
+            }
+
+            if let Some(mut s) = voice_session.take() {
+                s.stop_now();
+            }
+            let _ = ctrl.abort_now("daemon shutdown");
+            let _ = tier2_tx.send(Tier2Job::Shutdown);
+            let _ = tier3_tx.send(Tier3Job::Shutdown);
+            let _ = tier2_handle.join();
+            let _ = tier3_handle.join();
+            tracing::info!("OS worker thread exited cleanly");
+        })
+        .map_err(|e| format!("failed spawning eh-os-worker: {e}"))?;
+
+    match init_rx.recv() {
+        Ok(Ok(())) => Ok((tx, handle)),
+        Ok(Err(e)) => Err(e),
+        Err(_) => Err("eh-os-worker exited prematurely during startup".into()),
+    }
+}
+
+async fn handle_stream<S>(stream: S, worker_tx: mpsc::SyncSender<WorkerJob>)
+where
+    S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin,
+{
+    let (reader, mut writer) = tokio::io::split(stream);
+    let mut lines = BufReader::new(reader).lines();
+
+    while let Ok(Some(line)) = lines.next_line().await {
+        let trimmed = line.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+
+        let resp = match serde_json::from_str::<RpcRequest>(trimmed) {
+            Ok(req) => {
+                let (reply_tx, reply_rx) = oneshot::channel();
+                if worker_tx.send(WorkerJob::Rpc { req, reply: reply_tx }).is_err() {
+                    RpcResponse::err(0, -32002, "daemon worker unavailable")
+                } else {
+                    match reply_rx.await {
+                        Ok(r) => r,
+                        Err(_) => RpcResponse::err(0, -32002, "daemon worker dropped response"),
+                    }
+                }
+            }
+            Err(e) => RpcResponse::err(0, -32700, format!("parse error: {e}")),
+        };
+
+        let Ok(mut payload) = serde_json::to_string(&resp) else {
+            break;
+        };
+        payload.push('\n');
+        if writer.write_all(payload.as_bytes()).await.is_err() {
+            break;
+        }
+        let _ = writer.flush().await;
+    }
+}
+
+#[cfg(windows)]
+async fn run_ipc_server(pipe_name: String, worker_tx: mpsc::SyncSender<WorkerJob>) -> std::io::Result<()> {
+    use tokio::net::windows::named_pipe::ServerOptions;
+
+    let mut server = ServerOptions::new()
+        .first_pipe_instance(true)
+        .create(&pipe_name)?;
+
+    tracing::info!(pipe = %pipe_name, "ehd JSON-RPC server listening on Windows Named Pipe");
+
+    loop {
+        tokio::select! {
+            _ = tokio::signal::ctrl_c() => {
+                tracing::info!("Received Ctrl+C — shutting down ehd");
+                break;
+            }
+            res = server.connect() => {
+                res?;
+                let connected = server;
+                server = ServerOptions::new().create(&pipe_name)?;
+                let tx = worker_tx.clone();
+                tokio::spawn(async move {
+                    handle_stream(connected, tx).await;
+                });
+            }
+        }
+    }
+
+    Ok(())
+}
+
+#[cfg(not(windows))]
+async fn run_ipc_server(socket_path: String, worker_tx: mpsc::SyncSender<WorkerJob>) -> std::io::Result<()> {
+    use tokio::net::UnixListener;
+
+    let _ = std::fs::remove_file(&socket_path);
+    let listener = UnixListener::bind(&socket_path)?;
+    tracing::info!(socket = %socket_path, "ehd JSON-RPC server listening on Unix domain socket");
+
+    loop {
+        tokio::select! {
+            _ = tokio::signal::ctrl_c() => {
+                tracing::info!("Received Ctrl+C — shutting down ehd");
+                break;
+            }
+            res = listener.accept() => {
+                let (stream, _) = res?;
+                let tx = worker_tx.clone();
+                tokio::spawn(async move {
+                    handle_stream(stream, tx).await;
+                });
+            }
+        }
+    }
+
+    let _ = std::fs::remove_file(&socket_path);
+    Ok(())
+}
+
+fn main() {
+    let args = Args::parse();
+
+    // Crucial for `--mcp-stdio`: direct ALL logs to stderr so stdout stays 100% pure MCP JSON-RPC,
+    // and avoid nesting Tokio runtimes when bridging synchronously to the daemon Named Pipe!
+    if args.mcp_stdio {
+        tracing_subscriber::fmt()
+            .with_writer(std::io::stderr)
+            .with_env_filter(
+                tracing_subscriber::EnvFilter::try_from_default_env()
+                    .unwrap_or_else(|_| tracing_subscriber::EnvFilter::new("warn")),
+            )
+            .with_target(false)
+            .init();
+
+        let cfg = load_config(args.config, args.live);
+        let pipe_name = args.pipe.unwrap_or_else(default_ipc_endpoint);
+        if let Err(e) = mcp_server::run_mcp_stdio_server(
+            cfg,
+            pipe_name,
+            args.mock,
+            args.standalone,
+            args.no_overlay,
+        ) {
+            eprintln!("ehd --mcp-stdio error: {e}");
+            std::process::exit(1);
+        }
+        return;
+    }
+
+    let rt = tokio::runtime::Builder::new_multi_thread()
+        .enable_all()
+        .build()
+        .expect("failed building Tokio runtime");
+    rt.block_on(run_daemon(args));
+}
+
+async fn run_daemon(args: Args) {
+    tracing_subscriber::fmt()
+        .with_env_filter(
+            tracing_subscriber::EnvFilter::try_from_default_env()
+                .unwrap_or_else(|_| tracing_subscriber::EnvFilter::new("info")),
+        )
+        .with_target(false)
+        .init();
+
+    let cfg = load_config(args.config, args.live);
+    let pipe_name = args.pipe.unwrap_or_else(default_ipc_endpoint);
+
+    // 1. Spawn dedicated global double-Esc kill switch thread (outside Tokio!)
+    let _kill_switch = if !args.mock {
+        match eh_safety::spawn_kill_switch_watchdog(cfg.safety.kill_switch_window_ms) {
+            Ok(h) => Some(h),
+            Err(e) => {
+                tracing::error!(error = %e, "Failed starting kill-switch watchdog");
+                None
+            }
+        }
+    } else {
+        tracing::info!("Running in --mock mode (WH_KEYBOARD_LL kill-switch hook disabled)");
+        None
+    };
+
+    // 2. Spawn dedicated OS worker + Tier 2 worker + Tier 3 (API/MCP/ACP) worker
+    let rt_handle = tokio::runtime::Handle::current();
+    let (worker_tx, worker_handle) = match spawn_os_worker(
+        cfg,
+        pipe_name.clone(),
+        args.mock,
+        args.mock_delay_ms,
+        args.no_overlay,
+        rt_handle,
+    ) {
+        Ok(pair) => pair,
+        Err(e) => {
+            tracing::error!(error = %e, "Failed initializing Event Horizon OS worker");
+            std::process::exit(1);
+        }
+    };
+
+    // 2b. Atomic abort-epoch watcher so double-Esc immediately flashes HUD & cancels Tier 2/3/ACP
+    let abort_tx = worker_tx.clone();
+    let abort_watcher = tokio::spawn(async move {
+        let mut seen = eh_safety::abort_epoch();
+        let mut interval = tokio::time::interval(Duration::from_millis(80));
+        loop {
+            interval.tick().await;
+            let now = eh_safety::abort_epoch();
+            if now != seen {
+                seen = now;
+                if abort_tx.try_send(WorkerJob::SyncAbort).is_err() {
+                    break;
+                }
+            }
+        }
+    });
+
+    // 3. Run local IPC JSON-RPC server until Ctrl+C
+    let shutdown_tx = worker_tx.clone();
+    if let Err(e) = run_ipc_server(pipe_name, worker_tx).await {
+        tracing::error!(error = %e, "IPC server error");
+        abort_watcher.abort();
+        let _ = shutdown_tx.send(WorkerJob::Shutdown);
+        std::process::exit(1);
+    }
+
+    abort_watcher.abort();
+    let _ = shutdown_tx.send(WorkerJob::Shutdown);
+    let _ = worker_handle.join();
+}

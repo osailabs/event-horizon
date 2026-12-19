@@ -1,0 +1,3032 @@
+//! Unified Event Horizon control state machine & verified action execution pipeline.
+
+use std::collections::BTreeMap;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::Arc;
+use std::time::{Duration, Instant};
+
+use eh_core::{
+    Action, ControlMode, EscalationPolicy, EventHorizonConfig, PreflightQuestion, PreflightRound,
+    Rect, RiskClass, SessionPhase, SteerKind, TaskSpec, UiSnapshot, VisionFallbackMode, WindowInfo,
+};
+use eh_llama::{LlmActionRequest, LlmActionResponse, LlmError};
+use eh_os::{
+    CaptureResult, CaptureTarget, CapturedFrame, LowLevelEvent, OsBackend, OsError, SnapshotOpts,
+    UiScope,
+};
+use eh_overlay::{HighlightKind, NoopOverlay, OverlaySink, TargetHighlight};
+use eh_proto::{
+    validate_action, AutoAnswerParams, AutoApproveParams, AutoStartParams, CaptureFrameParams,
+    CaptureFrameResponse, ExecuteActionParams, ExecuteActionResponse, OverlayConfigParams,
+    OverlayStatusResponse, PreflightStatusResponse, SessionAnswerParams, SessionStartParams,
+    SessionStatusResponse, SessionSteerParams, SessionSteerResponse, StatusResponse,
+    Tier2PlanResponse, Tier3PlanResponse, VoiceEnrollResponse, VoiceRouteResponse,
+    VoiceRouteTextParams, VoiceStatusResponse,
+};
+use eh_router::{RouteDecision, SpecialCommand, VoiceRouter};
+use eh_safety::{abort_epoch, classify_risk, trigger_global_abort, LoopDetector};
+use eh_telemetry::{ActionTrace, FlightRecorder, TelemetryStats, TraceOutcome};
+use eh_tier3::openai::{PreflightSynthesis, Tier3ActionResult};
+use eh_tier3::Tier3Error;
+use thiserror::Error;
+
+/// Hard cap on concise Flow 1 `PreflightQA` rounds per `docs/02-tiered-control.md`.
+pub const MAX_PREFLIGHT_ROUNDS: u8 = 3;
+
+#[derive(Debug, Error)]
+pub enum ControlError {
+    #[error("protocol validation error: {0}")]
+    Proto(#[from] eh_proto::ProtoError),
+    #[error("OS backend error: {0}")]
+    Os(#[from] OsError),
+    #[error("action aborted by global kill switch (epoch {0})")]
+    Aborted(u64),
+    #[error("session state error: {0}")]
+    InvalidState(String),
+}
+
+/// Outcome returned after applying an asynchronous Tier 2/3 session plan.
+#[derive(Debug, Clone)]
+pub enum GuidedStepOutcome {
+    /// Schedule the next observation + Tier 2 planning pass after `delay_ms` settle time.
+    ScheduleNextStep {
+        session_id: u64,
+        expected_epoch: u64,
+        delay_ms: u64,
+    },
+    /// Escalate recovery cleanly to Tier 3 (OpenAI-compatible API or ACP agent) under the same epoch.
+    EscalateToTier3 {
+        session_id: u64,
+        expected_epoch: u64,
+        req: LlmActionRequest,
+        prefer_acp: bool,
+        reason: String,
+    },
+    /// Stop stepping for now (completed, paused, awaiting confirmation/answer, cancelled, or error).
+    Idle,
+}
+
+#[derive(Debug, Clone)]
+struct PreflightSession {
+    session_id: u64,
+    goal: String,
+    max_steps: u32,
+    vision_mode: VisionFallbackMode,
+    escalation_policy: EscalationPolicy,
+    allow_live: bool,
+    round: u8,
+    rounds: Vec<PreflightRound>,
+    proposed_spec: Option<TaskSpec>,
+    locked_spec: Option<TaskSpec>,
+}
+
+#[derive(Debug, Clone)]
+struct GuidedSession {
+    session_id: u64,
+    mode: ControlMode,
+    goal: String,
+    allow_live: bool,
+    vision_mode: VisionFallbackMode,
+    max_steps: u32,
+    step_count: u32,
+    active: bool,
+    inflight_epoch: Option<u64>,
+    cancelled_decodes: u32,
+    stale_dropped: u32,
+    constraints: Vec<String>,
+    history: Vec<String>,
+    pending_question: Option<(String, Vec<String>)>,
+    last_plan_summary: Option<String>,
+    completed_summary: Option<String>,
+    task_spec: Option<TaskSpec>,
+}
+
+impl GuidedSession {
+    fn push_history(&mut self, entry: String) {
+        self.history.push(entry);
+        if self.history.len() > 24 {
+            let excess = self.history.len() - 24;
+            self.history.drain(0..excess);
+        }
+    }
+}
+
+pub struct Controller {
+    os: Box<dyn OsBackend>,
+    overlay: Box<dyn OverlaySink>,
+    router: VoiceRouter,
+    config: EventHorizonConfig,
+    recorder: FlightRecorder,
+    loop_detector: LoopDetector,
+    phase: SessionPhase,
+    intent_epoch: Arc<AtomicU64>,
+    state_seq: u64,
+    last_observed_abort_epoch: u64,
+    last_snapshot: Option<UiSnapshot>,
+    pending_confirm: Option<(Action, u8, f32, bool, String)>,
+    next_session_id: u64,
+    guided: Option<GuidedSession>,
+    preflight: Option<PreflightSession>,
+}
+
+impl Controller {
+    pub fn new(os: Box<dyn OsBackend>, config: EventHorizonConfig) -> Self {
+        let overlay = Box::new(NoopOverlay::new(config.overlay.clone()));
+        Self::with_components(os, overlay, VoiceRouter::new_tier0_only(), config)
+    }
+
+    pub fn with_overlay(
+        os: Box<dyn OsBackend>,
+        overlay: Box<dyn OverlaySink>,
+        config: EventHorizonConfig,
+    ) -> Self {
+        let router = VoiceRouter::new(&config.voice);
+        Self::with_components(os, overlay, router, config)
+    }
+
+    pub fn with_components(
+        os: Box<dyn OsBackend>,
+        overlay: Box<dyn OverlaySink>,
+        router: VoiceRouter,
+        config: EventHorizonConfig,
+    ) -> Self {
+        overlay.set_dry_run(config.safety.dry_run);
+        let jsonl = if config.telemetry.persist_jsonl {
+            Some("event-horizon-traces.jsonl".into())
+        } else {
+            None
+        };
+        let recorder = FlightRecorder::new(config.telemetry.ring_capacity, jsonl);
+        Self {
+            os,
+            overlay,
+            router,
+            config,
+            recorder,
+            loop_detector: LoopDetector::default(),
+            phase: SessionPhase::Idle,
+            intent_epoch: Arc::new(AtomicU64::new(0)),
+            state_seq: 0,
+            last_observed_abort_epoch: abort_epoch(),
+            last_snapshot: None,
+            pending_confirm: None,
+            next_session_id: 1,
+            guided: None,
+            preflight: None,
+        }
+    }
+
+    pub fn os(&self) -> &dyn OsBackend {
+        self.os.as_ref()
+    }
+
+    pub fn config(&self) -> &EventHorizonConfig {
+        &self.config
+    }
+
+    pub fn intent_epoch_handle(&self) -> Arc<AtomicU64> {
+        Arc::clone(&self.intent_epoch)
+    }
+
+    pub fn current_intent_epoch(&self) -> u64 {
+        self.intent_epoch.load(Ordering::Acquire)
+    }
+
+    pub fn bump_intent_epoch(&self) -> u64 {
+        self.intent_epoch.fetch_add(1, Ordering::SeqCst) + 1
+    }
+
+    pub fn has_active_guided_session(&self) -> bool {
+        self.guided.as_ref().map(|g| g.active).unwrap_or(false)
+    }
+
+    pub fn overlay_config(&mut self, patch: OverlayConfigParams) -> OverlayStatusResponse {
+        let st = self.overlay.apply_config(patch);
+        self.config.overlay.enabled = st.enabled;
+        self.config.overlay.show_badges = st.show_badges;
+        self.config.overlay.show_dirty_tiles = st.show_dirty_tiles;
+        st
+    }
+
+    pub fn overlay_clear(&mut self) -> OverlayStatusResponse {
+        self.overlay.clear()
+    }
+
+    pub fn overlay_status(&self) -> OverlayStatusResponse {
+        self.overlay.status()
+    }
+
+    pub fn overlay_demo(&self) -> OverlayStatusResponse {
+        self.overlay.show_demo();
+        self.overlay.status()
+    }
+
+    pub fn set_voice_hud(&self, banner: Option<String>, ttl_ms: Option<u64>) {
+        self.overlay.set_voice_banner(banner, ttl_ms);
+    }
+
+    pub fn barge_in(&mut self) {
+        if self.config.feel.barge_in_enabled {
+            self.bump_intent_epoch();
+            if let Some(ref mut g) = self.guided {
+                if g.active && g.inflight_epoch.is_some() {
+                    g.inflight_epoch = None;
+                    g.cancelled_decodes += 1;
+                    self.phase = SessionPhase::Steering;
+                }
+            }
+            self.overlay
+                .set_voice_banner(Some("MIC: SPEAKING...".into()), None);
+        }
+    }
+
+    pub fn voice_status(&self, listening: bool, mic_device: Option<String>) -> VoiceStatusResponse {
+        VoiceStatusResponse {
+            cactus_available: self.router.cactus_available(),
+            whistle_loaded: self.router.whistle_loaded(),
+            needle_loaded: self.router.needle_loaded(),
+            listening,
+            mic_device,
+            enrolled_reflexes: self.router.enrolled_reflexes(),
+            bias_term_count: self.router.bias_term_count(),
+            last_transcript: self.router.last_transcript.clone(),
+            last_tier: self.router.last_tier,
+            last_route_ms: self.router.last_route_ms,
+            error: self.router.init_error(),
+        }
+    }
+
+    pub fn enroll_voice_reflex(
+        &mut self,
+        command: String,
+        pcm_16k: &[f32],
+    ) -> Result<VoiceEnrollResponse, String> {
+        let (frame_count, total_enrolled) = self
+            .router
+            .enroll_speech_reflex(command.clone(), pcm_16k)
+            .map_err(|e| e.to_string())?;
+        self.overlay.set_voice_banner(
+            Some(format!("ENROLLED T0: '{command}' ({frame_count} frames)")),
+            Some(2500),
+        );
+        Ok(VoiceEnrollResponse {
+            command,
+            frame_count,
+            total_enrolled,
+        })
+    }
+
+    /// Route a text utterance through Tier 0 + Tier 1 Needle 3 and optionally execute it.
+    pub fn route_text_utterance(&mut self, params: VoiceRouteTextParams) -> VoiceRouteResponse {
+        let _ = self.sync_abort_state();
+        let feel = self.config.feel.clone();
+
+        // Check universal instant special reflexes (stop/abort/confirm/cancel) BEFORE refreshing DOM
+        // so pending confirmation handles stay bound to their verified snapshot_id!
+        if let Some(special_dec) = eh_router::parse_tier0_command(&params.text, self.last_snapshot.as_ref(), &feel) {
+            if special_dec.special.is_some() {
+                return self.apply_route_decision(
+                    special_dec,
+                    params.execute,
+                    params.confirmed,
+                    params.allow_live,
+                );
+            }
+        }
+
+        if params.refresh_dom {
+            let _ = self.snapshot_dom(None, None);
+        }
+        let snap = self.last_snapshot.clone();
+        let decision = self.router.route_text(&params.text, snap.as_ref(), &feel);
+        self.apply_route_decision(decision, params.execute, params.confirmed, params.allow_live)
+    }
+
+    /// Transcribe 16 kHz spoken audio using Whistle with dynamic `#N` UI biasing
+    /// (used when steering an active Flow 2 Guided Session by voice).
+    pub fn transcribe_voice_audio(&mut self, pcm_16k: &[f32]) -> Result<String, String> {
+        let snap = self.last_snapshot.clone();
+        let max_terms = self.config.voice.dynamic_bias_max_terms;
+        self.router
+            .transcribe_audio(pcm_16k, snap.as_ref(), max_terms)
+            .map_err(|e| e.to_string())
+    }
+
+    /// Route a finalized 16 kHz mono spoken utterance (Whistle 80 ms embed -> Whistle ASR -> Tier 0/1)
+    /// and execute it through safety & dry-run gates.
+    pub fn process_voice_audio(
+        &mut self,
+        pcm_16k: &[f32],
+        allow_live: bool,
+        listening_after: bool,
+    ) -> Result<VoiceRouteResponse, String> {
+        let _ = self.sync_abort_state();
+        if self.pending_confirm.is_none() {
+            let _ = self.snapshot_dom(None, None);
+        }
+        let snap = self.last_snapshot.clone();
+        let feel = self.config.feel.clone();
+        let max_terms = self.config.voice.dynamic_bias_max_terms;
+        let decision = self
+            .router
+            .route_audio(pcm_16k, snap.as_ref(), &feel, max_terms)
+            .map_err(|e| e.to_string())?;
+
+        if decision.transcript.is_empty() && decision.special.is_none() && decision.actions.is_empty() {
+            if listening_after {
+                self.overlay
+                    .set_voice_banner(Some("MIC: LISTENING".into()), None);
+            }
+            return Ok(VoiceRouteResponse {
+                transcript: String::new(),
+                tier: 0,
+                engine: decision.engine,
+                confidence: 0.0,
+                route_ms: decision.route_ms,
+                actions: vec![],
+                escalated: false,
+                rationale: decision.rationale,
+                executions: vec![],
+            });
+        }
+
+        let resp = self.apply_route_decision(decision, true, false, allow_live);
+        if listening_after {
+            let banner = if resp.escalated {
+                format!("T2 ESCALATE ({:.0}ms): \"{}\"", resp.route_ms, resp.transcript)
+            } else {
+                format!("T{} ({:.0}ms): \"{}\"", resp.tier, resp.route_ms, resp.transcript)
+            };
+            self.overlay.set_voice_banner(Some(banner), None);
+        }
+        Ok(resp)
+    }
+
+    fn apply_route_decision(
+        &mut self,
+        decision: RouteDecision,
+        execute: bool,
+        confirmed: bool,
+        allow_live: bool,
+    ) -> VoiceRouteResponse {
+        if !decision.transcript.is_empty() {
+            let banner = if decision.escalated {
+                format!("T2 ESCALATE ({:.0}ms): \"{}\"", decision.route_ms, decision.transcript)
+            } else {
+                format!(
+                    "T{} ({:.0}ms): \"{}\"",
+                    decision.tier, decision.route_ms, decision.transcript
+                )
+            };
+            self.overlay.set_voice_banner(Some(banner), Some(2600));
+        }
+
+        let mut executions = Vec::new();
+        if execute {
+            match decision.special {
+                Some(SpecialCommand::Abort) => {
+                    self.pending_confirm = None;
+                    let ep = self.abort_now("voice abort reflex");
+                    executions.push(ExecuteActionResponse {
+                        executed: true,
+                        dry_run: false,
+                        risk: RiskClass::ReadOnly,
+                        awaiting_confirm: false,
+                        stale_retried: false,
+                        summary: format!("[ABORT] voice kill switch triggered (epoch {ep})"),
+                        elapsed_ms: 0.0,
+                        refreshed_snapshot: None,
+                    });
+                }
+                Some(SpecialCommand::ConfirmPending) => {
+                    if let Some((act, tier, conf, orig_live, _summary)) = self.pending_confirm.take() {
+                        match self.execute_action(ExecuteActionParams {
+                            action: act,
+                            tier,
+                            confidence: conf,
+                            confirmed: true,
+                            allow_live: allow_live || orig_live,
+                        }) {
+                            Ok(r) => executions.push(r),
+                            Err(e) => executions.push(ExecuteActionResponse {
+                                executed: false,
+                                dry_run: self.config.safety.dry_run && !(allow_live || orig_live),
+                                risk: RiskClass::Irreversible,
+                                awaiting_confirm: false,
+                                stale_retried: false,
+                                summary: format!("[CONFIRM ERROR] {e}"),
+                                elapsed_ms: 0.0,
+                                refreshed_snapshot: None,
+                            }),
+                        }
+                    } else {
+                        executions.push(ExecuteActionResponse {
+                            executed: false,
+                            dry_run: self.config.safety.dry_run,
+                            risk: RiskClass::ReadOnly,
+                            awaiting_confirm: false,
+                            stale_retried: false,
+                            summary: "[NO PENDING ACTION TO CONFIRM]".into(),
+                            elapsed_ms: 0.0,
+                            refreshed_snapshot: None,
+                        });
+                    }
+                }
+                Some(SpecialCommand::CancelPending) => {
+                    self.pending_confirm = None;
+                    self.phase = SessionPhase::Idle;
+                    self.overlay
+                        .set_voice_banner(Some("CANCELLED PENDING ACTION".into()), Some(1800));
+                }
+                None => {
+                    for act in &decision.actions {
+                        if matches!(act, Action::Escalate { .. }) {
+                            continue;
+                        }
+                        match self.execute_action(ExecuteActionParams {
+                            action: act.clone(),
+                            tier: decision.tier,
+                            confidence: decision.confidence,
+                            confirmed,
+                            allow_live,
+                        }) {
+                            Ok(res) => {
+                                if res.awaiting_confirm {
+                                    self.pending_confirm = Some((
+                                        act.clone(),
+                                        decision.tier,
+                                        decision.confidence,
+                                        allow_live,
+                                        res.summary.clone(),
+                                    ));
+                                }
+                                executions.push(res);
+                            }
+                            Err(e) => {
+                                executions.push(ExecuteActionResponse {
+                                    executed: false,
+                                    dry_run: self.config.safety.dry_run && !allow_live,
+                                    risk: RiskClass::Reversible,
+                                    awaiting_confirm: false,
+                                    stale_retried: false,
+                                    summary: format!("[ERROR] {e}"),
+                                    elapsed_ms: 0.0,
+                                    refreshed_snapshot: None,
+                                });
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        VoiceRouteResponse {
+            transcript: decision.transcript,
+            tier: decision.tier,
+            engine: decision.engine,
+            confidence: decision.confidence,
+            route_ms: decision.route_ms,
+            actions: decision.actions,
+            escalated: decision.escalated,
+            rationale: decision.rationale,
+            executions,
+        }
+    }
+
+    pub fn set_dry_run(&mut self, dry_run: bool) {
+        self.config.safety.dry_run = dry_run;
+        self.overlay.set_dry_run(dry_run);
+        tracing::info!(dry_run, "Updated daemon dry-run safety mode");
+    }
+
+    pub fn abort_now(&mut self, reason: &str) -> u64 {
+        let ep = trigger_global_abort(reason);
+        self.bump_intent_epoch();
+        let _ = self.os.release_all_inputs();
+        self.overlay.flash_abort(reason);
+        self.pending_confirm = None;
+        self.preflight = None;
+        if let Some(ref mut g) = self.guided {
+            if g.inflight_epoch.is_some() {
+                g.cancelled_decodes += 1;
+            }
+            g.inflight_epoch = None;
+            g.active = false;
+            g.push_history(format!("ABORTED: {reason}"));
+        }
+        self.phase = SessionPhase::Aborted;
+        self.last_observed_abort_epoch = ep;
+        self.loop_detector.reset();
+        self.phase = SessionPhase::Idle;
+        ep
+    }
+
+    pub fn sync_abort_state(&mut self) -> Result<u64, ControlError> {
+        let current = abort_epoch();
+        if current != self.last_observed_abort_epoch {
+            self.last_observed_abort_epoch = current;
+            self.bump_intent_epoch();
+            let _ = self.os.release_all_inputs();
+            self.overlay.flash_abort("double-Esc kill switch");
+            self.pending_confirm = None;
+            self.preflight = None;
+            if let Some(ref mut g) = self.guided {
+                if g.inflight_epoch.is_some() {
+                    g.cancelled_decodes += 1;
+                }
+                g.inflight_epoch = None;
+                g.active = false;
+                g.push_history("ABORTED: double-Esc kill switch".into());
+            }
+            self.phase = SessionPhase::Idle;
+            self.loop_detector.reset();
+        }
+        Ok(current)
+    }
+
+    pub fn status(&mut self) -> StatusResponse {
+        let _ = self.sync_abort_state();
+        let active_window: Option<WindowInfo> = self.os.active_window().ok();
+        StatusResponse {
+            phase: self.phase,
+            dry_run: self.config.safety.dry_run,
+            abort_epoch: abort_epoch(),
+            intent_epoch: self.current_intent_epoch(),
+            state_seq: self.state_seq,
+            active_window,
+            last_snapshot_id: self.last_snapshot.as_ref().map(|s| s.snapshot_id),
+            actions_recorded: self.recorder.len(),
+        }
+    }
+
+    pub fn stats(&self) -> TelemetryStats {
+        self.recorder.stats()
+    }
+
+    pub fn snapshot_dom(
+        &mut self,
+        max_elements: Option<usize>,
+        timeout_ms: Option<u64>,
+    ) -> Result<UiSnapshot, ControlError> {
+        let _ = self.sync_abort_state();
+        let opts = SnapshotOpts {
+            max_elements: max_elements.unwrap_or(self.config.os.max_elements),
+            timeout: Duration::from_millis(timeout_ms.unwrap_or(self.config.os.dom_timeout_ms)),
+            excluded_apps: self.config.safety.excluded_apps.clone(),
+        };
+        let snap = self.os.snapshot_ui(UiScope::ActiveWindow, &opts)?;
+        self.state_seq += 1;
+        self.router
+            .observe_snapshot(&snap, self.config.voice.dynamic_bias_max_terms);
+        self.last_snapshot = Some(snap.clone());
+        self.overlay.update_snapshot(&snap);
+        Ok(snap)
+    }
+
+    pub fn capture_frame(
+        &mut self,
+        params: CaptureFrameParams,
+    ) -> Result<CaptureFrameResponse, ControlError> {
+        let _ = self.sync_abort_state();
+        let target = if params.active_window_only {
+            CaptureTarget::ActiveWindow
+        } else {
+            CaptureTarget::PrimaryScreen
+        };
+        match self.os.capture_frame(target, params.since_hash)? {
+            CaptureResult::Unchanged {
+                width,
+                height,
+                frame_hash,
+                elapsed_ms,
+            } => Ok(CaptureFrameResponse {
+                changed: false,
+                width,
+                height,
+                frame_hash,
+                dirty_mask: Default::default(),
+                elapsed_ms,
+            }),
+            CaptureResult::Changed(frame) => {
+                self.state_seq += 1;
+                self.overlay.show_dirty_tiles(frame.bounds, frame.dirty_mask);
+                Ok(CaptureFrameResponse {
+                    changed: true,
+                    width: frame.width,
+                    height: frame.height,
+                    frame_hash: frame.frame_hash,
+                    dirty_mask: frame.dirty_mask,
+                    elapsed_ms: frame.elapsed_ms,
+                })
+            }
+        }
+    }
+
+    /// Execute one validated canonical `Action` through staleness verification, risk gating,
+    /// dry-run enforcement, kill-switch epoch checks, and feel-calibration telemetry.
+    pub fn execute_action(
+        &mut self,
+        params: ExecuteActionParams,
+    ) -> Result<ExecuteActionResponse, ControlError> {
+        self.execute_action_internal(params, true)
+    }
+
+    fn execute_action_internal(
+        &mut self,
+        params: ExecuteActionParams,
+        bump_epoch: bool,
+    ) -> Result<ExecuteActionResponse, ControlError> {
+        let t_total = Instant::now();
+        validate_action(&params.action)?;
+        let start_abort_ep = self.sync_abort_state()?;
+
+        if bump_epoch {
+            self.bump_intent_epoch();
+        }
+        self.phase = SessionPhase::Executing;
+
+        let effective_dry_run = self.config.safety.dry_run && !params.allow_live;
+        let tol_px = self.config.safety.staleness_tolerance_px;
+
+        let mut verify_ms = 0.0;
+        let mut stale_retried = false;
+        let mut refreshed_snapshot: Option<UiSnapshot> = None;
+        let mut target_label: Option<String> = None;
+        let mut target_sensitive = false;
+        let mut target_bounds: Option<Rect> = None;
+        let mut target_point: Option<(i32, i32)> = None;
+        let mut low_level_event: Option<LowLevelEvent> = None;
+        let action_summary: String;
+
+        match &params.action {
+            Action::Press {
+                snapshot_id,
+                element_id,
+            } => {
+                let t_v = Instant::now();
+                let (resolved_snap, resolved_id, vr) =
+                    self.resolve_and_verify(*snapshot_id, *element_id, tol_px, &mut stale_retried, &mut refreshed_snapshot)?;
+                verify_ms = t_v.elapsed().as_secs_f64() * 1000.0;
+                target_label = Some(vr.live_name.clone());
+                target_sensitive = vr.sensitive;
+                let center = vr.live_bounds.center();
+                target_bounds = Some(vr.live_bounds);
+                target_point = Some(center);
+                action_summary = format!(
+                    "press #{resolved_id} ({} '{}') at ({}, {}) [drift {}px]",
+                    vr.live_role, vr.live_name, center.0, center.1, vr.drift_px
+                );
+                low_level_event = Some(LowLevelEvent::SemanticPress {
+                    snapshot_id: resolved_snap,
+                    element_id: resolved_id,
+                    fallback_center: center,
+                });
+            }
+            Action::SetValue {
+                snapshot_id,
+                element_id,
+                text,
+                submit,
+            } => {
+                let t_v = Instant::now();
+                let (resolved_snap, resolved_id, vr) =
+                    self.resolve_and_verify(*snapshot_id, *element_id, tol_px, &mut stale_retried, &mut refreshed_snapshot)?;
+                verify_ms = t_v.elapsed().as_secs_f64() * 1000.0;
+                target_label = Some(vr.live_name.clone());
+                target_sensitive = vr.sensitive;
+                let center = vr.live_bounds.center();
+                target_bounds = Some(vr.live_bounds);
+                target_point = Some(center);
+                let redacted = if vr.sensitive {
+                    "<REDACTED>".to_string()
+                } else {
+                    format!("'{}'", text)
+                };
+                action_summary = format!(
+                    "set_value #{resolved_id} ({} '{}') = {redacted} (submit={submit})",
+                    vr.live_role, vr.live_name
+                );
+                low_level_event = Some(LowLevelEvent::SemanticSetValue {
+                    snapshot_id: resolved_snap,
+                    element_id: resolved_id,
+                    fallback_center: center,
+                    text: text.clone(),
+                    submit: *submit,
+                });
+            }
+            Action::PointerClick {
+                x,
+                y,
+                button,
+                count,
+            } => {
+                target_point = Some((*x, *y));
+                action_summary = format!("pointer_click {button:?} x{count} at ({x}, {y})");
+                low_level_event = Some(LowLevelEvent::PointerClick {
+                    x: *x,
+                    y: *y,
+                    button: *button,
+                    count: *count,
+                });
+            }
+            Action::PointerMoveRel { dx, dy } => {
+                action_summary = format!("pointer_move_rel ({dx}, {dy})");
+                low_level_event = Some(LowLevelEvent::PointerMoveRel { dx: *dx, dy: *dy });
+            }
+            Action::Scroll { dx, dy, unit, at } => {
+                target_point = *at;
+                action_summary = format!("scroll dx={dx} dy={dy} ({unit:?})");
+                low_level_event = Some(LowLevelEvent::Scroll {
+                    dx: *dx,
+                    dy: *dy,
+                    unit: *unit,
+                    at: *at,
+                });
+            }
+            Action::KeyChord { keys } => {
+                action_summary = format!("key_chord [{}]", keys.join("+"));
+                low_level_event = Some(LowLevelEvent::KeyChord { keys: keys.clone() });
+            }
+            Action::TypeText { text } => {
+                action_summary = format!("type_text ({} chars)", text.chars().count());
+                low_level_event = Some(LowLevelEvent::TypeText { text: text.clone() });
+            }
+            Action::FocusWindow { window_id } => {
+                action_summary = format!("focus_window {window_id}");
+                low_level_event = Some(LowLevelEvent::FocusWindow {
+                    window_id: window_id.clone(),
+                });
+            }
+            Action::Wait { ms } => {
+                action_summary = format!("wait {ms}ms");
+                if !effective_dry_run {
+                    std::thread::sleep(Duration::from_millis(*ms as u64));
+                }
+            }
+            Action::Escalate {
+                target_tier,
+                reason,
+                ..
+            } => {
+                self.phase = SessionPhase::Escalating;
+                action_summary = format!("escalate -> Tier {target_tier}: {reason}");
+            }
+            Action::AskUser { question, .. } => {
+                self.phase = SessionPhase::AwaitingConfirm;
+                action_summary = format!("ask_user: {question}");
+            }
+            Action::Complete { summary } => {
+                self.phase = SessionPhase::Idle;
+                action_summary = format!("complete: {summary}");
+            }
+        }
+
+        let risk = classify_risk(&params.action, target_label.as_deref(), target_sensitive);
+        let action_kind = action_kind_name(&params.action).to_string();
+
+        // Flow 1 locked TaskSpec pre-approval: only applies to non-sensitive actions whose risk
+        // is <= task_spec.preapproved_risk. Password / sensitive:true fields ALWAYS require confirmation!
+        let preapproved_by_spec = !target_sensitive
+            && !bump_epoch
+            && self
+                .guided
+                .as_ref()
+                .filter(|g| g.active && g.mode == ControlMode::Autonomous)
+                .and_then(|g| g.task_spec.as_ref())
+                .map(|spec| risk <= spec.preapproved_risk)
+                .unwrap_or(false);
+
+        // Confirmation gate for Sensitive / Irreversible actions
+        if matches!(risk, RiskClass::Sensitive | RiskClass::Irreversible)
+            && !params.confirmed
+            && !preapproved_by_spec
+        {
+            self.phase = SessionPhase::AwaitingConfirm;
+            self.overlay.show_highlight(
+                TargetHighlight {
+                    kind: HighlightKind::AwaitingConfirm,
+                    bounds: target_bounds,
+                    point: target_point,
+                    label: action_summary.clone(),
+                },
+                true,
+            );
+            let elapsed_ms = round2(t_total.elapsed().as_secs_f64() * 1000.0);
+            self.recorder.record(ActionTrace {
+                ts_unix_ms: ActionTrace::now_ms(),
+                action_kind,
+                tier: params.tier,
+                confidence: params.confidence,
+                risk,
+                dry_run: effective_dry_run,
+                stale_retried,
+                outcome: TraceOutcome::AwaitingConfirm,
+                dom_ms: 0.0,
+                verify_ms: round2(verify_ms),
+                inject_ms: 0.0,
+                total_ms: elapsed_ms,
+            });
+            return Ok(ExecuteActionResponse {
+                executed: false,
+                dry_run: effective_dry_run,
+                risk,
+                awaiting_confirm: true,
+                stale_retried,
+                summary: format!("[CONFIRM REQUIRED: {risk:?}] {action_summary}"),
+                elapsed_ms,
+                refreshed_snapshot,
+            });
+        }
+
+        // Dry-run gate: run full pipeline without emitting OS events
+        if effective_dry_run {
+            self.phase = SessionPhase::Idle;
+            self.overlay.show_highlight(
+                TargetHighlight {
+                    kind: HighlightKind::DryRun,
+                    bounds: target_bounds,
+                    point: target_point,
+                    label: action_summary.clone(),
+                },
+                false,
+            );
+            let elapsed_ms = round2(t_total.elapsed().as_secs_f64() * 1000.0);
+            self.recorder.record(ActionTrace {
+                ts_unix_ms: ActionTrace::now_ms(),
+                action_kind,
+                tier: params.tier,
+                confidence: params.confidence,
+                risk,
+                dry_run: true,
+                stale_retried,
+                outcome: TraceOutcome::DryRun,
+                dom_ms: 0.0,
+                verify_ms: round2(verify_ms),
+                inject_ms: 0.0,
+                total_ms: elapsed_ms,
+            });
+            return Ok(ExecuteActionResponse {
+                executed: false,
+                dry_run: true,
+                risk,
+                awaiting_confirm: false,
+                stale_retried,
+                summary: format!("[DRY-RUN] would {action_summary}"),
+                elapsed_ms,
+                refreshed_snapshot,
+            });
+        }
+
+        // Re-check global abort epoch immediately before OS injection!
+        let cur_abort = abort_epoch();
+        if cur_abort != start_abort_ep {
+            self.phase = SessionPhase::Idle;
+            let _ = self.os.release_all_inputs();
+            self.overlay.flash_abort("kill switch race");
+            return Err(ControlError::Aborted(cur_abort));
+        }
+
+        let mut inject_ms = 0.0;
+        if let Some(ev) = low_level_event {
+            let t_inj = Instant::now();
+            self.os.inject(ev)?;
+            inject_ms = t_inj.elapsed().as_secs_f64() * 1000.0;
+        }
+
+        self.overlay.show_highlight(
+            TargetHighlight {
+                kind: HighlightKind::Live,
+                bounds: target_bounds,
+                point: target_point,
+                label: action_summary.clone(),
+            },
+            false,
+        );
+
+        self.state_seq += 1;
+        self.phase = SessionPhase::Idle;
+        let elapsed_ms = round2(t_total.elapsed().as_secs_f64() * 1000.0);
+
+        self.recorder.record(ActionTrace {
+            ts_unix_ms: ActionTrace::now_ms(),
+            action_kind,
+            tier: params.tier,
+            confidence: params.confidence,
+            risk,
+            dry_run: false,
+            stale_retried,
+            outcome: TraceOutcome::Ok,
+            dom_ms: 0.0,
+            verify_ms: round2(verify_ms),
+            inject_ms: round2(inject_ms),
+            total_ms: elapsed_ms,
+        });
+
+        Ok(ExecuteActionResponse {
+            executed: true,
+            dry_run: false,
+            risk,
+            awaiting_confirm: false,
+            stale_retried,
+            summary: format!("[LIVE] {action_summary}"),
+            elapsed_ms,
+            refreshed_snapshot,
+        })
+    }
+
+    fn resolve_and_verify(
+        &mut self,
+        snapshot_id: u64,
+        element_id: u32,
+        tolerance_px: i32,
+        stale_retried: &mut bool,
+        refreshed_snapshot: &mut Option<UiSnapshot>,
+    ) -> Result<(u64, u32, eh_os::VerifyResult), ControlError> {
+        let effective_snap = if snapshot_id == 0 {
+            self.last_snapshot
+                .as_ref()
+                .map(|s| s.snapshot_id)
+                .unwrap_or(0)
+        } else {
+            snapshot_id
+        };
+
+        let eref_res = self.os.lookup_element_ref(effective_snap, element_id);
+        match eref_res {
+            Ok(eref) => match self.os.verify_element(&eref, tolerance_px) {
+                Ok(vr) => Ok((effective_snap, element_id, vr)),
+                Err(OsError::StaleElement { .. }) => {
+                    // Single bounded staleness retry: re-snapshot and re-match ONLY if unique (role, name) exists!
+                    *stale_retried = true;
+                    let fresh = self.snapshot_dom(None, None)?;
+                    let matches: Vec<u32> = fresh
+                        .elements
+                        .iter()
+                        .filter(|e| e.role == eref.expected_role && e.name == eref.expected_name)
+                        .map(|e| e.id)
+                        .collect();
+                    *refreshed_snapshot = Some(fresh.clone());
+                    if matches.len() == 1 {
+                        let new_id = matches[0];
+                        let new_ref = self.os.lookup_element_ref(fresh.snapshot_id, new_id)?;
+                        let vr = self.os.verify_element(&new_ref, tolerance_px)?;
+                        Ok((fresh.snapshot_id, new_id, vr))
+                    } else {
+                        Err(ControlError::Os(OsError::StaleElement {
+                            element_id,
+                            reason: format!(
+                                "element shifted and fresh snapshot had {} matching '{}' nodes",
+                                matches.len(),
+                                eref.expected_name
+                            ),
+                        }))
+                    }
+                }
+                Err(e) => Err(ControlError::Os(e)),
+            },
+            Err(e) => Err(ControlError::Os(e)),
+        }
+    }
+
+    // -------------------------------------------------------------------------
+    // Phase 2: Tier 2 Vision Fallback & Flow 2 (`Prompt + Live Guide`) Steering
+    // -------------------------------------------------------------------------
+
+    /// Capture a screenshot for Tier 2 vision ONLY when needed (`Clean`, `Som`, or `Auto && dom_opaque`).
+    fn capture_vision_frame_if_needed(
+        &mut self,
+        snap: Option<&UiSnapshot>,
+        mode: VisionFallbackMode,
+    ) -> Option<CapturedFrame> {
+        let need_vision = match mode {
+            VisionFallbackMode::Off => false,
+            VisionFallbackMode::Clean | VisionFallbackMode::Som => true,
+            VisionFallbackMode::Auto => snap.map(|s| s.dom_opaque).unwrap_or(true),
+        };
+        if !need_vision {
+            return None;
+        }
+        match self.os.capture_frame(CaptureTarget::ActiveWindow, None) {
+            Ok(CaptureResult::Changed(frame)) => {
+                self.overlay.show_dirty_tiles(frame.bounds, frame.dirty_mask);
+                Some(frame)
+            }
+            _ => match self.os.capture_frame(CaptureTarget::PrimaryScreen, None) {
+                Ok(CaptureResult::Changed(frame)) => {
+                    self.overlay.show_dirty_tiles(frame.bounds, frame.dirty_mask);
+                    Some(frame)
+                }
+                _ => None,
+            },
+        }
+    }
+
+    /// Prepare a single-shot Tier 2 request (for `eh/tier2.plan` or Tier 1 -> Tier 2 voice escalation).
+    pub fn prepare_single_tier2_request(
+        &mut self,
+        prompt: &str,
+        vision_override: Option<VisionFallbackMode>,
+    ) -> Result<LlmActionRequest, ControlError> {
+        let abort_ep = self.sync_abort_state()?;
+        let snap = self.snapshot_dom(None, None).ok();
+        let mode = vision_override.unwrap_or(self.config.tier2.vision_mode);
+        let frame = self.capture_vision_frame_if_needed(snap.as_ref(), mode);
+        let ep = self.bump_intent_epoch();
+        self.phase = SessionPhase::Escalating;
+
+        let tag = if frame.is_some() {
+            "T2 VISION THINKING..."
+        } else {
+            "T2 THINKING..."
+        };
+        self.overlay.set_voice_banner(Some(tag.into()), None);
+
+        Ok(LlmActionRequest {
+            session_id: 0,
+            intent_epoch: ep,
+            state_seq: self.state_seq,
+            abort_epoch: abort_ep,
+            goal: prompt.trim().to_string(),
+            utterance: Some(prompt.trim().to_string()),
+            constraints: vec![],
+            history: vec![],
+            snapshot: snap,
+            frame,
+            vision_mode: mode,
+            opaque_use_som: self.config.tier2.opaque_use_som,
+        })
+    }
+
+    /// Apply a completed single-shot Tier 2 response with strict `intent_epoch` + `abort_epoch`
+    /// verification to guarantee zero silent double-execution.
+    pub fn apply_single_tier2_result(
+        &mut self,
+        req_intent_epoch: u64,
+        req_abort_epoch: u64,
+        res: LlmActionResponse,
+        execute: bool,
+        confirmed: bool,
+        allow_live: bool,
+    ) -> Tier2PlanResponse {
+        let _ = self.sync_abort_state();
+        let stale = req_intent_epoch != self.current_intent_epoch()
+            || req_abort_epoch != abort_epoch();
+
+        let mut executions = Vec::new();
+        if execute && !stale {
+            for act in &res.actions {
+                if matches!(act, Action::Escalate { .. } | Action::AskUser { .. } | Action::Complete { .. }) {
+                    continue;
+                }
+                if req_intent_epoch != self.current_intent_epoch() || req_abort_epoch != abort_epoch() {
+                    break;
+                }
+                match self.execute_action_internal(
+                    ExecuteActionParams {
+                        action: act.clone(),
+                        tier: 2,
+                        confidence: res.confidence,
+                        confirmed,
+                        allow_live,
+                    },
+                    false,
+                ) {
+                    Ok(er) => {
+                        let stop = er.awaiting_confirm;
+                        if er.awaiting_confirm {
+                            self.pending_confirm = Some((
+                                act.clone(),
+                                2,
+                                res.confidence,
+                                allow_live,
+                                er.summary.clone(),
+                            ));
+                        }
+                        executions.push(er);
+                        if stop {
+                            break;
+                        }
+                    }
+                    Err(e) => {
+                        executions.push(ExecuteActionResponse {
+                            executed: false,
+                            dry_run: self.config.safety.dry_run && !allow_live,
+                            risk: RiskClass::Reversible,
+                            awaiting_confirm: false,
+                            stale_retried: false,
+                            summary: format!("[ERROR] {e}"),
+                            elapsed_ms: 0.0,
+                            refreshed_snapshot: None,
+                        });
+                        break;
+                    }
+                }
+            }
+        }
+
+        if self.phase == SessionPhase::Escalating {
+            self.phase = SessionPhase::Idle;
+        }
+        let speed_str = res
+            .decode_tok_s
+            .map(|t| format!(", {:.0}t/s", t))
+            .unwrap_or_default();
+        self.overlay.set_voice_banner(
+            Some(format!(
+                "T2 ({:.0}ms{speed_str}): {}",
+                res.elapsed_ms,
+                res.decision.to_ascii_uppercase()
+            )),
+            Some(3000),
+        );
+
+        Tier2PlanResponse {
+            decision: if stale { "cancelled_stale".into() } else { res.decision },
+            confidence: res.confidence,
+            rationale: res.rationale,
+            actions: res.actions,
+            used_vision: res.used_vision,
+            vision_style: res.vision_style,
+            elapsed_ms: res.elapsed_ms,
+            prefill_tok_s: res.prefill_tok_s,
+            decode_tok_s: res.decode_tok_s,
+            prompt_tokens: res.prompt_tokens,
+            completion_tokens: res.completion_tokens,
+            executions,
+        }
+    }
+
+    /// Start a Flow 2 (`Prompt + Live Guide`) session and return the initial Tier 2 planning request.
+    pub fn start_guided_session(
+        &mut self,
+        params: SessionStartParams,
+    ) -> (SessionStatusResponse, Option<LlmActionRequest>) {
+        let abort_ep = self.sync_abort_state().unwrap_or_else(|_| abort_epoch());
+        self.loop_detector.reset();
+        self.pending_confirm = None;
+
+        let sid = self.next_session_id;
+        self.next_session_id += 1;
+        let ep = self.bump_intent_epoch();
+        let max_steps = params
+            .max_steps
+            .unwrap_or(self.config.safety.max_steps_per_task)
+            .clamp(1, 200);
+        let vision_mode = params.vision_mode.unwrap_or(self.config.tier2.vision_mode);
+
+        let snap = self.snapshot_dom(None, None).ok();
+        let frame = self.capture_vision_frame_if_needed(snap.as_ref(), vision_mode);
+        let used_vision = frame.is_some();
+
+        let goal = params.prompt.trim().to_string();
+        let session = GuidedSession {
+            session_id: sid,
+            mode: params.mode,
+            goal: goal.clone(),
+            allow_live: params.allow_live,
+            vision_mode,
+            max_steps,
+            step_count: 0,
+            active: true,
+            inflight_epoch: Some(ep),
+            cancelled_decodes: 0,
+            stale_dropped: 0,
+            constraints: vec![],
+            history: vec![format!("START GOAL: {goal}")],
+            pending_question: None,
+            last_plan_summary: None,
+            completed_summary: None,
+            task_spec: None,
+        };
+        self.guided = Some(session);
+        self.phase = SessionPhase::Planning;
+
+        self.overlay.set_voice_banner(
+            Some(format!(
+                "GUIDED [0/{max_steps}]{}: \"{}\"",
+                if used_vision { " VISION" } else { "" },
+                short_label(&goal, 34)
+            )),
+            None,
+        );
+
+        let req = LlmActionRequest {
+            session_id: sid,
+            intent_epoch: ep,
+            state_seq: self.state_seq,
+            abort_epoch: abort_ep,
+            goal,
+            utterance: None,
+            constraints: vec![],
+            history: vec![],
+            snapshot: snap,
+            frame,
+            vision_mode,
+            opaque_use_som: self.config.tier2.opaque_use_som,
+        };
+
+        (self.session_status(), Some(req))
+    }
+
+    /// Inject a live voice or keyboard steering nudge into Flow 2 (`Prompt + Live Guide`).
+    /// Immediately bumps `intent_epoch` to cancel any stale in-flight Tier 2 decode.
+    pub fn steer_session(
+        &mut self,
+        params: SessionSteerParams,
+    ) -> (SessionSteerResponse, Option<LlmActionRequest>) {
+        let abort_ep = self.sync_abort_state().unwrap_or_else(|_| abort_epoch());
+        let text = params.text.trim().to_string();
+        let lower = text.to_ascii_lowercase();
+        let feel = self.config.feel.clone();
+
+        // 1. Hard Override ("stop", "abort", "halt") -> instant global abort + cancel session
+        if matches!(
+            lower.as_str(),
+            "stop" | "abort" | "halt" | "emergency stop" | "kill switch" | "stop everything"
+        ) {
+            let had_inflight = self
+                .guided
+                .as_ref()
+                .and_then(|g| g.inflight_epoch)
+                .is_some();
+            self.abort_now("steering hard override");
+            return (
+                SessionSteerResponse {
+                    accepted: true,
+                    kind: SteerKind::HardOverride,
+                    intent_epoch: self.current_intent_epoch(),
+                    cancelled_inflight: had_inflight,
+                    phase: self.phase,
+                    message: "Hard override: aborted active session and released inputs".into(),
+                    executions: vec![],
+                },
+                None,
+            );
+        }
+
+        // 2. Pause / Resume controls
+        if matches!(lower.as_str(), "pause" | "wait" | "hold on" | "freeze") {
+            let had_inflight = self
+                .guided
+                .as_ref()
+                .and_then(|g| g.inflight_epoch)
+                .is_some();
+            let _ = self.pause_session();
+            return (
+                SessionSteerResponse {
+                    accepted: true,
+                    kind: SteerKind::Pause,
+                    intent_epoch: self.current_intent_epoch(),
+                    cancelled_inflight: had_inflight,
+                    phase: self.phase,
+                    message: "Paused guided session and cancelled in-flight planning".into(),
+                    executions: vec![],
+                },
+                None,
+            );
+        }
+
+        if matches!(lower.as_str(), "resume" | "continue" | "go ahead") {
+            let (_st, req) = self.resume_session();
+            return (
+                SessionSteerResponse {
+                    accepted: req.is_some(),
+                    kind: SteerKind::Resume,
+                    intent_epoch: self.current_intent_epoch(),
+                    cancelled_inflight: false,
+                    phase: self.phase,
+                    message: if req.is_some() {
+                        "Resumed guided session".into()
+                    } else {
+                        "No paused session to resume".into()
+                    },
+                    executions: vec![],
+                },
+                req,
+            );
+        }
+
+        // 3. Confirm / Cancel pending risk gate or AskUser question
+        if matches!(
+            lower.as_str(),
+            "confirm" | "approve" | "yes" | "yes confirm" | "proceed"
+        ) && (self.pending_confirm.is_some()
+            || self
+                .guided
+                .as_ref()
+                .and_then(|g| g.pending_question.as_ref())
+                .is_some())
+        {
+            let (_st, execs, req) = self.answer_session(SessionAnswerParams {
+                approve: true,
+                answer: Some(text),
+                allow_live: params.allow_live,
+            });
+            return (
+                SessionSteerResponse {
+                    accepted: true,
+                    kind: SteerKind::Confirm,
+                    intent_epoch: self.current_intent_epoch(),
+                    cancelled_inflight: false,
+                    phase: self.phase,
+                    message: "Confirmed pending action/question".into(),
+                    executions: execs,
+                },
+                req,
+            );
+        }
+
+        if matches!(lower.as_str(), "cancel" | "deny" | "never mind" | "nevermind")
+            && self.pending_confirm.is_some()
+        {
+            let (_st, execs, req) = self.answer_session(SessionAnswerParams {
+                approve: false,
+                answer: None,
+                allow_live: params.allow_live,
+            });
+            return (
+                SessionSteerResponse {
+                    accepted: true,
+                    kind: SteerKind::Cancel,
+                    intent_epoch: self.current_intent_epoch(),
+                    cancelled_inflight: false,
+                    phase: self.phase,
+                    message: "Cancelled pending action; session paused".into(),
+                    executions: execs,
+                },
+                req,
+            );
+        }
+
+        if self.guided.as_ref().map(|g| !g.active).unwrap_or(true) {
+            return (
+                SessionSteerResponse {
+                    accepted: false,
+                    kind: SteerKind::ConstraintUpdate,
+                    intent_epoch: self.current_intent_epoch(),
+                    cancelled_inflight: false,
+                    phase: self.phase,
+                    message: "No active guided session to steer (start one with `eh-cli guide start`)".into(),
+                    executions: vec![],
+                },
+                None,
+            );
+        }
+
+        // Non-destructive preemption: bump intent_epoch immediately to cancel any stale Bonsai decode!
+        let new_ep = self.bump_intent_epoch();
+        self.phase = SessionPhase::Steering;
+        let mut cancelled_inflight = false;
+        let session_allow_live = self
+            .guided
+            .as_ref()
+            .map(|g| g.allow_live)
+            .unwrap_or(false);
+        let eff_live = params.allow_live || session_allow_live;
+
+        if let Some(ref mut g) = self.guided {
+            if g.inflight_epoch.take().is_some() {
+                g.cancelled_decodes += 1;
+                cancelled_inflight = true;
+            }
+            g.pending_question = None;
+        }
+
+        // 4. Direct Correction: if the nudge matches a fast Tier 0 reflex ("click #4", "scroll down", "undo"),
+        // execute it immediately (< 5 ms), log it into history so Tier 2 doesn't fight the user, and re-plan!
+        let snap_for_t0 = self.last_snapshot.clone();
+        if let Some(t0_dec) = eh_router::parse_tier0_command(&text, snap_for_t0.as_ref(), &feel) {
+            if t0_dec.special.is_none() && !t0_dec.actions.is_empty() {
+                let mut execs = Vec::new();
+                let mut summaries = Vec::new();
+                let mut awaiting = false;
+                for act in &t0_dec.actions {
+                    match self.execute_action_internal(
+                        ExecuteActionParams {
+                            action: act.clone(),
+                            tier: 0,
+                            confidence: t0_dec.confidence,
+                            confirmed: false,
+                            allow_live: eff_live,
+                        },
+                        false,
+                    ) {
+                        Ok(er) => {
+                            summaries.push(er.summary.clone());
+                            if er.awaiting_confirm {
+                                awaiting = true;
+                                self.pending_confirm = Some((
+                                    act.clone(),
+                                    0,
+                                    t0_dec.confidence,
+                                    eff_live,
+                                    er.summary.clone(),
+                                ));
+                            }
+                            execs.push(er);
+                            if awaiting {
+                                break;
+                            }
+                        }
+                        Err(e) => {
+                            summaries.push(format!("err: {e}"));
+                            execs.push(ExecuteActionResponse {
+                                executed: false,
+                                dry_run: self.config.safety.dry_run && !eff_live,
+                                risk: RiskClass::Reversible,
+                                awaiting_confirm: false,
+                                stale_retried: false,
+                                summary: format!("[STEER ERROR] {e}"),
+                                elapsed_ms: 0.0,
+                                refreshed_snapshot: None,
+                            });
+                        }
+                    }
+                }
+
+                if let Some(ref mut g) = self.guided {
+                    g.push_history(format!(
+                        "USER DIRECT CORRECTION: '{}' -> {}",
+                        text,
+                        summaries.join("; ")
+                    ));
+                }
+                self.overlay.set_voice_banner(
+                    Some(format!("STEER T0: \"{}\"", short_label(&text, 34))),
+                    Some(2600),
+                );
+
+                let next_req = if awaiting {
+                    None
+                } else {
+                    self.build_guided_request_for_epoch(new_ep, abort_ep, Some(text.clone()))
+                };
+
+                return (
+                    SessionSteerResponse {
+                        accepted: true,
+                        kind: SteerKind::DirectCorrection,
+                        intent_epoch: new_ep,
+                        cancelled_inflight,
+                        phase: self.phase,
+                        message: format!(
+                            "Applied direct correction '{}' and scheduled re-plan (epoch {new_ep})",
+                            text
+                        ),
+                        executions: execs,
+                    },
+                    next_req,
+                );
+            }
+        }
+
+        // 5. Constraint / Guidance Update: append to live session constraints and immediately re-plan!
+        if let Some(ref mut g) = self.guided {
+            g.constraints.push(text.clone());
+            g.push_history(format!("USER CONSTRAINT: {text}"));
+        }
+        self.overlay.set_voice_banner(
+            Some(format!("STEER: \"{}\"", short_label(&text, 36))),
+            None,
+        );
+
+        let next_req = self.build_guided_request_for_epoch(new_ep, abort_ep, Some(text.clone()));
+        (
+            SessionSteerResponse {
+                accepted: true,
+                kind: SteerKind::ConstraintUpdate,
+                intent_epoch: new_ep,
+                cancelled_inflight,
+                phase: self.phase,
+                message: format!(
+                    "Merged live constraint '{}' (cancelled_inflight={cancelled_inflight}, epoch={new_ep})",
+                    text
+                ),
+                executions: vec![],
+            },
+            next_req,
+        )
+    }
+
+    pub fn pause_session(&mut self) -> SessionStatusResponse {
+        self.bump_intent_epoch();
+        if let Some(ref mut g) = self.guided {
+            if g.inflight_epoch.take().is_some() {
+                g.cancelled_decodes += 1;
+            }
+            if g.active {
+                self.phase = SessionPhase::Paused;
+                g.push_history("SESSION PAUSED".into());
+                self.overlay
+                    .set_voice_banner(Some("GUIDED: PAUSED".into()), None);
+            }
+        }
+        self.session_status()
+    }
+
+    pub fn resume_session(&mut self) -> (SessionStatusResponse, Option<LlmActionRequest>) {
+        let abort_ep = self.sync_abort_state().unwrap_or_else(|_| abort_epoch());
+        let can_resume = self.guided.as_ref().map(|g| g.active).unwrap_or(false)
+            && matches!(self.phase, SessionPhase::Paused | SessionPhase::Steering);
+        if !can_resume {
+            return (self.session_status(), None);
+        }
+        let ep = self.bump_intent_epoch();
+        let req = self.build_guided_request_for_epoch(ep, abort_ep, None);
+        (self.session_status(), req)
+    }
+
+    pub fn answer_session(
+        &mut self,
+        params: SessionAnswerParams,
+    ) -> (SessionStatusResponse, Vec<ExecuteActionResponse>, Option<LlmActionRequest>) {
+        let abort_ep = self.sync_abort_state().unwrap_or_else(|_| abort_epoch());
+        let mut executions = Vec::new();
+
+        if let Some((act, tier, conf, orig_live, summary)) = self.pending_confirm.take() {
+            if params.approve {
+                let eff_live = params.allow_live || orig_live;
+                match self.execute_action_internal(
+                    ExecuteActionParams {
+                        action: act,
+                        tier,
+                        confidence: conf,
+                        confirmed: true,
+                        allow_live: eff_live,
+                    },
+                    false,
+                ) {
+                    Ok(er) => {
+                        if let Some(ref mut g) = self.guided {
+                            g.step_count += 1;
+                            g.push_history(format!("CONFIRMED & EXECUTED: {}", er.summary));
+                        }
+                        executions.push(er);
+                    }
+                    Err(e) => {
+                        executions.push(ExecuteActionResponse {
+                            executed: false,
+                            dry_run: self.config.safety.dry_run && !eff_live,
+                            risk: RiskClass::Irreversible,
+                            awaiting_confirm: false,
+                            stale_retried: false,
+                            summary: format!("[CONFIRM ERROR] {e}"),
+                            elapsed_ms: 0.0,
+                            refreshed_snapshot: None,
+                        });
+                    }
+                }
+                let next_req = if self.has_active_guided_session() {
+                    let ep = self.bump_intent_epoch();
+                    self.build_guided_request_for_epoch(ep, abort_ep, None)
+                } else {
+                    None
+                };
+                return (self.session_status(), executions, next_req);
+            } else {
+                if let Some(ref mut g) = self.guided {
+                    g.push_history(format!("USER DENIED CONFIRMATION: {summary}"));
+                }
+                self.phase = if self.has_active_guided_session() {
+                    SessionPhase::Paused
+                } else {
+                    SessionPhase::Idle
+                };
+                return (self.session_status(), executions, None);
+            }
+        }
+
+        if let Some(ans) = params.answer {
+            if let Some(ref mut g) = self.guided {
+                if g.active {
+                    g.pending_question = None;
+                    g.constraints.push(format!("Answer: {ans}"));
+                    g.push_history(format!("USER ANSWER: {ans}"));
+                    let ep = self.bump_intent_epoch();
+                    let req = self.build_guided_request_for_epoch(ep, abort_ep, Some(ans));
+                    return (self.session_status(), executions, req);
+                }
+            }
+        }
+
+        (self.session_status(), executions, None)
+    }
+
+    pub fn session_status(&mut self) -> SessionStatusResponse {
+        let _ = self.sync_abort_state();
+        let pending_confirm_summary = self
+            .pending_confirm
+            .as_ref()
+            .map(|(_, _, _, _, s)| s.clone());
+
+        if let Some(ref g) = self.guided {
+            SessionStatusResponse {
+                active: g.active,
+                session_id: g.session_id,
+                mode: g.mode,
+                phase: self.phase,
+                goal: g.goal.clone(),
+                intent_epoch: self.current_intent_epoch(),
+                state_seq: self.state_seq,
+                step_count: g.step_count,
+                max_steps: g.max_steps,
+                inflight_tier2: g.inflight_epoch.is_some(),
+                cancelled_decodes: g.cancelled_decodes,
+                stale_dropped: g.stale_dropped,
+                constraints: g.constraints.clone(),
+                recent_history: g.history.iter().rev().take(8).rev().cloned().collect(),
+                pending_question: g.pending_question.as_ref().map(|(q, _)| q.clone()),
+                pending_options: g
+                    .pending_question
+                    .as_ref()
+                    .map(|(_, o)| o.clone())
+                    .unwrap_or_default(),
+                pending_confirm_summary,
+                last_plan_summary: g.last_plan_summary.clone(),
+                completed_summary: g.completed_summary.clone(),
+                task_spec: g.task_spec.clone(),
+            }
+        } else {
+            SessionStatusResponse {
+                active: false,
+                session_id: 0,
+                mode: ControlMode::Voice,
+                phase: self.phase,
+                goal: String::new(),
+                intent_epoch: self.current_intent_epoch(),
+                state_seq: self.state_seq,
+                step_count: 0,
+                max_steps: self.config.safety.max_steps_per_task,
+                inflight_tier2: false,
+                cancelled_decodes: 0,
+                stale_dropped: 0,
+                constraints: vec![],
+                recent_history: vec![],
+                pending_question: None,
+                pending_options: vec![],
+                pending_confirm_summary,
+                last_plan_summary: None,
+                completed_summary: None,
+                task_spec: None,
+            }
+        }
+    }
+
+    /// Apply an async Tier 2 plan result to the active Guided Session.
+    /// Guarantees **zero silent double-execution** if `intent_epoch` or `abort_epoch` advanced.
+    pub fn apply_guided_tier2_result(
+        &mut self,
+        session_id: u64,
+        req_intent_epoch: u64,
+        req_abort_epoch: u64,
+        result: Result<LlmActionResponse, LlmError>,
+    ) -> GuidedStepOutcome {
+        let _ = self.sync_abort_state();
+
+        let matches_active = self
+            .guided
+            .as_ref()
+            .map(|g| g.active && g.session_id == session_id)
+            .unwrap_or(false);
+        if !matches_active {
+            return GuidedStepOutcome::Idle;
+        }
+
+        // Strict epoch guard: discard stale inference results completely!
+        if req_intent_epoch != self.current_intent_epoch() || req_abort_epoch != abort_epoch() {
+            if let Some(ref mut g) = self.guided {
+                if !matches!(result, Err(LlmError::Cancelled)) {
+                    g.stale_dropped += 1;
+                }
+            }
+            tracing::info!(
+                session_id,
+                req_intent_epoch,
+                current_epoch = self.current_intent_epoch(),
+                "Dropped stale Tier 2 decode cleanly (preempted)"
+            );
+            return GuidedStepOutcome::Idle;
+        }
+
+        if let Some(ref mut g) = self.guided {
+            g.inflight_epoch = None;
+        }
+
+        let plan = match result {
+            Ok(p) => p,
+            Err(LlmError::Cancelled) => {
+                return GuidedStepOutcome::Idle;
+            }
+            Err(e) => {
+                if let Some(ref mut g) = self.guided {
+                    g.push_history(format!("TIER 2 ERROR: {e}"));
+                }
+                self.phase = SessionPhase::Paused;
+                self.overlay.set_voice_banner(
+                    Some(format!("T2 PAUSED: {}", short_label(&e.to_string(), 36))),
+                    Some(4000),
+                );
+                return GuidedStepOutcome::Idle;
+            }
+        };
+
+        let allow_live = self.guided.as_ref().map(|g| g.allow_live).unwrap_or(false);
+        let t2_thresh = self.config.feel.t2_confidence_threshold;
+
+        // Low-confidence check -> escalate to Tier 3 if authorized, otherwise pause for guidance
+        if plan.decision == "actions" && plan.confidence < t2_thresh {
+            let reason = format!(
+                "Tier 2 low confidence ({:.2} < {:.2}): {}",
+                plan.confidence, t2_thresh, plan.rationale
+            );
+            if let Some(esc) = self.try_build_tier3_escalation(session_id, req_intent_epoch, req_abort_epoch, reason.clone()) {
+                return esc;
+            }
+            if let Some(ref mut g) = self.guided {
+                g.push_history(format!("LOW CONFIDENCE: {reason}"));
+                g.last_plan_summary = Some(format!("Paused ({reason})"));
+            }
+            self.phase = SessionPhase::Paused;
+            self.overlay.set_voice_banner(
+                Some(format!("T2 LOW CONF ({:.2}) — PAUSED", plan.confidence)),
+                None,
+            );
+            return GuidedStepOutcome::Idle;
+        }
+
+        let mut step_summaries = Vec::new();
+        for act in &plan.actions {
+            if req_intent_epoch != self.current_intent_epoch() || req_abort_epoch != abort_epoch() {
+                if let Some(ref mut g) = self.guided {
+                    g.stale_dropped += 1;
+                }
+                return GuidedStepOutcome::Idle;
+            }
+
+            match act {
+                Action::Complete { summary } => {
+                    if let Some(ref mut g) = self.guided {
+                        g.active = false;
+                        g.completed_summary = Some(summary.clone());
+                        g.last_plan_summary = Some(format!("Complete: {summary}"));
+                        g.push_history(format!("COMPLETE: {summary}"));
+                    }
+                    self.phase = SessionPhase::Idle;
+                    self.overlay.set_voice_banner(
+                        Some(format!("GUIDED DONE: {}", short_label(summary, 36))),
+                        Some(3500),
+                    );
+                    return GuidedStepOutcome::Idle;
+                }
+                Action::AskUser { question, options } => {
+                    if let Some(ref mut g) = self.guided {
+                        g.pending_question = Some((question.clone(), options.clone()));
+                        g.last_plan_summary = Some(format!("AskUser: {question}"));
+                        g.push_history(format!("ASK USER: {question}"));
+                    }
+                    self.phase = SessionPhase::AwaitingConfirm;
+                    self.overlay.set_voice_banner(
+                        Some(format!("ASK: {}", short_label(question, 38))),
+                        None,
+                    );
+                    return GuidedStepOutcome::Idle;
+                }
+                Action::Escalate {
+                    target_tier,
+                    reason,
+                    ..
+                } => {
+                    if *target_tier >= 3 {
+                        if let Some(esc) = self.try_build_tier3_escalation(
+                            session_id,
+                            req_intent_epoch,
+                            req_abort_epoch,
+                            reason.clone(),
+                        ) {
+                            return esc;
+                        }
+                    }
+                    if let Some(ref mut g) = self.guided {
+                        g.last_plan_summary =
+                            Some(format!("Escalated -> Tier {target_tier}: {reason}"));
+                        g.push_history(format!("ESCALATE T{target_tier}: {reason}"));
+                    }
+                    self.phase = SessionPhase::Paused;
+                    self.overlay.set_voice_banner(
+                        Some(format!("NEEDS T{target_tier}: {}", short_label(reason, 32))),
+                        None,
+                    );
+                    return GuidedStepOutcome::Idle;
+                }
+                _ => match self.execute_action_internal(
+                    ExecuteActionParams {
+                        action: act.clone(),
+                        tier: 2,
+                        confidence: plan.confidence,
+                        confirmed: false,
+                        allow_live,
+                    },
+                    false,
+                ) {
+                    Ok(er) => {
+                        step_summaries.push(er.summary.clone());
+                        if er.awaiting_confirm {
+                            self.pending_confirm = Some((
+                                act.clone(),
+                                2,
+                                plan.confidence,
+                                allow_live,
+                                er.summary.clone(),
+                            ));
+                            if let Some(ref mut g) = self.guided {
+                                g.last_plan_summary = Some(er.summary.clone());
+                                g.push_history(format!("AWAITING CONFIRM: {}", er.summary));
+                            }
+                            return GuidedStepOutcome::Idle;
+                        }
+                        if let Some(ref mut g) = self.guided {
+                            g.step_count += 1;
+                            g.push_history(format!("STEP {}: {}", g.step_count, er.summary));
+                        }
+                    }
+                    Err(e) => {
+                        if let Some(ref mut g) = self.guided {
+                            g.push_history(format!("ACTION ERROR: {e}"));
+                            g.last_plan_summary = Some(format!("Action error: {e}"));
+                        }
+                        self.phase = SessionPhase::Paused;
+                        return GuidedStepOutcome::Idle;
+                    }
+                },
+            }
+        }
+
+        // Verify step budget before scheduling next step
+        let (step_count, max_steps) = match self.guided.as_mut() {
+            Some(g) => {
+                g.last_plan_summary = Some(format!(
+                    "{} ({:.0}ms{})",
+                    step_summaries.join("; "),
+                    plan.elapsed_ms,
+                    plan.decode_tok_s
+                        .map(|t| format!(", {:.0}t/s", t))
+                        .unwrap_or_default()
+                ));
+                (g.step_count, g.max_steps)
+            }
+            None => return GuidedStepOutcome::Idle,
+        };
+
+        if step_count >= max_steps {
+            if let Some(ref mut g) = self.guided {
+                g.push_history(format!("MAX STEPS REACHED ({max_steps}); PAUSED"));
+            }
+            self.phase = SessionPhase::Paused;
+            self.overlay.set_voice_banner(
+                Some(format!("GUIDED PAUSED (max {max_steps} steps)")),
+                None,
+            );
+            return GuidedStepOutcome::Idle;
+        }
+
+        self.phase = SessionPhase::Verifying;
+        GuidedStepOutcome::ScheduleNextStep {
+            session_id,
+            expected_epoch: req_intent_epoch,
+            delay_ms: self.config.os.post_action_settle_ms,
+        }
+    }
+
+    /// Called after `post_action_settle_ms` to capture the next observation and dispatch Tier 2.
+    pub fn prepare_guided_next_step(
+        &mut self,
+        session_id: u64,
+        expected_epoch: u64,
+    ) -> Option<LlmActionRequest> {
+        let abort_ep = self.sync_abort_state().ok()?;
+        let valid = self
+            .guided
+            .as_ref()
+            .map(|g| g.active && g.session_id == session_id && g.inflight_epoch.is_none())
+            .unwrap_or(false);
+        if !valid || self.current_intent_epoch() != expected_epoch {
+            return None;
+        }
+        if matches!(
+            self.phase,
+            SessionPhase::Paused | SessionPhase::AwaitingConfirm | SessionPhase::Aborted
+        ) {
+            return None;
+        }
+
+        self.build_guided_request_for_epoch(expected_epoch, abort_ep, None)
+    }
+
+    fn build_guided_request_for_epoch(
+        &mut self,
+        epoch: u64,
+        abort_ep: u64,
+        utterance: Option<String>,
+    ) -> Option<LlmActionRequest> {
+        let (sid, goal, vision_mode, constraints, history, step_count, max_steps) = {
+            let g = self.guided.as_ref()?;
+            if !g.active {
+                return None;
+            }
+            (
+                g.session_id,
+                g.goal.clone(),
+                g.vision_mode,
+                g.constraints.clone(),
+                g.history.clone(),
+                g.step_count,
+                g.max_steps,
+            )
+        };
+
+        let snap = self.snapshot_dom(None, None).ok();
+
+        // Flow 1 TaskSpec allowed-apps boundary check
+        if let Some(ref s) = snap {
+            let blocked_app = self
+                .guided
+                .as_ref()
+                .and_then(|g| g.task_spec.as_ref())
+                .filter(|spec| !spec.allowed_apps.is_empty())
+                .map(|spec| {
+                    let cur = s.window.app.to_ascii_lowercase();
+                    !spec.allowed_apps.iter().any(|allowed| {
+                        let a = allowed.to_ascii_lowercase();
+                        cur == a || cur.contains(&a) || a.contains(&cur)
+                    })
+                })
+                .unwrap_or(false);
+            if blocked_app {
+                if let Some(ref mut g) = self.guided {
+                    g.push_history(format!(
+                        "ALLOWED-APP GUARD: active window '{}' outside TaskSpec allowed_apps; paused",
+                        s.window.app
+                    ));
+                    g.last_plan_summary = Some(format!(
+                        "Paused: active app '{}' outside locked TaskSpec allowed_apps",
+                        s.window.app
+                    ));
+                }
+                self.phase = SessionPhase::Paused;
+                self.overlay.set_voice_banner(
+                    Some(format!("PAUSED: APP '{}' NOT ALLOWED", short_label(&s.window.app, 20))),
+                    None,
+                );
+                return None;
+            }
+        }
+
+        let frame = self.capture_vision_frame_if_needed(snap.as_ref(), vision_mode);
+
+        // Same-state loop detector guard (only trips if consecutive states match identically AND no new utterance)
+        if utterance.is_none() {
+            let sig = format!(
+                "{}:{}",
+                snap.as_ref().map(|s| s.hash.as_str()).unwrap_or("none"),
+                frame.as_ref().map(|f| f.frame_hash).unwrap_or(0)
+            );
+            if self
+                .loop_detector
+                .observe(sig, self.config.safety.same_state_loop_limit)
+            {
+                if let Some(ref mut g) = self.guided {
+                    g.push_history("LOOP DETECTED: identical UI state repeated; paused".into());
+                    g.last_plan_summary = Some("Loop detected; paused for user guidance".into());
+                }
+                self.phase = SessionPhase::Paused;
+                self.overlay.set_voice_banner(
+                    Some("GUIDED PAUSED: LOOP DETECTED".into()),
+                    None,
+                );
+                return None;
+            }
+        }
+
+        if let Some(ref mut g) = self.guided {
+            g.inflight_epoch = Some(epoch);
+        }
+        self.phase = SessionPhase::Planning;
+        self.overlay.set_voice_banner(
+            Some(format!(
+                "GUIDED [{step_count}/{max_steps}]{}: planning...",
+                if frame.is_some() { " VISION" } else { "" }
+            )),
+            None,
+        );
+
+        Some(LlmActionRequest {
+            session_id: sid,
+            intent_epoch: epoch,
+            state_seq: self.state_seq,
+            abort_epoch: abort_ep,
+            goal,
+            utterance,
+            constraints,
+            history,
+            snapshot: snap,
+            frame,
+            vision_mode,
+            opaque_use_som: self.config.tier2.opaque_use_som,
+        })
+    }
+
+    // -------------------------------------------------------------------------
+    // Phase 3: Tier 3 Escalation Recovery & Flow 1 (`Autonomous E2E` PreflightQA)
+    // -------------------------------------------------------------------------
+
+    fn try_build_tier3_escalation(
+        &mut self,
+        session_id: u64,
+        expected_epoch: u64,
+        abort_ep: u64,
+        reason: String,
+    ) -> Option<GuidedStepOutcome> {
+        let policy = self
+            .guided
+            .as_ref()
+            .and_then(|g| g.task_spec.as_ref())
+            .map(|s| s.escalation_policy)
+            .unwrap_or_else(|| {
+                if self.config.tier3.enabled {
+                    EscalationPolicy::AllowTier3Api
+                } else if self.config.acp.enabled {
+                    EscalationPolicy::AllowAcp
+                } else {
+                    EscalationPolicy::LocalOnly
+                }
+            });
+
+        let prefer_acp = match policy {
+            EscalationPolicy::LocalOnly => return None,
+            EscalationPolicy::AllowTier3Api => {
+                if !self.config.tier3.enabled {
+                    return None;
+                }
+                false
+            }
+            EscalationPolicy::AllowAcp => {
+                if self.config.acp.enabled {
+                    true
+                } else if self.config.tier3.enabled {
+                    false
+                } else {
+                    return None;
+                }
+            }
+        };
+
+        let (goal, vision_mode, constraints, history) = {
+            let g = self.guided.as_mut()?;
+            g.inflight_epoch = Some(expected_epoch);
+            g.push_history(format!("ESCALATED TO TIER 3: {reason}"));
+            (
+                g.goal.clone(),
+                g.vision_mode,
+                g.constraints.clone(),
+                g.history.clone(),
+            )
+        };
+
+        let snap = self.last_snapshot.clone();
+        let frame = self.capture_vision_frame_if_needed(snap.as_ref(), vision_mode);
+        self.phase = SessionPhase::Escalating;
+        self.overlay.set_voice_banner(
+            Some(if prefer_acp {
+                "TIER 3 (ACP): RECOVERING...".into()
+            } else {
+                "TIER 3 (API): RECOVERING...".into()
+            }),
+            None,
+        );
+
+        let req = LlmActionRequest {
+            session_id,
+            intent_epoch: expected_epoch,
+            state_seq: self.state_seq,
+            abort_epoch: abort_ep,
+            goal,
+            utterance: Some(format!("Tier 2 escalated because: {reason}")),
+            constraints,
+            history,
+            snapshot: snap,
+            frame,
+            vision_mode,
+            opaque_use_som: self.config.tier2.opaque_use_som,
+        };
+
+        Some(GuidedStepOutcome::EscalateToTier3 {
+            session_id,
+            expected_epoch,
+            req,
+            prefer_acp,
+            reason,
+        })
+    }
+
+    /// Apply a completed single-shot Tier 3 API result through `eh-safety` & epoch checks.
+    pub fn apply_single_tier3_result(
+        &mut self,
+        req_intent_epoch: u64,
+        req_abort_epoch: u64,
+        res: Tier3ActionResult,
+        execute: bool,
+        confirmed: bool,
+        allow_live: bool,
+    ) -> Tier3PlanResponse {
+        let _ = self.sync_abort_state();
+        let stale = req_intent_epoch != self.current_intent_epoch()
+            || req_abort_epoch != abort_epoch();
+
+        let mut executions = Vec::new();
+        if execute && !stale {
+            for act in &res.actions {
+                if matches!(
+                    act,
+                    Action::Escalate { .. } | Action::AskUser { .. } | Action::Complete { .. }
+                ) {
+                    continue;
+                }
+                if req_intent_epoch != self.current_intent_epoch()
+                    || req_abort_epoch != abort_epoch()
+                {
+                    break;
+                }
+                match self.execute_action_internal(
+                    ExecuteActionParams {
+                        action: act.clone(),
+                        tier: 3,
+                        confidence: res.confidence,
+                        confirmed,
+                        allow_live,
+                    },
+                    false,
+                ) {
+                    Ok(er) => {
+                        let stop = er.awaiting_confirm;
+                        if er.awaiting_confirm {
+                            self.pending_confirm = Some((
+                                act.clone(),
+                                3,
+                                res.confidence,
+                                allow_live,
+                                er.summary.clone(),
+                            ));
+                        }
+                        executions.push(er);
+                        if stop {
+                            break;
+                        }
+                    }
+                    Err(e) => {
+                        executions.push(ExecuteActionResponse {
+                            executed: false,
+                            dry_run: self.config.safety.dry_run && !allow_live,
+                            risk: RiskClass::Reversible,
+                            awaiting_confirm: false,
+                            stale_retried: false,
+                            summary: format!("[ERROR] {e}"),
+                            elapsed_ms: 0.0,
+                            refreshed_snapshot: None,
+                        });
+                        break;
+                    }
+                }
+            }
+        }
+
+        if self.phase == SessionPhase::Escalating {
+            self.phase = SessionPhase::Idle;
+        }
+        self.overlay.set_voice_banner(
+            Some(format!(
+                "T3 {} ({:.0}ms): {}",
+                res.provider,
+                res.elapsed_ms,
+                res.decision.to_ascii_uppercase()
+            )),
+            Some(3000),
+        );
+
+        Tier3PlanResponse {
+            provider: res.provider,
+            model: res.model,
+            decision: if stale {
+                "cancelled_stale".into()
+            } else {
+                res.decision
+            },
+            confidence: res.confidence,
+            rationale: res.rationale,
+            actions: res.actions,
+            used_vision: res.used_vision,
+            vision_blocked_by_privacy: res.vision_blocked_by_privacy,
+            elapsed_ms: res.elapsed_ms,
+            prompt_tokens: res.prompt_tokens,
+            completion_tokens: res.completion_tokens,
+            executions,
+        }
+    }
+
+    /// Apply a Tier 3 escalation recovery plan back into the active Flow 1 / Flow 2 session,
+    /// then return control to local Tiers 0–2 as soon as the sub-plan executes!
+    pub fn apply_guided_tier3_result(
+        &mut self,
+        session_id: u64,
+        req_intent_epoch: u64,
+        req_abort_epoch: u64,
+        result: Result<Tier3ActionResult, Tier3Error>,
+    ) -> GuidedStepOutcome {
+        let converted = match result {
+            Ok(t3) => Ok(LlmActionResponse {
+                decision: t3.decision,
+                confidence: t3.confidence.max(self.config.feel.t2_confidence_threshold),
+                rationale: format!("[Tier 3 {}] {}", t3.provider, t3.rationale),
+                actions: t3.actions,
+                used_vision: t3.used_vision,
+                vision_style: if t3.used_vision {
+                    Some("tier3".into())
+                } else {
+                    None
+                },
+                elapsed_ms: t3.elapsed_ms,
+                prefill_tok_s: None,
+                decode_tok_s: None,
+                prompt_tokens: t3.prompt_tokens,
+                completion_tokens: t3.completion_tokens,
+            }),
+            Err(Tier3Error::Cancelled) => Err(LlmError::Cancelled),
+            Err(e) => Err(LlmError::Http(e.to_string())),
+        };
+        // Temporarily mark escalation so Tier 3 never infinite-loops back to Tier 3 on Action::Escalate
+        let is_escalate = converted
+            .as_ref()
+            .map(|r| r.actions.iter().any(|a| matches!(a, Action::Escalate { .. })))
+            .unwrap_or(false);
+        if is_escalate {
+            if let Some(ref mut g) = self.guided {
+                g.inflight_epoch = None;
+                g.push_history("TIER 3 DECLINED / ESCALATED: paused for user".into());
+            }
+            self.phase = SessionPhase::Paused;
+            self.overlay
+                .set_voice_banner(Some("T3 PAUSED: NEEDS HUMAN".into()), None);
+            return GuidedStepOutcome::Idle;
+        }
+        self.apply_guided_tier2_result(session_id, req_intent_epoch, req_abort_epoch, converted)
+    }
+
+    /// Start Flow 1 (`Autonomous E2E`) in `SessionPhase::PreflightQa` (max 3 concise rounds).
+    pub fn start_autonomous_preflight(
+        &mut self,
+        params: AutoStartParams,
+        synthesis: Option<PreflightSynthesis>,
+    ) -> PreflightStatusResponse {
+        let _ = self.sync_abort_state();
+        self.bump_intent_epoch();
+        self.loop_detector.reset();
+        self.pending_confirm = None;
+
+        let sid = self.next_session_id;
+        self.next_session_id += 1;
+        let goal = params.prompt.trim().to_string();
+        let max_steps = params
+            .max_steps
+            .unwrap_or(self.config.safety.max_steps_per_task)
+            .clamp(1, 200);
+        let vision_mode = params.vision_mode.unwrap_or(self.config.tier2.vision_mode);
+        let escalation_policy = params.escalation_policy.unwrap_or_else(|| {
+            if self.config.acp.enabled {
+                EscalationPolicy::AllowAcp
+            } else if self.config.tier3.enabled {
+                EscalationPolicy::AllowTier3Api
+            } else {
+                EscalationPolicy::LocalOnly
+            }
+        });
+
+        let snap = self.snapshot_dom(None, None).ok();
+        let active_app_hint = snap
+            .as_ref()
+            .map(|s| s.window.app.clone())
+            .filter(|a| !a.is_empty());
+
+        let mut pf = PreflightSession {
+            session_id: sid,
+            goal: goal.clone(),
+            max_steps,
+            vision_mode,
+            escalation_policy,
+            allow_live: params.allow_live,
+            round: 1,
+            rounds: Vec::new(),
+            proposed_spec: None,
+            locked_spec: None,
+        };
+
+        if params.skip_qa {
+            pf.proposed_spec = Some(synthesize_task_spec(&pf, vec![], vec![]));
+        } else if let Some(syn) = synthesis {
+            if syn.needs_clarification && !syn.questions.is_empty() {
+                pf.rounds.push(PreflightRound {
+                    round: 1,
+                    questions: syn.questions,
+                    answers: BTreeMap::new(),
+                });
+            } else {
+                pf.proposed_spec = Some(synthesize_task_spec(
+                    &pf,
+                    syn.success_criteria,
+                    syn.suggested_allowed_apps,
+                ));
+            }
+        } else {
+            let qs = build_heuristic_preflight_questions(&goal, active_app_hint.as_deref());
+            if qs.is_empty() {
+                pf.proposed_spec = Some(synthesize_task_spec(&pf, vec![], vec![]));
+            } else {
+                pf.rounds.push(PreflightRound {
+                    round: 1,
+                    questions: qs,
+                    answers: BTreeMap::new(),
+                });
+            }
+        }
+
+        self.phase = SessionPhase::PreflightQa;
+        self.preflight = Some(pf);
+        self.overlay.set_voice_banner(
+            Some(format!(
+                "PREFLIGHT Q&A: \"{}\"",
+                short_label(&goal, 34)
+            )),
+            None,
+        );
+        self.preflight_status()
+    }
+
+    /// Record user answers for the active Flow 1 `PreflightQA` round (hard capped at 3 rounds).
+    pub fn answer_autonomous_preflight(
+        &mut self,
+        params: AutoAnswerParams,
+    ) -> Result<PreflightStatusResponse, ControlError> {
+        let _ = self.sync_abort_state();
+        let pf = self
+            .preflight
+            .as_mut()
+            .ok_or_else(|| ControlError::InvalidState("no active Flow 1 PreflightQA session".into()))?;
+
+        if let Some(cur_round) = pf.rounds.last_mut() {
+            for (k, v) in params.answers {
+                if !v.trim().is_empty() {
+                    cur_round.answers.insert(k, v.trim().to_string());
+                }
+            }
+            if let Some(ff) = params.freeform {
+                let clean = ff.trim();
+                if !clean.is_empty() {
+                    // Attach freeform answer to the first unanswered question (or "notes")
+                    let target_id = cur_round
+                        .questions
+                        .iter()
+                        .find(|q| !cur_round.answers.contains_key(&q.id))
+                        .map(|q| q.id.clone())
+                        .unwrap_or_else(|| "notes".into());
+                    cur_round.answers.insert(target_id, clean.to_string());
+                }
+            }
+
+            let missing: Vec<PreflightQuestion> = cur_round
+                .questions
+                .iter()
+                .filter(|q| q.required && !cur_round.answers.contains_key(&q.id))
+                .cloned()
+                .collect();
+
+            if !missing.is_empty() && pf.round < MAX_PREFLIGHT_ROUNDS {
+                pf.round += 1;
+                pf.rounds.push(PreflightRound {
+                    round: pf.round,
+                    questions: missing,
+                    answers: BTreeMap::new(),
+                });
+            } else {
+                pf.proposed_spec = Some(synthesize_task_spec(pf, vec![], vec![]));
+            }
+        } else {
+            pf.proposed_spec = Some(synthesize_task_spec(pf, vec![], vec![]));
+        }
+
+        self.overlay.set_voice_banner(
+            Some(if self.preflight.as_ref().and_then(|p| p.proposed_spec.as_ref()).is_some() {
+                "PREFLIGHT READY — APPROVE TASK SPEC".into()
+            } else {
+                format!("PREFLIGHT ROUND {}/{}", self.preflight.as_ref().map(|p| p.round).unwrap_or(1), MAX_PREFLIGHT_ROUNDS)
+            }),
+            None,
+        );
+        Ok(self.preflight_status())
+    }
+
+    /// Lock the Flow 1 `TaskSpec` and launch uninterrupted autonomous execution!
+    pub fn approve_autonomous_task(
+        &mut self,
+        params: AutoApproveParams,
+    ) -> Result<(PreflightStatusResponse, SessionStatusResponse, LlmActionRequest), ControlError> {
+        let abort_ep = self.sync_abort_state()?;
+        let mut pf = self
+            .preflight
+            .take()
+            .ok_or_else(|| ControlError::InvalidState("no active Flow 1 PreflightQA session to approve".into()))?;
+
+        let mut spec = pf
+            .proposed_spec
+            .clone()
+            .unwrap_or_else(|| synthesize_task_spec(&pf, vec![], vec![]));
+        if let Some(r) = params.preapproved_risk {
+            spec.preapproved_risk = r;
+        }
+        if let Some(ms) = params.max_steps {
+            spec.max_steps = ms.clamp(1, 200);
+        }
+        if let Some(apps) = params.allowed_apps {
+            spec.allowed_apps = apps;
+        }
+        if let Some(esc) = params.escalation_policy {
+            spec.escalation_policy = esc;
+        }
+        if let Some(live) = params.allow_live {
+            spec.allow_live = live;
+        }
+        spec.locked_at_unix_ms = ActionTrace::now_ms();
+        pf.locked_spec = Some(spec.clone());
+        pf.proposed_spec = Some(spec.clone());
+
+        let sid = pf.session_id;
+        let ep = self.bump_intent_epoch();
+        self.loop_detector.reset();
+        self.pending_confirm = None;
+
+        let mut constraints = Vec::new();
+        if !spec.success_criteria.is_empty() {
+            constraints.push(format!("SUCCESS CRITERIA: {}", spec.success_criteria.join("; ")));
+        }
+        if !spec.allowed_apps.is_empty() {
+            constraints.push(format!("ALLOWED APPS ONLY: {}", spec.allowed_apps.join(", ")));
+        }
+        for qa in &spec.qa_summary {
+            constraints.push(format!("PREFLIGHT: {qa}"));
+        }
+
+        let session = GuidedSession {
+            session_id: sid,
+            mode: ControlMode::Autonomous,
+            goal: spec.goal.clone(),
+            allow_live: spec.allow_live,
+            vision_mode: spec.vision_mode,
+            max_steps: spec.max_steps,
+            step_count: 0,
+            active: true,
+            inflight_epoch: None,
+            cancelled_decodes: 0,
+            stale_dropped: 0,
+            constraints,
+            history: vec![format!(
+                "LOCKED TASK SPEC: goal='{}' preapproved={:?} escalation={:?} max_steps={}",
+                spec.goal, spec.preapproved_risk, spec.escalation_policy, spec.max_steps
+            )],
+            pending_question: None,
+            last_plan_summary: Some("TaskSpec locked; starting autonomous E2E run".into()),
+            completed_summary: None,
+            task_spec: Some(spec.clone()),
+        };
+
+        self.preflight = Some(pf);
+        self.guided = Some(session);
+
+        let req = self
+            .build_guided_request_for_epoch(ep, abort_ep, None)
+            .ok_or_else(|| {
+                ControlError::InvalidState(
+                    "autonomous session blocked immediately (active app outside allowed_apps or loop guard)".into(),
+                )
+            })?;
+
+        self.overlay.set_voice_banner(
+            Some(format!(
+                "AUTO E2E [0/{}]: \"{}\"",
+                spec.max_steps,
+                short_label(&spec.goal, 32)
+            )),
+            None,
+        );
+
+        Ok((self.preflight_status(), self.session_status(), req))
+    }
+
+    pub fn preflight_status(&mut self) -> PreflightStatusResponse {
+        let _ = self.sync_abort_state();
+        if let Some(ref pf) = self.preflight {
+            let questions = if pf.proposed_spec.is_some() {
+                vec![]
+            } else {
+                pf.rounds
+                    .last()
+                    .map(|r| r.questions.clone())
+                    .unwrap_or_default()
+            };
+            PreflightStatusResponse {
+                active: pf.locked_spec.is_none(),
+                session_id: pf.session_id,
+                phase: self.phase,
+                goal: pf.goal.clone(),
+                round: pf.round,
+                max_rounds: MAX_PREFLIGHT_ROUNDS,
+                ready_to_lock: pf.proposed_spec.is_some() && pf.locked_spec.is_none(),
+                questions,
+                rounds: pf.rounds.clone(),
+                proposed_spec: pf.proposed_spec.clone(),
+                locked_spec: pf.locked_spec.clone(),
+            }
+        } else {
+            PreflightStatusResponse {
+                active: false,
+                session_id: 0,
+                phase: self.phase,
+                goal: String::new(),
+                round: 0,
+                max_rounds: MAX_PREFLIGHT_ROUNDS,
+                ready_to_lock: false,
+                questions: vec![],
+                rounds: vec![],
+                proposed_spec: None,
+                locked_spec: None,
+            }
+        }
+    }
+}
+
+fn build_heuristic_preflight_questions(
+    goal: &str,
+    active_app: Option<&str>,
+) -> Vec<PreflightQuestion> {
+    let mut qs = Vec::new();
+    let lc = goal.to_ascii_lowercase();
+
+    let app_label = active_app.unwrap_or("Active window");
+    qs.push(PreflightQuestion {
+        id: "scope".into(),
+        question: format!("Which application scope should this autonomous run be restricted to?"),
+        options: vec![
+            format!("Only {app_label}"),
+            "Any open app (except excluded password managers)".into(),
+        ],
+        required: true,
+    });
+
+    let touches_sensitive = [
+        "settings", "close", "delete", "email", "send", "submit", "install", "update", "report",
+        "publish", "file",
+    ]
+    .iter()
+    .any(|kw| lc.contains(kw));
+    if touches_sensitive {
+        qs.push(PreflightQuestion {
+            id: "risk".into(),
+            question: "Which risk level should be pre-authorized so execution runs without pausing?".into(),
+            options: vec![
+                "Reversible only (pause on Sensitive/Irreversible)".into(),
+                "Reversible + Sensitive (pause on Irreversible/passwords only)".into(),
+            ],
+            required: true,
+        });
+    }
+
+    qs.push(PreflightQuestion {
+        id: "done".into(),
+        question: "What confirms the task is complete?".into(),
+        options: vec![
+            "Target state visible on screen".into(),
+            "Stop right before any final Send/Delete confirmation".into(),
+        ],
+        required: false,
+    });
+
+    qs
+}
+
+fn synthesize_task_spec(
+    pf: &PreflightSession,
+    llm_criteria: Vec<String>,
+    llm_allowed_apps: Vec<String>,
+) -> TaskSpec {
+    let mut qa_summary = Vec::new();
+    let mut allowed_apps = llm_allowed_apps;
+    let mut preapproved_risk = RiskClass::Reversible;
+    let mut success_criteria = llm_criteria;
+
+    for r in &pf.rounds {
+        for (k, v) in &r.answers {
+            qa_summary.push(format!("{k} = {v}"));
+            let v_lc = v.to_ascii_lowercase();
+            if k == "scope" {
+                if v_lc.starts_with("only ") {
+                    let app = v[5..].trim().to_string();
+                    if !app.is_empty() && !app.eq_ignore_ascii_case("active window") {
+                        allowed_apps = vec![app];
+                    }
+                } else if v_lc.contains("any open app") {
+                    allowed_apps.clear();
+                } else if !v.trim().is_empty() && allowed_apps.is_empty() {
+                    allowed_apps = vec![v.trim().to_string()];
+                }
+            } else if k == "risk" {
+                if v_lc.contains("reversible + sensitive") || v_lc == "sensitive" {
+                    preapproved_risk = RiskClass::Sensitive;
+                }
+            } else if k == "done" && !v.trim().is_empty() {
+                success_criteria.push(v.trim().to_string());
+            }
+        }
+    }
+
+    if success_criteria.is_empty() {
+        success_criteria.push(format!("Goal satisfied: {}", pf.goal));
+    }
+
+    TaskSpec {
+        goal: pf.goal.clone(),
+        success_criteria,
+        allowed_apps,
+        preapproved_risk,
+        max_steps: pf.max_steps,
+        escalation_policy: pf.escalation_policy,
+        allow_live: pf.allow_live,
+        vision_mode: pf.vision_mode,
+        qa_summary,
+        locked_at_unix_ms: 0,
+    }
+}
+
+fn short_label(s: &str, max_chars: usize) -> String {
+    let mut out = String::new();
+    for (i, ch) in s.chars().enumerate() {
+        if i >= max_chars {
+            out.push_str("...");
+            break;
+        }
+        out.push(ch);
+    }
+    out
+}
+
+fn round2(v: f64) -> f64 {
+    (v * 100.0).round() / 100.0
+}
+
+fn action_kind_name(action: &Action) -> &'static str {
+    match action {
+        Action::Press { .. } => "press",
+        Action::SetValue { .. } => "set_value",
+        Action::PointerClick { .. } => "pointer_click",
+        Action::PointerMoveRel { .. } => "pointer_move_rel",
+        Action::Scroll { .. } => "scroll",
+        Action::KeyChord { .. } => "key_chord",
+        Action::TypeText { .. } => "type_text",
+        Action::FocusWindow { .. } => "focus_window",
+        Action::Wait { .. } => "wait",
+        Action::Escalate { .. } => "escalate",
+        Action::AskUser { .. } => "ask_user",
+        Action::Complete { .. } => "complete",
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use eh_os::mock::MockOsBackend;
+
+    #[test]
+    fn dry_run_default_and_confirmation_gate_enforced() {
+        let mock = MockOsBackend::new();
+        let mut ctrl = Controller::new(Box::new(mock), EventHorizonConfig::default());
+        let snap = ctrl.snapshot_dom(None, None).unwrap();
+        assert_eq!(snap.elements.len(), 4);
+
+        // 1. Default dry-run blocks live OS injection on Reversible element #1
+        let res = ctrl
+            .execute_action(ExecuteActionParams {
+                action: Action::Press {
+                    snapshot_id: snap.snapshot_id,
+                    element_id: 1,
+                },
+                tier: 0,
+                confidence: 1.0,
+                confirmed: false,
+                allow_live: false,
+            })
+            .unwrap();
+        assert!(res.dry_run);
+        assert!(!res.executed);
+        assert_eq!(res.risk, RiskClass::Reversible);
+
+        // 2. Irreversible element #3 ("Delete Repository Permanently") requires confirmation even in live mode
+        ctrl.set_dry_run(false);
+        let res_del = ctrl
+            .execute_action(ExecuteActionParams {
+                action: Action::Press {
+                    snapshot_id: snap.snapshot_id,
+                    element_id: 3,
+                },
+                tier: 1,
+                confidence: 0.99,
+                confirmed: false,
+                allow_live: true,
+            })
+            .unwrap();
+        assert!(!res_del.executed);
+        assert!(res_del.awaiting_confirm);
+        assert_eq!(res_del.risk, RiskClass::Irreversible);
+
+        // 3. Password field #4 (sensitive: true) is ALWAYS Irreversible & requires confirmation
+        let res_pw = ctrl
+            .execute_action(ExecuteActionParams {
+                action: Action::SetValue {
+                    snapshot_id: snap.snapshot_id,
+                    element_id: 4,
+                    text: "secret".into(),
+                    submit: false,
+                },
+                tier: 1,
+                confidence: 1.0,
+                confirmed: false,
+                allow_live: true,
+            })
+            .unwrap();
+        assert!(!res_pw.executed);
+        assert!(res_pw.awaiting_confirm);
+        assert!(res_pw.summary.contains("<REDACTED>"));
+    }
+
+    #[test]
+    fn stale_element_label_swap_aborts_safely() {
+        let mut mock = MockOsBackend::new();
+        mock.simulate_renamed_to = Some("Delete Everything".into());
+        let mut ctrl = Controller::new(Box::new(mock), EventHorizonConfig::default());
+        let snap = ctrl.snapshot_dom(None, None).unwrap();
+
+        let err = ctrl
+            .execute_action(ExecuteActionParams {
+                action: Action::Press {
+                    snapshot_id: snap.snapshot_id,
+                    element_id: 1,
+                },
+                tier: 1,
+                confidence: 1.0,
+                confirmed: false,
+                allow_live: true,
+            })
+            .unwrap_err();
+        assert!(err.to_string().contains("stale element"));
+    }
+
+    #[test]
+    fn flow2_steering_preempts_and_drops_stale_tier2_decode() {
+        let mock = MockOsBackend::new();
+        let mut ctrl = Controller::new(Box::new(mock), EventHorizonConfig::default());
+
+        let (st0, req0) = ctrl.start_guided_session(SessionStartParams {
+            mode: ControlMode::Guided,
+            prompt: "open settings and switch theme".into(),
+            max_steps: Some(10),
+            vision_mode: Some(VisionFallbackMode::Off),
+            allow_live: false,
+        });
+        assert!(st0.active);
+        assert!(st0.inflight_tier2);
+        let req0 = req0.unwrap();
+        let old_epoch = req0.intent_epoch;
+
+        // Live steering nudge while Tier 2 decode is in flight -> bumps epoch & cancels stale decode
+        let (steer_resp, req1) = ctrl.steer_session(SessionSteerParams {
+            text: "use dark theme only".into(),
+            allow_live: false,
+        });
+        assert!(steer_resp.accepted);
+        assert_eq!(steer_resp.kind, SteerKind::ConstraintUpdate);
+        assert!(steer_resp.cancelled_inflight);
+        assert!(steer_resp.intent_epoch > old_epoch);
+        let req1 = req1.unwrap();
+        assert_eq!(req1.constraints, vec!["use dark theme only".to_string()]);
+
+        // Stale old-epoch result arrives late -> MUST be dropped without executing anything!
+        let stale_outcome = ctrl.apply_guided_tier2_result(
+            req0.session_id,
+            old_epoch,
+            req0.abort_epoch,
+            Ok(LlmActionResponse {
+                decision: "actions".into(),
+                confidence: 0.95,
+                rationale: "stale plan".into(),
+                actions: vec![Action::Press {
+                    snapshot_id: 1,
+                    element_id: 1,
+                }],
+                used_vision: false,
+                vision_style: None,
+                elapsed_ms: 120.0,
+                prefill_tok_s: None,
+                decode_tok_s: None,
+                prompt_tokens: None,
+                completion_tokens: None,
+            }),
+        );
+        assert!(matches!(stale_outcome, GuidedStepOutcome::Idle));
+        let st1 = ctrl.session_status();
+        assert_eq!(st1.step_count, 0);
+        assert_eq!(st1.stale_dropped, 1);
+        assert_eq!(st1.cancelled_decodes, 1);
+
+        // Direct Tier 0 steering correction executes immediately & records into session history
+        let (corr_resp, req2) = ctrl.steer_session(SessionSteerParams {
+            text: "click explorer".into(),
+            allow_live: false,
+        });
+        assert_eq!(corr_resp.kind, SteerKind::DirectCorrection);
+        assert_eq!(corr_resp.executions.len(), 1);
+        assert!(req2.is_some());
+        let st2 = ctrl.session_status();
+        assert!(st2
+            .recent_history
+            .iter()
+            .any(|h| h.contains("USER DIRECT CORRECTION")));
+    }
+
+    #[test]
+    fn opaque_dom_automatically_captures_vision_frame_for_tier2() {
+        // Normal DOM -> VisionFallbackMode::Auto skips screenshot capture
+        let mut ctrl_dom = Controller::new(Box::new(MockOsBackend::new()), EventHorizonConfig::default());
+        let req_dom = ctrl_dom
+            .prepare_single_tier2_request("open explorer", None)
+            .unwrap();
+        assert!(req_dom.frame.is_none());
+
+        // Opaque canvas DOM (< 3 elements on large window) -> Auto captures screenshot automatically!
+        let mut opaque_mock = MockOsBackend::new();
+        opaque_mock.elements.clear();
+        let mut ctrl_opaque = Controller::new(Box::new(opaque_mock), EventHorizonConfig::default());
+        let req_opaque = ctrl_opaque
+            .prepare_single_tier2_request("click play on canvas", None)
+            .unwrap();
+        assert!(req_opaque.snapshot.as_ref().unwrap().dom_opaque);
+        assert!(req_opaque.frame.is_some());
+    }
+
+    #[test]
+    fn flow1_preflight_qa_locks_task_spec_and_enforces_preapproved_risk_and_app_guard() {
+        let mut mock = MockOsBackend::new();
+        // Add a Sensitive element ("Settings") so we can prove preapproved_risk = Sensitive runs uninterrupted,
+        // while Irreversible ("Delete Repository Permanently") and Password (#4) STILL block!
+        mock.elements.push(eh_core::UiElement {
+            id: 5,
+            role: "button".into(),
+            name: "Settings".into(),
+            bounds: Rect { x: 10, y: 200, w: 80, h: 32 },
+            actions: vec!["press".into()],
+            focused: false,
+            enabled: true,
+            sensitive: false,
+        });
+
+        let mut cfg = EventHorizonConfig::default();
+        cfg.tier3.enabled = true;
+        let mut ctrl = Controller::new(Box::new(mock), cfg);
+
+        // 1. Start Flow 1 PreflightQA
+        let pf1 = ctrl.start_autonomous_preflight(
+            AutoStartParams {
+                prompt: "open settings and update theme".into(),
+                max_steps: Some(12),
+                vision_mode: Some(VisionFallbackMode::Off),
+                escalation_policy: Some(EscalationPolicy::AllowTier3Api),
+                allow_live: false,
+                skip_qa: false,
+            },
+            None,
+        );
+        assert_eq!(pf1.phase, SessionPhase::PreflightQa);
+        assert_eq!(pf1.round, 1);
+        assert!(!pf1.ready_to_lock);
+        assert!(!pf1.questions.is_empty());
+
+        // 2. Answer PreflightQA -> produces ready-to-lock TaskSpec
+        let mut answers = BTreeMap::new();
+        answers.insert("scope".into(), "Only Code".into());
+        answers.insert(
+            "risk".into(),
+            "Reversible + Sensitive (pause on Irreversible/passwords only)".into(),
+        );
+        let pf2 = ctrl
+            .answer_autonomous_preflight(AutoAnswerParams {
+                answers,
+                freeform: None,
+            })
+            .unwrap();
+        assert!(pf2.ready_to_lock);
+        let prop = pf2.proposed_spec.unwrap();
+        assert_eq!(prop.allowed_apps, vec!["Code".to_string()]);
+        assert_eq!(prop.preapproved_risk, RiskClass::Sensitive);
+
+        // 3. Approve & lock TaskSpec -> starts Autonomous session
+        let (_pf_locked, sess, req0) = ctrl
+            .approve_autonomous_task(AutoApproveParams::default())
+            .unwrap();
+        assert!(sess.active);
+        assert_eq!(sess.mode, ControlMode::Autonomous);
+        assert!(sess.task_spec.is_some());
+
+        // 4. Sensitive #5 ("Settings") runs UNINTERRUPTED under locked preapproved_risk = Sensitive!
+        let outcome = ctrl.apply_guided_tier2_result(
+            req0.session_id,
+            req0.intent_epoch,
+            req0.abort_epoch,
+            Ok(LlmActionResponse {
+                decision: "actions".into(),
+                confidence: 0.92,
+                rationale: "open settings".into(),
+                actions: vec![Action::Press {
+                    snapshot_id: req0.snapshot.as_ref().unwrap().snapshot_id,
+                    element_id: 5,
+                }],
+                used_vision: false,
+                vision_style: None,
+                elapsed_ms: 50.0,
+                prefill_tok_s: None,
+                decode_tok_s: None,
+                prompt_tokens: None,
+                completion_tokens: None,
+            }),
+        );
+        assert!(matches!(outcome, GuidedStepOutcome::ScheduleNextStep { .. }));
+        assert_eq!(ctrl.session_status().step_count, 1);
+
+        // 5. Tier 2 Escalate -> automatically yields EscalateToTier3 under AllowTier3Api policy!
+        let req1 = ctrl
+            .prepare_guided_next_step(req0.session_id, req0.intent_epoch)
+            .unwrap();
+        let esc_outcome = ctrl.apply_guided_tier2_result(
+            req1.session_id,
+            req1.intent_epoch,
+            req1.abort_epoch,
+            Ok(LlmActionResponse {
+                decision: "escalate".into(),
+                confidence: 0.4,
+                rationale: "complex recovery".into(),
+                actions: vec![Action::Escalate {
+                    target_tier: 3,
+                    reason: "needs frontier planning".into(),
+                    candidates: vec![],
+                }],
+                used_vision: false,
+                vision_style: None,
+                elapsed_ms: 20.0,
+                prefill_tok_s: None,
+                decode_tok_s: None,
+                prompt_tokens: None,
+                completion_tokens: None,
+            }),
+        );
+        assert!(matches!(esc_outcome, GuidedStepOutcome::EscalateToTier3 { prefer_acp: false, .. }));
+
+        // 6. Even under preapproved_risk = Sensitive, Irreversible #3 ("Delete Repository Permanently") STILL pauses for AwaitingConfirm!
+        let t3_outcome = ctrl.apply_guided_tier3_result(
+            req1.session_id,
+            req1.intent_epoch,
+            req1.abort_epoch,
+            Ok(Tier3ActionResult {
+                provider: "mock-t3".into(),
+                model: "gpt-4.1-mini".into(),
+                decision: "actions".into(),
+                confidence: 0.99,
+                rationale: "attempt delete".into(),
+                actions: vec![Action::Press {
+                    snapshot_id: req1.snapshot.as_ref().unwrap().snapshot_id,
+                    element_id: 3,
+                }],
+                used_vision: false,
+                vision_blocked_by_privacy: false,
+                elapsed_ms: 80.0,
+                prompt_tokens: None,
+                completion_tokens: None,
+            }),
+        );
+        assert!(matches!(t3_outcome, GuidedStepOutcome::Idle));
+        let st_final = ctrl.session_status();
+        assert_eq!(st_final.phase, SessionPhase::AwaitingConfirm);
+        assert!(st_final.pending_confirm_summary.is_some());
+    }
+}

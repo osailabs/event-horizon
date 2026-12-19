@@ -1,0 +1,260 @@
+//! Win32 `SendInput` pointer/keyboard injection and lock-free `release_all_inputs_raw()`.
+
+use std::mem::size_of;
+
+use eh_core::{MouseButton, ScrollUnit};
+use windows::Win32::UI::Input::KeyboardAndMouse::{
+    SendInput, INPUT, INPUT_0, INPUT_KEYBOARD, INPUT_MOUSE, KEYBDINPUT, KEYEVENTF_KEYUP,
+    KEYEVENTF_UNICODE, MOUSEEVENTF_ABSOLUTE, MOUSEEVENTF_HWHEEL, MOUSEEVENTF_LEFTDOWN,
+    MOUSEEVENTF_LEFTUP, MOUSEEVENTF_MIDDLEDOWN, MOUSEEVENTF_MIDDLEUP, MOUSEEVENTF_MOVE,
+    MOUSEEVENTF_RIGHTDOWN, MOUSEEVENTF_RIGHTUP, MOUSEEVENTF_VIRTUALDESK, MOUSEEVENTF_WHEEL,
+    MOUSEINPUT, VIRTUAL_KEY, VK_BACK, VK_DELETE, VK_DOWN, VK_END, VK_ESCAPE, VK_F1, VK_F10,
+    VK_F11, VK_F12, VK_F2, VK_F3, VK_F4, VK_F5, VK_F6, VK_F7, VK_F8, VK_F9, VK_HOME, VK_INSERT,
+    VK_LCONTROL, VK_LEFT, VK_LMENU, VK_LSHIFT, VK_LWIN, VK_NEXT, VK_PRIOR, VK_RCONTROL,
+    VK_RETURN, VK_RIGHT, VK_RMENU, VK_RSHIFT, VK_RWIN, VK_SPACE, VK_TAB, VK_UP,
+};
+use windows::Win32::UI::WindowsAndMessaging::{
+    GetSystemMetrics, SM_CXVIRTUALSCREEN, SM_CYVIRTUALSCREEN, SM_XVIRTUALSCREEN, SM_YVIRTUALSCREEN,
+};
+
+use crate::OsError;
+
+fn send_inputs(inputs: &[INPUT]) -> Result<(), OsError> {
+    if inputs.is_empty() {
+        return Ok(());
+    }
+    let sent = unsafe { SendInput(inputs, size_of::<INPUT>() as i32) };
+    if sent as usize != inputs.len() {
+        return Err(OsError::Platform(format!(
+            "SendInput injected {sent}/{} events (target window may be elevated / blocked by UIPI)",
+            inputs.len()
+        )));
+    }
+    Ok(())
+}
+
+fn abs_coords(x: i32, y: i32) -> (i32, i32) {
+    unsafe {
+        let vx = GetSystemMetrics(SM_XVIRTUALSCREEN);
+        let vy = GetSystemMetrics(SM_YVIRTUALSCREEN);
+        let vw = GetSystemMetrics(SM_CXVIRTUALSCREEN).max(1);
+        let vh = GetSystemMetrics(SM_CYVIRTUALSCREEN).max(1);
+        let nx = (((x - vx) as i64 * 65535) / (vw as i64 - 1).max(1)).clamp(0, 65535) as i32;
+        let ny = (((y - vy) as i64 * 65535) / (vh as i64 - 1).max(1)).clamp(0, 65535) as i32;
+        (nx, ny)
+    }
+}
+
+fn mouse_input(dx: i32, dy: i32, mouse_data: u32, flags: windows::Win32::UI::Input::KeyboardAndMouse::MOUSE_EVENT_FLAGS) -> INPUT {
+    INPUT {
+        r#type: INPUT_MOUSE,
+        Anonymous: INPUT_0 {
+            mi: MOUSEINPUT {
+                dx,
+                dy,
+                mouseData: mouse_data,
+                dwFlags: flags,
+                time: 0,
+                dwExtraInfo: 0x4548_0001, // "EH" marker tag for self-injected events
+            },
+        },
+    }
+}
+
+fn key_vk_input(vk: VIRTUAL_KEY, key_up: bool) -> INPUT {
+    INPUT {
+        r#type: INPUT_KEYBOARD,
+        Anonymous: INPUT_0 {
+            ki: KEYBDINPUT {
+                wVk: vk,
+                wScan: 0,
+                dwFlags: if key_up {
+                    KEYEVENTF_KEYUP
+                } else {
+                    Default::default()
+                },
+                time: 0,
+                dwExtraInfo: 0x4548_0001,
+            },
+        },
+    }
+}
+
+fn key_unicode_input(code_unit: u16, key_up: bool) -> INPUT {
+    let mut flags = KEYEVENTF_UNICODE;
+    if key_up {
+        flags |= KEYEVENTF_KEYUP;
+    }
+    INPUT {
+        r#type: INPUT_KEYBOARD,
+        Anonymous: INPUT_0 {
+            ki: KEYBDINPUT {
+                wVk: VIRTUAL_KEY(0),
+                wScan: code_unit,
+                dwFlags: flags,
+                time: 0,
+                dwExtraInfo: 0x4548_0001,
+            },
+        },
+    }
+}
+
+pub fn pointer_click(x: i32, y: i32, button: MouseButton, count: u8) -> Result<(), OsError> {
+    let (nx, ny) = abs_coords(x, y);
+    let (down, up) = match button {
+        MouseButton::Left => (MOUSEEVENTF_LEFTDOWN, MOUSEEVENTF_LEFTUP),
+        MouseButton::Right => (MOUSEEVENTF_RIGHTDOWN, MOUSEEVENTF_RIGHTUP),
+        MouseButton::Middle => (MOUSEEVENTF_MIDDLEDOWN, MOUSEEVENTF_MIDDLEUP),
+    };
+
+    let mut events = Vec::with_capacity(1 + 2 * count as usize);
+    events.push(mouse_input(
+        nx,
+        ny,
+        0,
+        MOUSEEVENTF_MOVE | MOUSEEVENTF_ABSOLUTE | MOUSEEVENTF_VIRTUALDESK,
+    ));
+    for _ in 0..count {
+        events.push(mouse_input(nx, ny, 0, down | MOUSEEVENTF_ABSOLUTE | MOUSEEVENTF_VIRTUALDESK));
+        events.push(mouse_input(nx, ny, 0, up | MOUSEEVENTF_ABSOLUTE | MOUSEEVENTF_VIRTUALDESK));
+    }
+    send_inputs(&events)
+}
+
+pub fn pointer_move_rel(dx: i32, dy: i32) -> Result<(), OsError> {
+    send_inputs(&[mouse_input(dx, dy, 0, MOUSEEVENTF_MOVE)])
+}
+
+pub fn scroll(dx: i32, dy: i32, unit: ScrollUnit, at: Option<(i32, i32)>) -> Result<(), OsError> {
+    let mut events = Vec::new();
+    if let Some((x, y)) = at {
+        let (nx, ny) = abs_coords(x, y);
+        events.push(mouse_input(
+            nx,
+            ny,
+            0,
+            MOUSEEVENTF_MOVE | MOUSEEVENTF_ABSOLUTE | MOUSEEVENTF_VIRTUALDESK,
+        ));
+    }
+    let scale = match unit {
+        ScrollUnit::Line => 120,
+        ScrollUnit::Pixel => 1,
+    };
+    if dy != 0 {
+        // Canonical schema: positive dy = scroll down, negative dy = scroll up.
+        // Win32 MOUSEEVENTF_WHEEL uses positive WHEEL_DELTA for scrolling UP, so negate dy.
+        let delta = (dy.saturating_neg().saturating_mul(scale)) as u32;
+        events.push(mouse_input(0, 0, delta, MOUSEEVENTF_WHEEL));
+    }
+    if dx != 0 {
+        let delta = (dx.saturating_mul(scale)) as u32;
+        events.push(mouse_input(0, 0, delta, MOUSEEVENTF_HWHEEL));
+    }
+    send_inputs(&events)
+}
+
+pub fn type_text(text: &str) -> Result<(), OsError> {
+    let mut events = Vec::with_capacity(text.len() * 2);
+    for ch in text.chars() {
+        if ch == '\n' {
+            events.push(key_vk_input(VK_RETURN, false));
+            events.push(key_vk_input(VK_RETURN, true));
+        } else if ch == '\t' {
+            events.push(key_vk_input(VK_TAB, false));
+            events.push(key_vk_input(VK_TAB, true));
+        } else {
+            let mut buf = [0u16; 2];
+            for &unit in ch.encode_utf16(&mut buf).iter() {
+                events.push(key_unicode_input(unit, false));
+                events.push(key_unicode_input(unit, true));
+            }
+        }
+    }
+    send_inputs(&events)
+}
+
+pub fn parse_vk(key: &str) -> Result<VIRTUAL_KEY, OsError> {
+    let k = key.trim().to_ascii_lowercase();
+    let vk = match k.as_str() {
+        "ctrl" | "control" | "lctrl" => VK_LCONTROL,
+        "rctrl" => VK_RCONTROL,
+        "shift" | "lshift" => VK_LSHIFT,
+        "rshift" => VK_RSHIFT,
+        "alt" | "lalt" => VK_LMENU,
+        "ralt" => VK_RMENU,
+        "win" | "super" | "meta" | "cmd" => VK_LWIN,
+        "enter" | "return" => VK_RETURN,
+        "esc" | "escape" => VK_ESCAPE,
+        "tab" => VK_TAB,
+        "space" => VK_SPACE,
+        "backspace" | "bs" => VK_BACK,
+        "delete" | "del" => VK_DELETE,
+        "insert" | "ins" => VK_INSERT,
+        "home" => VK_HOME,
+        "end" => VK_END,
+        "pageup" | "pgup" => VK_PRIOR,
+        "pagedown" | "pgdn" => VK_NEXT,
+        "up" => VK_UP,
+        "down" => VK_DOWN,
+        "left" => VK_LEFT,
+        "right" => VK_RIGHT,
+        "f1" => VK_F1,
+        "f2" => VK_F2,
+        "f3" => VK_F3,
+        "f4" => VK_F4,
+        "f5" => VK_F5,
+        "f6" => VK_F6,
+        "f7" => VK_F7,
+        "f8" => VK_F8,
+        "f9" => VK_F9,
+        "f10" => VK_F10,
+        "f11" => VK_F11,
+        "f12" => VK_F12,
+        s if s.len() == 1 => {
+            let b = s.as_bytes()[0];
+            if b.is_ascii_lowercase() {
+                VIRTUAL_KEY((b - b'a' + b'A') as u16)
+            } else if b.is_ascii_digit() {
+                VIRTUAL_KEY(b as u16)
+            } else {
+                return Err(OsError::Platform(format!("unsupported key name: '{key}'")));
+            }
+        }
+        _ => return Err(OsError::Platform(format!("unsupported key name: '{key}'"))),
+    };
+    Ok(vk)
+}
+
+pub fn key_chord(keys: &[String]) -> Result<(), OsError> {
+    let mut vks = Vec::with_capacity(keys.len());
+    for k in keys {
+        vks.push(parse_vk(k)?);
+    }
+    let mut events = Vec::with_capacity(vks.len() * 2);
+    for &vk in &vks {
+        events.push(key_vk_input(vk, false));
+    }
+    for &vk in vks.iter().rev() {
+        events.push(key_vk_input(vk, true));
+    }
+    send_inputs(&events)
+}
+
+/// Immediately lifts all modifier keys and mouse buttons without acquiring any mutex.
+/// Safe to invoke directly from the dedicated double-Esc kill switch watchdog thread.
+pub fn release_all_inputs_raw() {
+    let release_events = [
+        key_vk_input(VK_LCONTROL, true),
+        key_vk_input(VK_RCONTROL, true),
+        key_vk_input(VK_LSHIFT, true),
+        key_vk_input(VK_RSHIFT, true),
+        key_vk_input(VK_LMENU, true),
+        key_vk_input(VK_RMENU, true),
+        key_vk_input(VK_LWIN, true),
+        key_vk_input(VK_RWIN, true),
+        mouse_input(0, 0, 0, MOUSEEVENTF_LEFTUP),
+        mouse_input(0, 0, 0, MOUSEEVENTF_RIGHTUP),
+        mouse_input(0, 0, 0, MOUSEEVENTF_MIDDLEUP),
+    ];
+    let _ = unsafe { SendInput(&release_events, size_of::<INPUT>() as i32) };
+}

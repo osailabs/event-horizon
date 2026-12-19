@@ -1,0 +1,10 @@
+[package]
+name = "eh-router"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+eh-cactus.workspace = true
+eh-core.workspace = true
+tracing.workspace = true

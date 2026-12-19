@@ -1,0 +1,9 @@
+[package]
+name = "eh-jepa"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+eh-core.workspace = true
+serde.workspace = true

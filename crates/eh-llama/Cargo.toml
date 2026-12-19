@@ -1,0 +1,17 @@
+[package]
+name = "eh-llama"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+base64.workspace = true
+eh-core.workspace = true
+eh-os.workspace = true
+eh-proto.workspace = true
+eh-safety.workspace = true
+png.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+thiserror.workspace = true
+tracing.workspace = true

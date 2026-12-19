@@ -1,0 +1,177 @@
+//! Cross-OS `OsBackend` contract, 16x9 tiled perceptual frame-delta hashing, and OS shims.
+
+pub mod frame_diff;
+pub mod mock;
+#[cfg(windows)]
+pub mod windows;
+
+use std::time::Duration;
+
+use eh_core::{
+    DirtyTileMask, ElementRef, MouseButton, OsCapabilities, Rect, ScrollUnit, UiSnapshot,
+    WindowInfo,
+};
+use serde::{Deserialize, Serialize};
+use thiserror::Error;
+
+#[derive(Debug, Error)]
+pub enum OsError {
+    #[error("no active foreground window found (desktop may be locked or headless session)")]
+    NoActiveWindow,
+    #[error("accessibility snapshot timed out after {0} ms")]
+    Timeout(u64),
+    #[error("stale element #{element_id}: {reason}")]
+    StaleElement { element_id: u32, reason: String },
+    #[error("element #{0} not found in cached snapshot")]
+    ElementNotFound(u32),
+    #[error("excluded app '{0}' blocked by privacy policy")]
+    ExcludedApp(String),
+    #[error("elevated target window blocked by UIPI (run ehd elevated or switch windows)")]
+    ElevatedTargetBlocked,
+    #[error("platform error: {0}")]
+    Platform(String),
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum UiScope {
+    ActiveWindow,
+}
+
+#[derive(Debug, Clone)]
+pub struct SnapshotOpts {
+    pub max_elements: usize,
+    pub timeout: Duration,
+    pub excluded_apps: Vec<String>,
+}
+
+impl Default for SnapshotOpts {
+    fn default() -> Self {
+        Self {
+            max_elements: 200,
+            timeout: Duration::from_millis(150),
+            excluded_apps: Vec::new(),
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CaptureTarget {
+    ActiveWindow,
+    PrimaryScreen,
+}
+
+#[derive(Debug, Clone)]
+pub struct CapturedFrame {
+    pub width: u32,
+    pub height: u32,
+    pub bounds: Rect,
+    pub frame_hash: u64,
+    pub dirty_mask: DirtyTileMask,
+    /// BGRA8 raw pixel buffer (empty when `CaptureResult::Unchanged`).
+    pub bgra: Vec<u8>,
+    pub elapsed_ms: f64,
+}
+
+#[derive(Debug, Clone)]
+pub enum CaptureResult {
+    Unchanged {
+        width: u32,
+        height: u32,
+        frame_hash: u64,
+        elapsed_ms: f64,
+    },
+    Changed(CapturedFrame),
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct VerifyResult {
+    pub live_bounds: Rect,
+    pub live_name: String,
+    pub live_role: String,
+    pub drift_px: i32,
+    pub sensitive: bool,
+}
+
+#[derive(Debug, Clone)]
+pub enum LowLevelEvent {
+    SemanticPress {
+        snapshot_id: u64,
+        element_id: u32,
+        fallback_center: (i32, i32),
+    },
+    SemanticSetValue {
+        snapshot_id: u64,
+        element_id: u32,
+        fallback_center: (i32, i32),
+        text: String,
+        submit: bool,
+    },
+    PointerClick {
+        x: i32,
+        y: i32,
+        button: MouseButton,
+        count: u8,
+    },
+    PointerMoveRel {
+        dx: i32,
+        dy: i32,
+    },
+    Scroll {
+        dx: i32,
+        dy: i32,
+        unit: ScrollUnit,
+        at: Option<(i32, i32)>,
+    },
+    KeyChord {
+        keys: Vec<String>,
+    },
+    TypeText {
+        text: String,
+    },
+    FocusWindow {
+        window_id: String,
+    },
+}
+
+/// Core synchronous-friendly cross-OS trait executed on a dedicated OS worker thread.
+pub trait OsBackend: Send {
+    fn capabilities(&self) -> OsCapabilities;
+
+    fn active_window(&self) -> Result<WindowInfo, OsError>;
+
+    fn snapshot_ui(&mut self, scope: UiScope, opts: &SnapshotOpts) -> Result<UiSnapshot, OsError>;
+
+    fn lookup_element_ref(
+        &self,
+        snapshot_id: u64,
+        element_id: u32,
+    ) -> Result<ElementRef, OsError>;
+
+    fn capture_frame(
+        &mut self,
+        target: CaptureTarget,
+        since_hash: Option<u64>,
+    ) -> Result<CaptureResult, OsError>;
+
+    fn verify_element(
+        &self,
+        handle: &ElementRef,
+        tolerance_px: i32,
+    ) -> Result<VerifyResult, OsError>;
+
+    fn inject(&mut self, event: LowLevelEvent) -> Result<(), OsError>;
+
+    fn release_all_inputs(&mut self) -> Result<(), OsError>;
+}
+
+/// Create the default native `OsBackend` for the current platform.
+pub fn create_default_backend() -> Result<Box<dyn OsBackend>, OsError> {
+    #[cfg(windows)]
+    {
+        Ok(Box::new(windows::WindowsBackend::new()?))
+    }
+    #[cfg(not(windows))]
+    {
+        Ok(Box::new(mock::MockOsBackend::new()))
+    }
+}

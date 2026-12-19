@@ -1,0 +1,13 @@
+[package]
+name = "eh-safety"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+eh-core.workspace = true
+eh-os.workspace = true
+tracing.workspace = true
+
+[target.'cfg(windows)'.dependencies]
+windows.workspace = true
