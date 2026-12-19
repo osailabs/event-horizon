@@ -9,6 +9,7 @@ use eh_core::{
     Action, ControlMode, EscalationPolicy, EventHorizonConfig, PreflightQuestion, PreflightRound,
     Rect, RiskClass, SessionPhase, SteerKind, TaskSpec, UiSnapshot, VisionFallbackMode, WindowInfo,
 };
+use eh_jepa::{DisabledPerception, ScreenPerception, ScreenVisualState, VerifyOutcome};
 use eh_llama::{LlmActionRequest, LlmActionResponse, LlmError};
 use eh_os::{
     CaptureResult, CaptureTarget, CapturedFrame, LowLevelEvent, OsBackend, OsError, SnapshotOpts,
@@ -17,11 +18,11 @@ use eh_os::{
 use eh_overlay::{HighlightKind, NoopOverlay, OverlaySink, TargetHighlight};
 use eh_proto::{
     validate_action, AutoAnswerParams, AutoApproveParams, AutoStartParams, CaptureFrameParams,
-    CaptureFrameResponse, ExecuteActionParams, ExecuteActionResponse, OverlayConfigParams,
-    OverlayStatusResponse, PreflightStatusResponse, SessionAnswerParams, SessionStartParams,
-    SessionStatusResponse, SessionSteerParams, SessionSteerResponse, StatusResponse,
-    Tier2PlanResponse, Tier3PlanResponse, VoiceEnrollResponse, VoiceRouteResponse,
-    VoiceRouteTextParams, VoiceStatusResponse,
+    CaptureFrameResponse, ExecuteActionParams, ExecuteActionResponse, JepaInspectParams,
+    JepaInspectResponse, JepaStatusResponse, OverlayConfigParams, OverlayStatusResponse,
+    PreflightStatusResponse, SessionAnswerParams, SessionStartParams, SessionStatusResponse,
+    SessionSteerParams, SessionSteerResponse, StatusResponse, Tier2PlanResponse, Tier3PlanResponse,
+    VoiceEnrollResponse, VoiceRouteResponse, VoiceRouteTextParams, VoiceStatusResponse,
 };
 use eh_router::{RouteDecision, SpecialCommand, VoiceRouter};
 use eh_safety::{abort_epoch, classify_risk, trigger_global_abort, LoopDetector};
@@ -115,6 +116,7 @@ pub struct Controller {
     os: Box<dyn OsBackend>,
     overlay: Box<dyn OverlaySink>,
     router: VoiceRouter,
+    jepa: Box<dyn ScreenPerception>,
     config: EventHorizonConfig,
     recorder: FlightRecorder,
     loop_detector: LoopDetector,
@@ -123,6 +125,10 @@ pub struct Controller {
     state_seq: u64,
     last_observed_abort_epoch: u64,
     last_snapshot: Option<UiSnapshot>,
+    last_visual_state: Option<ScreenVisualState>,
+    last_frame_bounds: Option<Rect>,
+    last_action_target_point: Option<(i32, i32)>,
+    jepa_pending_verify: bool,
     pending_confirm: Option<(Action, u8, f32, bool, String)>,
     next_session_id: u64,
     guided: Option<GuidedSession>,
@@ -141,7 +147,13 @@ impl Controller {
         config: EventHorizonConfig,
     ) -> Self {
         let router = VoiceRouter::new(&config.voice);
-        Self::with_components(os, overlay, router, config)
+        let jepa = eh_jepa::create_perception(&config.jepa);
+        Self::with_components(os, overlay, router, config).with_perception(jepa)
+    }
+
+    pub fn with_perception(mut self, jepa: Box<dyn ScreenPerception>) -> Self {
+        self.jepa = jepa;
+        self
     }
 
     pub fn with_components(
@@ -161,6 +173,7 @@ impl Controller {
             os,
             overlay,
             router,
+            jepa: Box::new(DisabledPerception::default()),
             config,
             recorder,
             loop_detector: LoopDetector::default(),
@@ -169,6 +182,10 @@ impl Controller {
             state_seq: 0,
             last_observed_abort_epoch: abort_epoch(),
             last_snapshot: None,
+            last_visual_state: None,
+            last_frame_bounds: None,
+            last_action_target_point: None,
+            jepa_pending_verify: false,
             pending_confirm: None,
             next_session_id: 1,
             guided: None,
@@ -606,10 +623,28 @@ impl Controller {
                 frame_hash,
                 dirty_mask: Default::default(),
                 elapsed_ms,
+                visual_state: self
+                    .last_visual_state
+                    .as_ref()
+                    .map(ScreenVisualState::to_summary),
             }),
             CaptureResult::Changed(frame) => {
                 self.state_seq += 1;
+                self.last_frame_bounds = Some(frame.bounds);
                 self.overlay.show_dirty_tiles(frame.bounds, frame.dirty_mask);
+                let visual_state = if self.jepa.is_loaded() {
+                    let vis = self.jepa.classify_frame(
+                        &frame.bgra,
+                        frame.width,
+                        frame.height,
+                        frame.dirty_mask,
+                    );
+                    let sum = vis.to_summary();
+                    self.last_visual_state = Some(vis);
+                    Some(sum)
+                } else {
+                    None
+                };
                 Ok(CaptureFrameResponse {
                     changed: true,
                     width: frame.width,
@@ -617,9 +652,72 @@ impl Controller {
                     frame_hash: frame.frame_hash,
                     dirty_mask: frame.dirty_mask,
                     elapsed_ms: frame.elapsed_ms,
+                    visual_state,
                 })
             }
         }
+    }
+
+    pub fn jepa_status(&self) -> JepaStatusResponse {
+        self.jepa.status()
+    }
+
+    pub fn jepa_set_depth(&mut self, exit_depth: usize) -> Result<JepaStatusResponse, ControlError> {
+        let depth = self
+            .jepa
+            .set_exit_depth(exit_depth)
+            .map_err(ControlError::InvalidState)?;
+        self.config.jepa.exit_depth = depth;
+        Ok(self.jepa.status())
+    }
+
+    pub fn jepa_inspect(
+        &mut self,
+        params: JepaInspectParams,
+    ) -> Result<JepaInspectResponse, ControlError> {
+        let _ = self.sync_abort_state();
+        let target = if params.active_window_only {
+            CaptureTarget::ActiveWindow
+        } else {
+            CaptureTarget::PrimaryScreen
+        };
+        let frame = match self.os.capture_frame(target, None)? {
+            CaptureResult::Changed(f) => f,
+            CaptureResult::Unchanged { .. } => {
+                return Err(ControlError::InvalidState(
+                    "capture returned unchanged when full frame was requested".into(),
+                ));
+            }
+        };
+        self.state_seq += 1;
+        self.last_frame_bounds = Some(frame.bounds);
+        self.overlay.show_dirty_tiles(frame.bounds, frame.dirty_mask);
+
+        let vis = self.jepa.classify_frame_with_opts(
+            &frame.bgra,
+            frame.width,
+            frame.height,
+            frame.dirty_mask,
+            params.exit_depth,
+            params.cold_reset,
+        );
+        if vis.safety_blocker_detected {
+            self.overlay.set_voice_banner(
+                Some(format!("SIAN BLOCKER: {}", vis.blocker_flags.join(","))),
+                Some(3200),
+            );
+        }
+        let summary = vis.to_summary();
+        self.last_visual_state = Some(vis);
+
+        Ok(JepaInspectResponse {
+            width: frame.width,
+            height: frame.height,
+            frame_hash: frame.frame_hash,
+            dirty_mask: frame.dirty_mask,
+            capture_ms: frame.elapsed_ms,
+            visual_state: summary,
+        })
     }
 
     /// Execute one validated canonical `Action` through staleness verification, risk gating,
@@ -783,6 +881,7 @@ impl Controller {
 
         let risk = classify_risk(&params.action, target_label.as_deref(), target_sensitive);
         let action_kind = action_kind_name(&params.action).to_string();
+        self.last_action_target_point = target_point;
 
         // Flow 1 locked TaskSpec pre-approval: only applies to non-sensitive actions whose risk
         // is <= task_spec.preapproved_risk. Password / sensitive:true fields ALWAYS require confirmation!
@@ -992,32 +1091,66 @@ impl Controller {
     // Phase 2: Tier 2 Vision Fallback & Flow 2 (`Prompt + Live Guide`) Steering
     // -------------------------------------------------------------------------
 
-    /// Capture a screenshot for Tier 2 vision ONLY when needed (`Clean`, `Som`, or `Auto && dom_opaque`).
-    fn capture_vision_frame_if_needed(
+    /// Observe the current desktop frame for SIAN Tier 1.5 (when loaded) and/or Tier 2 vision
+    /// fallback (`Clean`, `Som`, or `Auto && (snap.dom_opaque || vis.dom_opaque_visual)`).
+    fn observe_visual_state(
         &mut self,
         snap: Option<&UiSnapshot>,
         mode: VisionFallbackMode,
-    ) -> Option<CapturedFrame> {
-        let need_vision = match mode {
+        run_verify: bool,
+    ) -> (Option<CapturedFrame>, Option<ScreenVisualState>) {
+        let need_vision_for_t2 = match mode {
             VisionFallbackMode::Off => false,
             VisionFallbackMode::Clean | VisionFallbackMode::Som => true,
             VisionFallbackMode::Auto => snap.map(|s| s.dom_opaque).unwrap_or(true),
         };
-        if !need_vision {
-            return None;
+        let jepa_active = self.jepa.is_loaded();
+        if !need_vision_for_t2 && !jepa_active {
+            return (None, None);
         }
-        match self.os.capture_frame(CaptureTarget::ActiveWindow, None) {
-            Ok(CaptureResult::Changed(frame)) => {
-                self.overlay.show_dirty_tiles(frame.bounds, frame.dirty_mask);
-                Some(frame)
-            }
+
+        let captured = match self.os.capture_frame(CaptureTarget::ActiveWindow, None) {
+            Ok(CaptureResult::Changed(frame)) => Some(frame),
             _ => match self.os.capture_frame(CaptureTarget::PrimaryScreen, None) {
-                Ok(CaptureResult::Changed(frame)) => {
-                    self.overlay.show_dirty_tiles(frame.bounds, frame.dirty_mask);
-                    Some(frame)
-                }
+                Ok(CaptureResult::Changed(frame)) => Some(frame),
                 _ => None,
             },
+        };
+
+        let Some(frame) = captured else {
+            return (None, None);
+        };
+        self.last_frame_bounds = Some(frame.bounds);
+        self.overlay.show_dirty_tiles(frame.bounds, frame.dirty_mask);
+
+        let vis = if jepa_active {
+            let v = if run_verify && self.jepa_pending_verify {
+                self.jepa_pending_verify = false;
+                let (vis, _) = self.jepa.verify_post_action(
+                    &frame.bgra,
+                    frame.width,
+                    frame.height,
+                    frame.dirty_mask,
+                );
+                vis
+            } else {
+                self.jepa
+                    .classify_frame(&frame.bgra, frame.width, frame.height, frame.dirty_mask)
+            };
+            self.last_visual_state = Some(v.clone());
+            Some(v)
+        } else {
+            None
+        };
+
+        let keep_frame_for_t2 = need_vision_for_t2
+            || (mode == VisionFallbackMode::Auto
+                && vis.as_ref().map(|v| v.dom_opaque_visual).unwrap_or(false));
+
+        if keep_frame_for_t2 {
+            (Some(frame), vis)
+        } else {
+            (None, vis)
         }
     }
 
@@ -1030,7 +1163,7 @@ impl Controller {
         let abort_ep = self.sync_abort_state()?;
         let snap = self.snapshot_dom(None, None).ok();
         let mode = vision_override.unwrap_or(self.config.tier2.vision_mode);
-        let frame = self.capture_vision_frame_if_needed(snap.as_ref(), mode);
+        let (frame, vis) = self.observe_visual_state(snap.as_ref(), mode, false);
         let ep = self.bump_intent_epoch();
         self.phase = SessionPhase::Escalating;
 
@@ -1041,6 +1174,11 @@ impl Controller {
         };
         self.overlay.set_voice_banner(Some(tag.into()), None);
 
+        let mut constraints = Vec::new();
+        if let Some(ref v) = vis {
+            constraints.push(v.needle_tag.clone());
+        }
+
         Ok(LlmActionRequest {
             session_id: 0,
             intent_epoch: ep,
@@ -1048,7 +1186,7 @@ impl Controller {
             abort_epoch: abort_ep,
             goal: prompt.trim().to_string(),
             utterance: Some(prompt.trim().to_string()),
-            constraints: vec![],
+            constraints,
             history: vec![],
             snapshot: snap,
             frame,
@@ -1175,11 +1313,11 @@ impl Controller {
         let vision_mode = params.vision_mode.unwrap_or(self.config.tier2.vision_mode);
 
         let snap = self.snapshot_dom(None, None).ok();
-        let frame = self.capture_vision_frame_if_needed(snap.as_ref(), vision_mode);
+        let (frame, vis) = self.observe_visual_state(snap.as_ref(), vision_mode, false);
         let used_vision = frame.is_some();
 
         let goal = params.prompt.trim().to_string();
-        let session = GuidedSession {
+        let mut session = GuidedSession {
             session_id: sid,
             mode: params.mode,
             goal: goal.clone(),
@@ -1198,6 +1336,28 @@ impl Controller {
             completed_summary: None,
             task_spec: None,
         };
+
+        // SIAN Tier 1.5 real-time safety-blocker watchdog (UAC / login / CAPTCHA)
+        if let Some(ref v) = vis {
+            if v.safety_blocker_detected && self.config.jepa.auto_pause_on_blocker {
+                let blockers = v.blocker_flags.join(", ");
+                session.inflight_epoch = None;
+                session.push_history(format!(
+                    "SIAN SAFETY BLOCKER ({blockers}): paused before planning"
+                ));
+                session.last_plan_summary = Some(format!(
+                    "Paused: SIAN safety blocker detected [{blockers}]"
+                ));
+                self.guided = Some(session);
+                self.phase = SessionPhase::Paused;
+                self.overlay.set_voice_banner(
+                    Some(format!("SIAN BLOCKER ({blockers}) — PAUSED")),
+                    None,
+                );
+                return (self.session_status(), None);
+            }
+        }
+
         self.guided = Some(session);
         self.phase = SessionPhase::Planning;
 
@@ -1210,6 +1370,11 @@ impl Controller {
             None,
         );
 
+        let mut req_constraints = Vec::new();
+        if let Some(ref v) = vis {
+            req_constraints.push(v.needle_tag.clone());
+        }
+
         let req = LlmActionRequest {
             session_id: sid,
             intent_epoch: ep,
@@ -1217,7 +1382,7 @@ impl Controller {
             abort_epoch: abort_ep,
             goal,
             utterance: None,
-            constraints: vec![],
+            constraints: req_constraints,
             history: vec![],
             snapshot: snap,
             frame,
@@ -1755,6 +1920,7 @@ impl Controller {
         }
 
         let mut step_summaries = Vec::new();
+        let mut last_executed_action: Option<Action> = None;
         for act in &plan.actions {
             if req_intent_epoch != self.current_intent_epoch() || req_abort_epoch != abort_epoch() {
                 if let Some(ref mut g) = self.guided {
@@ -1848,6 +2014,7 @@ impl Controller {
                             g.step_count += 1;
                             g.push_history(format!("STEP {}: {}", g.step_count, er.summary));
                         }
+                        last_executed_action = Some(act.clone());
                     }
                     Err(e) => {
                         if let Some(ref mut g) = self.guided {
@@ -1887,6 +2054,27 @@ impl Controller {
                 None,
             );
             return GuidedStepOutcome::Idle;
+        }
+
+        // Latency-hidden SIAN P_dyn(Z_t, a_t) -> Z_hat_{t+1} prediction queued before settle wait
+        if self.jepa.is_loaded() {
+            if let Some(ref act) = last_executed_action {
+                let bounds = self
+                    .last_frame_bounds
+                    .or_else(|| self.last_snapshot.as_ref().map(|s| s.window.bounds))
+                    .unwrap_or(Rect {
+                        x: 0,
+                        y: 0,
+                        w: 1920,
+                        h: 1080,
+                    });
+                self.jepa_pending_verify = self.jepa.predict_action(
+                    act,
+                    self.last_action_target_point,
+                    bounds,
+                    self.config.os.post_action_settle_ms,
+                );
+            }
         }
 
         self.phase = SessionPhase::Verifying;
@@ -1981,7 +2169,39 @@ impl Controller {
             }
         }
 
-        let frame = self.capture_vision_frame_if_needed(snap.as_ref(), vision_mode);
+        let (frame, vis) = self.observe_visual_state(snap.as_ref(), vision_mode, true);
+
+        // SIAN Tier 1.5 real-time safety-blocker watchdog (UAC / login / CAPTCHA)
+        if let Some(ref v) = vis {
+            if let Some(outcome) = v.last_verify {
+                if !matches!(outcome, VerifyOutcome::OkExpected | VerifyOutcome::Unavailable) {
+                    if let Some(ref mut g) = self.guided {
+                        g.push_history(format!(
+                            "SIAN H2 VERIFY: {:?} (conf={:.2})",
+                            outcome,
+                            v.last_verify_confidence.unwrap_or(0.0)
+                        ));
+                    }
+                }
+            }
+            if v.safety_blocker_detected && self.config.jepa.auto_pause_on_blocker {
+                let blockers = v.blocker_flags.join(", ");
+                if let Some(ref mut g) = self.guided {
+                    g.push_history(format!(
+                        "SIAN SAFETY BLOCKER ({blockers}): paused before planning"
+                    ));
+                    g.last_plan_summary = Some(format!(
+                        "Paused: SIAN safety blocker detected [{blockers}]"
+                    ));
+                }
+                self.phase = SessionPhase::Paused;
+                self.overlay.set_voice_banner(
+                    Some(format!("SIAN BLOCKER ({blockers}) — PAUSED")),
+                    None,
+                );
+                return None;
+            }
+        }
 
         // Same-state loop detector guard (only trips if consecutive states match identically AND no new utterance)
         if utterance.is_none() {
@@ -2007,6 +2227,11 @@ impl Controller {
             }
         }
 
+        let mut req_constraints = constraints;
+        if let Some(ref v) = vis {
+            req_constraints.push(v.needle_tag.clone());
+        }
+
         if let Some(ref mut g) = self.guided {
             g.inflight_epoch = Some(epoch);
         }
@@ -2026,7 +2251,7 @@ impl Controller {
             abort_epoch: abort_ep,
             goal,
             utterance,
-            constraints,
+            constraints: req_constraints,
             history,
             snapshot: snap,
             frame,
@@ -2093,7 +2318,11 @@ impl Controller {
         };
 
         let snap = self.last_snapshot.clone();
-        let frame = self.capture_vision_frame_if_needed(snap.as_ref(), vision_mode);
+        let (frame, vis) = self.observe_visual_state(snap.as_ref(), vision_mode, false);
+        let mut req_constraints = constraints;
+        if let Some(ref v) = vis {
+            req_constraints.push(v.needle_tag.clone());
+        }
         self.phase = SessionPhase::Escalating;
         self.overlay.set_voice_banner(
             Some(if prefer_acp {
@@ -2111,7 +2340,7 @@ impl Controller {
             abort_epoch: abort_ep,
             goal,
             utterance: Some(format!("Tier 2 escalated because: {reason}")),
-            constraints,
+            constraints: req_constraints,
             history,
             snapshot: snap,
             frame,
@@ -2511,9 +2740,14 @@ impl Controller {
         let req = self
             .build_guided_request_for_epoch(ep, abort_ep, None)
             .ok_or_else(|| {
-                ControlError::InvalidState(
-                    "autonomous session blocked immediately (active app outside allowed_apps or loop guard)".into(),
-                )
+                let reason = self
+                    .guided
+                    .as_ref()
+                    .and_then(|g| g.last_plan_summary.clone())
+                    .unwrap_or_else(|| {
+                        "autonomous session blocked immediately (active app outside allowed_apps, SIAN safety blocker, or loop guard)".into()
+                    });
+                ControlError::InvalidState(reason)
             })?;
 
         self.overlay.set_voice_banner(
@@ -3028,5 +3262,191 @@ mod tests {
         let st_final = ctrl.session_status();
         assert_eq!(st_final.phase, SessionPhase::AwaitingConfirm);
         assert!(st_final.pending_confirm_summary.is_some());
+    }
+
+    struct MockJepaPerception {
+        blocker: bool,
+        predict_calls: usize,
+        verify_calls: usize,
+    }
+
+    impl ScreenPerception for MockJepaPerception {
+        fn is_loaded(&self) -> bool {
+            true
+        }
+
+        fn status(&self) -> JepaStatusResponse {
+            JepaStatusResponse {
+                enabled: true,
+                loaded: true,
+                model_path: "mock.sian".into(),
+                variant: "a1_gated_san".into(),
+                quant: "i8_pc0".into(),
+                file_bytes: 1024,
+                exit_depth: 4,
+                available_depths: vec![4, 8, 12],
+                threads: 4,
+                heads_h1_loaded: true,
+                heads_h2_loaded: true,
+                heads_h3_loaded: true,
+                cache_populated: true,
+                frames_encoded: 1,
+                auto_pause_on_blocker: true,
+                last_visual_state: None,
+                error: None,
+            }
+        }
+
+        fn classify_frame_with_opts(
+            &mut self,
+            _bgra: &[u8],
+            _width: u32,
+            _height: u32,
+            _dirty_mask: eh_core::DirtyTileMask,
+            _exit_depth_override: Option<usize>,
+            _cold_reset: bool,
+        ) -> ScreenVisualState {
+            if self.blocker {
+                ScreenVisualState {
+                    app_archetype: "os_settings".into(),
+                    app_confidence: 0.91,
+                    active_flags: vec!["uac_elevation".into()],
+                    blocker_flags: vec!["uac_elevation".into()],
+                    safety_blocker_detected: true,
+                    dom_opaque_visual: false,
+                    needle_tag: "[VIS app=os_settings flags=uac_elevation]".into(),
+                    exit_depth: 4,
+                    ..Default::default()
+                }
+            } else {
+                ScreenVisualState {
+                    app_archetype: "code_editor".into(),
+                    app_confidence: 0.88,
+                    active_flags: vec!["text_input_focused".into()],
+                    blocker_flags: vec![],
+                    safety_blocker_detected: false,
+                    dom_opaque_visual: false,
+                    needle_tag: "[VIS app=code_editor flags=text_input_focused]".into(),
+                    exit_depth: 4,
+                    ..Default::default()
+                }
+            }
+        }
+
+        fn predict_action(
+            &mut self,
+            _action: &Action,
+            _target_point: Option<(i32, i32)>,
+            _frame_bounds: Rect,
+            _settle_ms: u64,
+        ) -> bool {
+            self.predict_calls += 1;
+            true
+        }
+
+        fn verify_post_action(
+            &mut self,
+            _bgra: &[u8],
+            _width: u32,
+            _height: u32,
+            _dirty_mask: eh_core::DirtyTileMask,
+        ) -> (ScreenVisualState, Option<(VerifyOutcome, f32)>) {
+            self.verify_calls += 1;
+            let vis = ScreenVisualState {
+                app_archetype: "code_editor".into(),
+                app_confidence: 0.88,
+                active_flags: vec![],
+                blocker_flags: vec![],
+                safety_blocker_detected: false,
+                dom_opaque_visual: false,
+                last_verify: Some(VerifyOutcome::NoOp),
+                last_verify_confidence: Some(0.74),
+                needle_tag: "[VIS app=code_editor flags=none last_verify=no_op]".into(),
+                exit_depth: 4,
+                ..Default::default()
+            };
+            (vis, Some((VerifyOutcome::NoOp, 0.74)))
+        }
+    }
+
+    #[test]
+    fn sian_safety_blocker_pauses_session_and_wires_h4_pdyn_h2() {
+        // 1. UAC blocker immediately pauses session before dispatching Tier 2!
+        let mut ctrl_blocked = Controller::new(Box::new(MockOsBackend::new()), EventHorizonConfig::default())
+            .with_perception(Box::new(MockJepaPerception {
+                blocker: true,
+                predict_calls: 0,
+                verify_calls: 0,
+            }));
+
+        let (st_blocked, req_blocked) = ctrl_blocked.start_guided_session(SessionStartParams {
+            mode: ControlMode::Guided,
+            prompt: "install tool".into(),
+            max_steps: Some(5),
+            vision_mode: Some(VisionFallbackMode::Off),
+            allow_live: false,
+        });
+        assert!(req_blocked.is_none());
+        assert_eq!(st_blocked.phase, SessionPhase::Paused);
+        assert!(st_blocked
+            .last_plan_summary
+            .unwrap_or_default()
+            .contains("uac_elevation"));
+
+        // 2. Normal screen injects H4 [VIS ...] tag, queues P_dyn on step, and runs H2 verify on next step!
+        let mut ctrl = Controller::new(Box::new(MockOsBackend::new()), EventHorizonConfig::default())
+            .with_perception(Box::new(MockJepaPerception {
+                blocker: false,
+                predict_calls: 0,
+                verify_calls: 0,
+            }));
+        let (_st, req0) = ctrl.start_guided_session(SessionStartParams {
+            mode: ControlMode::Guided,
+            prompt: "click explorer".into(),
+            max_steps: Some(5),
+            vision_mode: Some(VisionFallbackMode::Off),
+            allow_live: false,
+        });
+        let req0 = req0.expect("initial guided request");
+        assert!(req0
+            .constraints
+            .iter()
+            .any(|c| c == "[VIS app=code_editor flags=text_input_focused]"));
+
+        let out = ctrl.apply_guided_tier2_result(
+            req0.session_id,
+            req0.intent_epoch,
+            req0.abort_epoch,
+            Ok(LlmActionResponse {
+                decision: "actions".into(),
+                confidence: 0.95,
+                rationale: "press explorer".into(),
+                actions: vec![Action::Press {
+                    snapshot_id: req0.snapshot.as_ref().unwrap().snapshot_id,
+                    element_id: 1,
+                }],
+                used_vision: false,
+                vision_style: None,
+                elapsed_ms: 40.0,
+                prefill_tok_s: None,
+                decode_tok_s: None,
+                prompt_tokens: None,
+                completion_tokens: None,
+            }),
+        );
+        assert!(matches!(out, GuidedStepOutcome::ScheduleNextStep { .. }));
+
+        let req1 = ctrl
+            .prepare_guided_next_step(req0.session_id, req0.intent_epoch)
+            .expect("next step request");
+        assert!(req1
+            .constraints
+            .iter()
+            .any(|c| c == "[VIS app=code_editor flags=none last_verify=no_op]"));
+        assert!(ctrl
+            .session_status()
+            .recent_history
+            .iter()
+            .any(|h| h.contains("SIAN H2 VERIFY: NoOp")));
     }
 }

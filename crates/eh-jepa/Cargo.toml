@@ -6,4 +6,8 @@ license.workspace = true
 
 [dependencies]
 eh-core.workspace = true
+eh-proto.workspace = true
+rayon.workspace = true
 serde.workspace = true
+sian-rt.workspace = true
+tracing.workspace = true

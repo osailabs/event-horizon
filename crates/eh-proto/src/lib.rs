@@ -53,6 +53,9 @@ pub mod methods {
     pub const ACP_STATUS: &str = "eh/acp.status";
     pub const ACP_PROMPT: &str = "eh/acp.prompt";
     pub const ACP_PERMISSION: &str = "eh/acp.permission";
+    pub const JEPA_STATUS: &str = "eh/jepa.status";
+    pub const JEPA_INSPECT: &str = "eh/jepa.inspect";
+    pub const JEPA_SET_DEPTH: &str = "eh/jepa.set_depth";
 }
 
 #[derive(Debug, Error)]
@@ -217,6 +220,8 @@ pub struct CaptureFrameResponse {
     pub frame_hash: u64,
     pub dirty_mask: DirtyTileMask,
     pub elapsed_ms: f64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub visual_state: Option<JepaVisualSummary>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -713,6 +718,91 @@ pub struct AcpPermissionParams {
     pub approve: bool,
     #[serde(default)]
     pub option_id: Option<String>,
+}
+
+// -----------------------------------------------------------------------------
+// Tier 1.5: SIAN CPU Screen Perception (`eh-jepa` / `sian-rt`)
+// -----------------------------------------------------------------------------
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct JepaFlagScore {
+    pub name: String,
+    pub prob: f32,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct JepaVisualSummary {
+    pub app_archetype: String,
+    pub app_confidence: f32,
+    pub active_flags: Vec<String>,
+    pub blocker_flags: Vec<String>,
+    pub safety_blocker_detected: bool,
+    pub dom_opaque_visual: bool,
+    #[serde(default)]
+    pub flag_scores: Vec<JepaFlagScore>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_verify: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_verify_confidence: Option<f32>,
+    pub needle_tag: String,
+    pub exit_depth: usize,
+    pub dirty_tiles_encoded: usize,
+    pub cache_hit: bool,
+    pub elapsed_ms: f64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct JepaStatusResponse {
+    pub enabled: bool,
+    pub loaded: bool,
+    pub model_path: String,
+    pub variant: String,
+    pub quant: String,
+    pub file_bytes: usize,
+    pub exit_depth: usize,
+    pub available_depths: Vec<usize>,
+    pub threads: usize,
+    pub heads_h1_loaded: bool,
+    pub heads_h2_loaded: bool,
+    pub heads_h3_loaded: bool,
+    pub cache_populated: bool,
+    pub frames_encoded: u64,
+    pub auto_pause_on_blocker: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_visual_state: Option<JepaVisualSummary>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub error: Option<String>,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct JepaInspectParams {
+    #[serde(default)]
+    pub active_window_only: bool,
+    #[serde(default)]
+    pub exit_depth: Option<usize>,
+    #[serde(default)]
+    pub cold_reset: bool,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct JepaInspectResponse {
+    pub width: u32,
+    pub height: u32,
+    pub frame_hash: u64,
+    pub dirty_mask: DirtyTileMask,
+    pub capture_ms: f64,
+    pub visual_state: JepaVisualSummary,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct JepaSetDepthParams {
+    pub exit_depth: usize,
 }
 
 /// Default local IPC pipe / socket address for the current OS user.

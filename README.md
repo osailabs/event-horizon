@@ -4,7 +4,7 @@
 
 Drive your machine directly with voice or keyboard nudges, let a tiny local router execute UI actions in tens of milliseconds, escalate to a local ternary 27B model when intent is ambiguous or vision is needed, and optionally plug in frontier providers over **API**, **MCP**, or **ACP** for heavy reasoning tasks.
 
-> **Status:** Phases 0–3 implemented and verified on Windows (14-crate Rust workspace, `25/25` unit & subprocess integration tests passing). Includes native Win32 UIA `#1..#N` DOM + capture-excluded HUD overlay + double-`Esc` kill switch, offline CPU voice-to-intent (`Whistle` + `Needle 3`), local GPU Tier 2 (`Ternary Bonsai 2.5 27B` + MTP + vision fallback), Flow 2 live steering preemption, Flow 1 `PreflightQA` → `TaskSpec` autonomous E2E, OpenAI-compatible Tier 3 API, bidirectional MCP server/client (`ehd --mcp-stdio`), and ACP client.
+> **Status:** Phases 0–3 + Tier 1.5 SIAN screen perception implemented and verified on Windows (15-crate Rust workspace including `external/SIAN` submodule, `28/28` unit & subprocess integration tests passing). Includes native Win32 UIA `#1..#N` DOM + capture-excluded HUD overlay + double-`Esc` kill switch, offline CPU voice-to-intent (`Whistle` + `Needle 3`), Tier 1.5 CPU-only screen perception (`osailabs/SIAN` `sian-rt` + `H1` safety-blocker watchdog + `P_dyn`/`H2` verifier + `H3` scorer + `H4` `[VIS ...]` tags, 0 MB VRAM), local GPU Tier 2 (`Ternary Bonsai 2.5 27B` + MTP + vision fallback), Flow 2 live steering preemption, Flow 1 `PreflightQA` → `TaskSpec` autonomous E2E, OpenAI-compatible Tier 3 API, bidirectional MCP server/client (`ehd --mcp-stdio`), and ACP client.
 
 ## Quickstart (Windows)
 
@@ -15,18 +15,20 @@ cargo build --release
 # Terminal 1 — start local daemon (safe dry-run default; double-Esc aborts anytime)
 .\target\release\ehd.exe
 
-# Terminal 2 — inspect live `#1..#N` UI DOM & HUD overlay
+# Terminal 2 — inspect live `#1..#N` UI DOM, HUD overlay & Tier 1.5 SIAN perception
 .\target\release\eh-cli.exe watch-hud --interval-ms 500
+.\target\release\eh-cli.exe jepa inspect --window --delay-ms 2000
 .\target\release\eh-cli.exe voice say "click explorer" --delay-ms 2000
 .\target\release\eh-cli.exe tier2 plan "find the settings button and open it" --delay-ms 2000 --execute
 .\target\release\eh-cli.exe guide start "search for dark theme in settings" --delay-ms 2000
 .\target\release\eh-cli.exe auto start "open settings and switch to dark theme" --delay-ms 2000
+.\target\release\eh-cli.exe auto approve --delay-ms 2000
 
 # Expose Event Horizon as a safety-gated MCP server for Claude / Codex / T3 Code
 .\target\release\ehd.exe --mcp-stdio
 ```
 
-Copy [event-horizon.example.toml](event-horizon.example.toml) to `event-horizon.toml` to configure local weights (`models/cactus`, `models/bonsai`), feel knobs, `[tier3]`, `[[mcp_servers]]`, and `[acp]`.
+Copy [event-horizon.example.toml](event-horizon.example.toml) to `event-horizon.toml` to configure local weights (`models/cactus`, `models/sian`, `models/bonsai`), feel knobs, `[jepa]`, `[tier3]`, `[[mcp_servers]]`, and `[acp]`.
 
 ## Core Design Principles
 

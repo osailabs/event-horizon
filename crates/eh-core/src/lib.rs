@@ -395,6 +395,7 @@ pub struct EventHorizonConfig {
     pub feel: FeelConfig,
     pub overlay: OverlayConfig,
     pub voice: VoiceConfig,
+    pub jepa: JepaConfig,
     pub tier2: Tier2Config,
     pub privacy: PrivacyConfig,
     pub tier3: Tier3ProviderConfig,
@@ -412,6 +413,7 @@ impl Default for EventHorizonConfig {
             feel: FeelConfig::default(),
             overlay: OverlayConfig::default(),
             voice: VoiceConfig::default(),
+            jepa: JepaConfig::default(),
             tier2: Tier2Config::default(),
             privacy: PrivacyConfig::default(),
             tier3: Tier3ProviderConfig::default(),
@@ -552,6 +554,40 @@ impl Default for VoiceConfig {
             dynamic_bias_max_terms: 96,
             vad_min_rms: 0.012,
             input_device: None,
+        }
+    }
+}
+
+/// Tier 1.5 SIAN / EH-JEPA local CPU screen perception configuration (`[jepa]`).
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(default)]
+pub struct JepaConfig {
+    /// Enable SIAN CPU screen perception (0 MB VRAM, exact 16x9 dirty-tile cache).
+    pub enabled: bool,
+    /// Path to exported `.sian` binary (encoder + optional `suite.*` H1/H2/H3 heads).
+    pub model_path: String,
+    /// Matryoshka exit depth (`4`, `8`, or `12` for 12-layer models).
+    pub exit_depth: usize,
+    /// Dedicated Rayon CPU thread count (kept modest so desktop stays snappy).
+    pub threads: usize,
+    /// Probability threshold for reporting active H1 screen-state flags.
+    pub flag_threshold: f32,
+    /// Probability threshold for triggering the safety blocker watchdog (`uac_elevation`, `captcha_or_mfa`, `login_or_credential`).
+    pub blocker_threshold: f32,
+    /// Automatically pause Flow 1/2 sessions when SIAN detects a safety blocker.
+    pub auto_pause_on_blocker: bool,
+}
+
+impl Default for JepaConfig {
+    fn default() -> Self {
+        Self {
+            enabled: true,
+            model_path: "models/sian/sian_a1_gui_int8.sian".into(),
+            exit_depth: 4,
+            threads: 4,
+            flag_threshold: 0.50,
+            blocker_threshold: 0.65,
+            auto_pause_on_blocker: true,
         }
     }
 }

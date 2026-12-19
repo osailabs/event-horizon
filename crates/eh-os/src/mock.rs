@@ -1,9 +1,10 @@
 //! Deterministic mock `OsBackend` for unit and state-machine testing without OS side effects.
 
 use eh_core::{
-    DirtyTileMask, ElementRef, OsCapabilities, Rect, UiElement, UiSnapshot, WindowInfo,
+    ElementRef, OsCapabilities, Rect, UiElement, UiSnapshot, WindowInfo,
 };
 
+use crate::frame_diff::TiledFrameSignature;
 use crate::{
     CaptureResult, CaptureTarget, CapturedFrame, LowLevelEvent, OsBackend, OsError, SnapshotOpts,
     UiScope, VerifyResult,
@@ -17,6 +18,7 @@ pub struct MockOsBackend {
     pub release_count: u32,
     pub simulate_drift_px: i32,
     pub simulate_renamed_to: Option<String>,
+    last_frame_sig: Option<TiledFrameSignature>,
 }
 
 impl Default for MockOsBackend {
@@ -108,6 +110,7 @@ impl MockOsBackend {
             release_count: 0,
             simulate_drift_px: 0,
             simulate_renamed_to: None,
+            last_frame_sig: None,
         }
     }
 }
@@ -189,8 +192,13 @@ impl OsBackend for MockOsBackend {
         _target: CaptureTarget,
         since_hash: Option<u64>,
     ) -> Result<CaptureResult, OsError> {
-        let hash = 0xfeed_face_u64;
-        if since_hash == Some(hash) {
+        let bgra = vec![0u8; 512 * 288 * 4];
+        let sig = TiledFrameSignature::from_bgra(&bgra, 512, 288);
+        let dirty_mask = sig.diff(self.last_frame_sig.as_ref(), self.window.bounds);
+        let hash = sig.frame_hash;
+        self.last_frame_sig = Some(sig);
+
+        if since_hash == Some(hash) && dirty_mask.dirty_count == 0 {
             return Ok(CaptureResult::Unchanged {
                 width: 512,
                 height: 288,
@@ -203,8 +211,8 @@ impl OsBackend for MockOsBackend {
             height: 288,
             bounds: self.window.bounds,
             frame_hash: hash,
-            dirty_mask: DirtyTileMask::all_dirty(self.window.bounds),
-            bgra: vec![0u8; 512 * 288 * 4],
+            dirty_mask,
+            bgra,
             elapsed_ms: 0.4,
         }))
     }

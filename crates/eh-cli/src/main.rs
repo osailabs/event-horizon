@@ -11,14 +11,15 @@ use eh_core::{
 use eh_proto::{
     default_ipc_endpoint, methods, AcpPermissionParams, AcpPromptParams, AcpStatusResponse,
     AutoAnswerParams, AutoApproveParams, AutoStartParams, CaptureFrameParams, CaptureFrameResponse,
-    DomSnapshotParams, ExecuteActionParams, ExecuteActionResponse, HelloResponse, McpCallParams,
-    McpCallResponse, McpServerStatusItem, McpToolDescriptor, OverlayConfigParams,
-    OverlayStatusResponse, PreflightStatusResponse, RpcRequest, RpcResponse, SessionAnswerParams,
-    SessionStartParams, SessionStatusResponse, SessionSteerParams, SessionSteerResponse,
-    SetDryRunParams, StatusResponse, Tier2PlanParams, Tier2PlanResponse, Tier2StatusResponse,
-    Tier3PlanParams, Tier3PlanResponse, Tier3StatusResponse, VoiceEnrollParams,
-    VoiceEnrollResponse, VoiceRouteResponse, VoiceRouteTextParams, VoiceStartParams,
-    VoiceStatusResponse,
+    DomSnapshotParams, ExecuteActionParams, ExecuteActionResponse, HelloResponse,
+    JepaInspectParams, JepaInspectResponse, JepaSetDepthParams, JepaStatusResponse,
+    JepaVisualSummary, McpCallParams, McpCallResponse, McpServerStatusItem, McpToolDescriptor,
+    OverlayConfigParams, OverlayStatusResponse, PreflightStatusResponse, RpcRequest, RpcResponse,
+    SessionAnswerParams, SessionStartParams, SessionStatusResponse, SessionSteerParams,
+    SessionSteerResponse, SetDryRunParams, StatusResponse, Tier2PlanParams, Tier2PlanResponse,
+    Tier2StatusResponse, Tier3PlanParams, Tier3PlanResponse, Tier3StatusResponse,
+    VoiceEnrollParams, VoiceEnrollResponse, VoiceRouteResponse, VoiceRouteTextParams,
+    VoiceStartParams, VoiceStatusResponse,
 };
 use eh_telemetry::TelemetryStats;
 use serde_json::{json, Value};
@@ -278,6 +279,12 @@ enum Command {
         action: VoiceCmd,
     },
 
+    /// Tier 1.5 CPU-only SIAN screen perception (`osailabs/SIAN` / `sian-rt`, 0 MB VRAM).
+    Jepa {
+        #[command(subcommand)]
+        action: JepaCmd,
+    },
+
     /// Tier 2 local intelligence (`Ternary Bonsai 2.5 27B` GPU/vision sidecar).
     Tier2 {
         #[command(subcommand)]
@@ -353,9 +360,37 @@ enum AutoCmd {
         escalation: Option<CliEscalation>,
         #[arg(long)]
         live: Option<bool>,
+        /// Optional delay (ms) before locking & starting (handy to Alt-Tab into the allowed target app).
+        #[arg(long, default_value_t = 0)]
+        delay_ms: u64,
     },
     /// Show current PreflightQA round, questions, and proposed/locked TaskSpec.
     Status,
+}
+
+#[derive(Debug, Subcommand)]
+enum JepaCmd {
+    /// Inspect loaded SIAN model, Matryoshka exit depth, CPU thread pool, and GUI head status.
+    Status,
+    /// Capture screen/window and run SIAN Stage-A dirty-tile cache + H1 state/safety classifier live.
+    Inspect {
+        /// Inspect only the active foreground window instead of the primary monitor.
+        #[arg(long, default_value_t = false)]
+        window: bool,
+        /// Override Matryoshka exit depth for this pass (`4`, `8`, or `12`).
+        #[arg(long)]
+        depth: Option<usize>,
+        /// Force a full cold 144-tile Stage-A encode (ignores cached clean tiles).
+        #[arg(long, default_value_t = false)]
+        cold: bool,
+        /// Optional delay (ms) before capturing (handy to Alt-Tab to a target app).
+        #[arg(long, default_value_t = 0)]
+        delay_ms: u64,
+    },
+    /// Set the active SIAN Matryoshka exit depth (`4`, `8`, or `12` layers).
+    Depth {
+        layers: usize,
+    },
 }
 
 #[derive(Debug, Subcommand)]
@@ -1057,6 +1092,35 @@ async fn main() {
                 )
             }
         },
+        Command::Jepa { action } => match action {
+            JepaCmd::Status => (methods::JEPA_STATUS, json!({})),
+            JepaCmd::Inspect {
+                window,
+                depth,
+                cold,
+                delay_ms,
+            } => {
+                if *delay_ms > 0 {
+                    tokio::time::sleep(Duration::from_millis(*delay_ms)).await;
+                }
+                (
+                    methods::JEPA_INSPECT,
+                    serde_json::to_value(JepaInspectParams {
+                        active_window_only: *window,
+                        exit_depth: *depth,
+                        cold_reset: *cold,
+                    })
+                    .unwrap(),
+                )
+            }
+            JepaCmd::Depth { layers } => (
+                methods::JEPA_SET_DEPTH,
+                serde_json::to_value(JepaSetDepthParams {
+                    exit_depth: *layers,
+                })
+                .unwrap(),
+            ),
+        },
         Command::Tier2 { action } => match action {
             Tier2Cmd::Status => (methods::TIER2_STATUS, json!({})),
             Tier2Cmd::Start => {
@@ -1198,21 +1262,27 @@ async fn main() {
                 allowed_apps,
                 escalation,
                 live,
-            } => (
-                methods::AUTO_APPROVE,
-                serde_json::to_value(AutoApproveParams {
-                    preapproved_risk: preapprove.map(Into::into),
-                    max_steps: *max_steps,
-                    allowed_apps: if allowed_apps.is_empty() {
-                        None
-                    } else {
-                        Some(allowed_apps.clone())
-                    },
-                    escalation_policy: escalation.map(Into::into),
-                    allow_live: *live,
-                })
-                .unwrap(),
-            ),
+                delay_ms,
+            } => {
+                if *delay_ms > 0 {
+                    tokio::time::sleep(Duration::from_millis(*delay_ms)).await;
+                }
+                (
+                    methods::AUTO_APPROVE,
+                    serde_json::to_value(AutoApproveParams {
+                        preapproved_risk: preapprove.map(Into::into),
+                        max_steps: *max_steps,
+                        allowed_apps: if allowed_apps.is_empty() {
+                            None
+                        } else {
+                            Some(allowed_apps.clone())
+                        },
+                        escalation_policy: escalation.map(Into::into),
+                        allow_live: *live,
+                    })
+                    .unwrap(),
+                )
+            }
             AutoCmd::Status => (methods::AUTO_STATUS, json!({})),
         },
         Command::Tier3 { action } => match action {
@@ -1427,6 +1497,9 @@ async fn main() {
                     println!("  16x9 Dirty Macro-Tiles (SIAN Stage-A aligned):");
                     print_dirty_grid(&cap.dirty_mask);
                 }
+                if let Some(ref vis) = cap.visual_state {
+                    print_jepa_visual("  SIAN T1.5", vis);
+                }
             } else {
                 println!("{}", serde_json::to_string_pretty(&result).unwrap());
             }
@@ -1586,6 +1659,64 @@ async fn main() {
                 }
             }
             VoiceCmd::Devices => {}
+        },
+
+        Command::Jepa { action } => match action {
+            JepaCmd::Status | JepaCmd::Depth { .. } => {
+                if let Ok(st) = serde_json::from_value::<JepaStatusResponse>(result.clone()) {
+                    println!(
+                        "Tier 1.5 SIAN Perception ({}) | enabled={} loaded={} quant={} ({:.2} MB, 0 MB VRAM)",
+                        st.variant,
+                        st.enabled,
+                        st.loaded,
+                        st.quant,
+                        st.file_bytes as f64 / (1024.0 * 1024.0)
+                    );
+                    println!("  Model:     {}", st.model_path);
+                    println!(
+                        "  Matryoshka: L{} (available {:?}) | threads={} | cache_populated={} | frames={}",
+                        st.exit_depth, st.available_depths, st.threads, st.cache_populated, st.frames_encoded
+                    );
+                    println!(
+                        "  Heads:     H1={} H2(P_dyn)={} H3={} | auto_pause_on_blocker={}",
+                        st.heads_h1_loaded, st.heads_h2_loaded, st.heads_h3_loaded, st.auto_pause_on_blocker
+                    );
+                    if let Some(ref vis) = st.last_visual_state {
+                        print_jepa_visual("  Last State", vis);
+                    }
+                    if let Some(ref err) = st.error {
+                        println!("  Error:     {err}");
+                    }
+                } else {
+                    println!("{}", serde_json::to_string_pretty(&result).unwrap());
+                }
+            }
+            JepaCmd::Inspect { .. } => {
+                if let Ok(ins) = serde_json::from_value::<JepaInspectResponse>(result.clone()) {
+                    println!(
+                        "SIAN Inspect {}x{} | capture={:.2} ms | dirty={}/{} tiles | hash=0x{:016x}",
+                        ins.width,
+                        ins.height,
+                        ins.capture_ms,
+                        ins.dirty_mask.dirty_count,
+                        DirtyTileMask::TOTAL_TILES,
+                        ins.frame_hash
+                    );
+                    print_jepa_visual("  Result", &ins.visual_state);
+                    if !ins.visual_state.flag_scores.is_empty() {
+                        let top: Vec<String> = ins
+                            .visual_state
+                            .flag_scores
+                            .iter()
+                            .take(5)
+                            .map(|f| format!("{}={:.2}", f.name, f.prob))
+                            .collect();
+                        println!("  Top Flags: {}", top.join("  "));
+                    }
+                } else {
+                    println!("{}", serde_json::to_string_pretty(&result).unwrap());
+                }
+            }
         },
 
         Command::Tier2 { action } => match action {
@@ -1868,6 +1999,33 @@ async fn main() {
                 }
             }
         },
+    }
+}
+
+fn print_jepa_visual(prefix: &str, vis: &JepaVisualSummary) {
+    let cache_str = if vis.cache_hit { "cache-hit" } else { "cold" };
+    println!(
+        "{prefix}: {} | L{} ({:.2} ms, {}/144 tiles, {}) | app={} ({:.0}%)",
+        vis.needle_tag,
+        vis.exit_depth,
+        vis.elapsed_ms,
+        vis.dirty_tiles_encoded,
+        cache_str,
+        vis.app_archetype,
+        vis.app_confidence * 100.0
+    );
+    if vis.safety_blocker_detected {
+        println!(
+            "  SAFETY BLOCKER DETECTED: {:?}",
+            vis.blocker_flags
+        );
+    }
+    if let Some(ref v) = vis.last_verify {
+        println!(
+            "  H2 Verify: {} (conf={:.2})",
+            v,
+            vis.last_verify_confidence.unwrap_or(0.0)
+        );
     }
 }
 

@@ -1,0 +1,3 @@
+[submodule "external/SIAN"]
+	path = external/SIAN
+	url = https://github.com/osailabs/SIAN.git

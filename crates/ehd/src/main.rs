@@ -31,10 +31,10 @@ use eh_os::OsBackend;
 use eh_proto::{
     default_ipc_endpoint, methods, AcpPermissionParams, AcpPermissionPrompt, AcpPromptParams,
     AutoAnswerParams, AutoApproveParams, AutoStartParams, CaptureFrameParams, DomSnapshotParams,
-    ExecuteActionParams, HelloResponse, McpCallParams, OverlayConfigParams, RpcRequest,
-    RpcResponse, SessionAnswerParams, SessionStartParams, SessionSteerParams, SetDryRunParams,
-    Tier2PlanParams, Tier3PlanParams, VoiceEnrollParams, VoiceRouteTextParams, VoiceStartParams,
-    PROTOCOL_VERSION,
+    ExecuteActionParams, HelloResponse, JepaInspectParams, JepaSetDepthParams, McpCallParams,
+    OverlayConfigParams, RpcRequest, RpcResponse, SessionAnswerParams, SessionStartParams,
+    SessionSteerParams, SetDryRunParams, Tier2PlanParams, Tier3PlanParams, VoiceEnrollParams,
+    VoiceRouteTextParams, VoiceStartParams, PROTOCOL_VERSION,
 };
 use eh_tier3::acp::{AcpClient, AcpControlHandle, AcpObserver, AcpPermissionDecision};
 use eh_tier3::mcp_client::McpClientPool;
@@ -866,6 +866,44 @@ fn dispatch_rpc(
             RpcResponse::ok(id, serde_json::to_value(st).unwrap_or(json!({})))
         }
 
+        // ---- Tier 1.5 (SIAN CPU Screen Perception / `eh-jepa`) ----
+        methods::JEPA_STATUS => {
+            let st = ctrl.jepa_status();
+            RpcResponse::ok(id, serde_json::to_value(st).unwrap_or(json!({})))
+        }
+
+        methods::JEPA_INSPECT => {
+            let params: JepaInspectParams = if req.params.is_null() {
+                JepaInspectParams::default()
+            } else {
+                match serde_json::from_value(req.params) {
+                    Ok(p) => p,
+                    Err(e) => {
+                        let _ = reply.send(RpcResponse::err(id, -32602, format!("invalid jepa.inspect params: {e}")));
+                        return;
+                    }
+                }
+            };
+            match ctrl.jepa_inspect(params) {
+                Ok(res) => RpcResponse::ok(id, serde_json::to_value(res).unwrap_or(json!({}))),
+                Err(e) => RpcResponse::err(id, -32040, e.to_string()),
+            }
+        }
+
+        methods::JEPA_SET_DEPTH => {
+            let params: JepaSetDepthParams = match serde_json::from_value(req.params) {
+                Ok(p) => p,
+                Err(e) => {
+                    let _ = reply.send(RpcResponse::err(id, -32602, format!("invalid jepa.set_depth params: {e}")));
+                    return;
+                }
+            };
+            match ctrl.jepa_set_depth(params.exit_depth) {
+                Ok(st) => RpcResponse::ok(id, serde_json::to_value(st).unwrap_or(json!({}))),
+                Err(e) => RpcResponse::err(id, -32041, e.to_string()),
+            }
+        }
+
         // ---- Tier 2 (Local Ternary Bonsai 2.5 27B) ----
         methods::TIER2_STATUS => {
             let st = tier2_backend.status();
@@ -1341,6 +1379,7 @@ fn spawn_os_worker(
             };
 
             let voice_st = ctrl.voice_status(false, None);
+            let jepa_st = ctrl.jepa_status();
             let t3_st = tier3_provider.status();
             let acp_st = acp_handle.status();
             tracing::info!(
@@ -1349,12 +1388,16 @@ fn spawn_os_worker(
                 overlay_backend = %ov_status.backend,
                 whistle_loaded = voice_st.whistle_loaded,
                 needle_loaded = voice_st.needle_loaded,
+                jepa_loaded = jepa_st.loaded,
+                jepa_exit_depth = jepa_st.exit_depth,
+                jepa_h1 = jepa_st.heads_h1_loaded,
+                jepa_h2 = jepa_st.heads_h2_loaded,
                 tier2_backend = %t2_st.backend,
                 tier2_quant = %t2_st.quant_format,
                 tier3_enabled = t3_st.enabled,
                 acp_enabled = acp_st.enabled,
                 mcp_servers = ctrl.config().mcp_servers.len(),
-                "Event Horizon worker initialized (Phases 0-3 active)"
+                "Event Horizon worker initialized (Tiers 0/1/1.5-SIAN/2/3 active)"
             );
 
             if eager_start_t2 {

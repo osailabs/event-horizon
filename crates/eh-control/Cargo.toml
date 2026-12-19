@@ -6,6 +6,7 @@ license.workspace = true
 
 [dependencies]
 eh-core.workspace = true
+eh-jepa.workspace = true
 eh-llama.workspace = true
 eh-os.workspace = true
 eh-overlay.workspace = true
