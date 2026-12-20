@@ -65,3 +65,7 @@ Copy [event-horizon.example.toml](event-horizon.example.toml) to `event-horizon.
 - Fast screen perception & dynamics: **[SIAN](https://github.com/osailabs/SIAN.git)** (standalone osailabs repo; FFN-free vision attention trained with **LeJEPA + SIGReg**, plus **UI-JEPA** and **GUI-JEPA** decoder-free latent action scoring, pulled as a submodule when needed)
 - Control-loop & accessibility inspiration: [Freefall](https://github.com/walidboulanouar/freefall/tree/main) — MIT-licensed voice + screen agent (split daemon/brain, `#N` element grounding, staleness checks, dry-run, double-`Esc`)
 - Local heavy model target: PrismML **Ternary Bonsai 2.5 27B** (`Q2_0` / `PTQ1_0` / `PQ2_0`, MTP speculative decoding)
+
+## License
+
+Event Horizon is licensed under the [Apache License, Version 2.0](LICENSE). Copyright © 2026 osailabs.
