@@ -21,8 +21,7 @@ members = [
 [workspace.package]
 version = "0.1.0"
 edition = "2021"
-license = "LicenseRef-MITNC-1.0"
-license-file = "LICENSE"
+license = "Apache-2.0"
 authors = ["Cameron Emery", "osailabs"]
 repository = "https://github.com/osailabs/event-horizon"
 
