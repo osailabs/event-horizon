@@ -1,0 +1,30 @@
+[package]
+name = "eh-app"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+authors.workspace = true
+
+[[bin]]
+name = "event-horizon"
+path = "src/main.rs"
+
+[dependencies]
+eh-audio = { workspace = true }
+eh-core = { workspace = true }
+eh-llama = { workspace = true }
+eh-proto = { workspace = true }
+global-hotkey = "0.11"
+reqwest = { workspace = true }
+serde = { workspace = true }
+serde_json = { workspace = true }
+tao = "0.38"
+toml = { workspace = true }
+tracing = { workspace = true }
+tracing-subscriber = { workspace = true }
+tray-icon = "0.28"
+wry = "0.58"
+zip = { version = "2", default-features = false, features = ["deflate"] }
+
+[target.'cfg(windows)'.dependencies]
+windows = { workspace = true }

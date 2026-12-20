@@ -56,6 +56,10 @@ pub mod methods {
     pub const JEPA_STATUS: &str = "eh/jepa.status";
     pub const JEPA_INSPECT: &str = "eh/jepa.inspect";
     pub const JEPA_SET_DEPTH: &str = "eh/jepa.set_depth";
+    pub const UI_STATE: &str = "eh/ui.state";
+    pub const UI_SUBMIT: &str = "eh/ui.submit";
+    pub const CONFIG_GET: &str = "eh/config.get";
+    pub const CONFIG_SAVE: &str = "eh/config.save";
 }
 
 #[derive(Debug, Error)]
@@ -803,6 +807,90 @@ pub struct JepaInspectResponse {
 #[serde(rename_all = "camelCase")]
 pub struct JepaSetDepthParams {
     pub exit_depth: usize,
+}
+
+// -----------------------------------------------------------------------------
+// Desktop UX (`eh-app` Skydive Floating Command Pill + Setup / Settings Hub)
+// -----------------------------------------------------------------------------
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct UiActivityItem {
+    pub ts_unix_ms: u64,
+    pub source: String,
+    pub text: String,
+    pub tier: Option<u8>,
+    pub route_ms: Option<f64>,
+    pub outcome: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct UiStateResponse {
+    /// High-level visual state: "idle" | "listening" | "speaking" | "thinking" | "acting" | "done" | "aborted"
+    pub ui_mood: String,
+    pub phase: SessionPhase,
+    pub listening: bool,
+    pub speaking: bool,
+    pub audio_level: f32,
+    pub live_transcript: String,
+    pub live_pending: String,
+    pub last_transcript: String,
+    pub last_action_summary: String,
+    pub last_tier: Option<u8>,
+    pub last_route_ms: Option<f64>,
+    pub session_active: bool,
+    pub session_goal: String,
+    pub session_step: u32,
+    pub session_max_steps: u32,
+    pub session_inflight_tier2: bool,
+    pub session_history: Vec<String>,
+    pub active_app: String,
+    pub active_window_title: String,
+    pub dry_run: bool,
+    pub overlay_enabled: bool,
+    pub mic_device: Option<String>,
+    pub abort_epoch: u64,
+    pub whistle_loaded: bool,
+    pub needle_loaded: bool,
+    pub jepa_loaded: bool,
+    pub tier2_enabled: bool,
+    pub tier2_running: bool,
+    pub tier2_model: Option<String>,
+    pub tier2_gpu: Option<String>,
+    pub tier2_vram_free_mb: Option<u64>,
+    pub tier2_vram_total_mb: Option<u64>,
+    pub tier3_enabled: bool,
+    pub recent_activity: Vec<UiActivityItem>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct UiSubmitParams {
+    pub text: String,
+    #[serde(default)]
+    pub allow_live: bool,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct UiSubmitResponse {
+    pub mode: String,
+    pub summary: String,
+    pub tier: u8,
+    pub session_started: bool,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SaveConfigParams {
+    pub config: eh_core::EventHorizonConfig,
+    #[serde(default = "default_true_proto")]
+    pub persist: bool,
+}
+
+fn default_true_proto() -> bool {
+    true
 }
 
 /// Default local IPC pipe / socket address for the current OS user.

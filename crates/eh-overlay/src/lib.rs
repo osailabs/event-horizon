@@ -360,6 +360,14 @@ pub trait OverlaySink: Send {
                 }
                 Some(txt) => {
                     let upper = txt.to_ascii_uppercase();
+                    if upper == "MIC: LISTENING" {
+                        // Passive idle listening is shown cleanly in the Floating Command Pill
+                        // without parking the Agent Cursor in the middle of the desktop.
+                        if st.cursor.mood == AgentCursorMood::Listening {
+                            st.cursor.hide();
+                        }
+                        return;
+                    }
                     let (mood, clean_tag, keep_alive) = if upper.starts_with("MIC: SPEAKING") {
                         (AgentCursorMood::Listening, "Speaking...".into(), true)
                     } else if upper.starts_with("MIC:") {

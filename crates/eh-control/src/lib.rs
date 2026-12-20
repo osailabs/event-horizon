@@ -21,8 +21,9 @@ use eh_proto::{
     CaptureFrameResponse, ExecuteActionParams, ExecuteActionResponse, JepaInspectParams,
     JepaInspectResponse, JepaStatusResponse, OverlayConfigParams, OverlayStatusResponse,
     PreflightStatusResponse, SessionAnswerParams, SessionStartParams, SessionStatusResponse,
-    SessionSteerParams, SessionSteerResponse, StatusResponse, Tier2PlanResponse, Tier3PlanResponse,
-    VoiceEnrollResponse, VoiceRouteResponse, VoiceRouteTextParams, VoiceStatusResponse,
+    SessionSteerParams, SessionSteerResponse, StatusResponse, Tier2PlanResponse,
+    Tier2StatusResponse, Tier3PlanResponse, UiActivityItem, UiStateResponse, VoiceEnrollResponse,
+    VoiceRouteResponse, VoiceRouteTextParams, VoiceStatusResponse,
 };
 use eh_router::{RouteDecision, SpecialCommand, VoiceRouter};
 use eh_safety::{abort_epoch, classify_risk, trigger_global_abort, LoopDetector};
@@ -143,6 +144,11 @@ pub struct Controller {
     next_session_id: u64,
     guided: Option<GuidedSession>,
     preflight: Option<PreflightSession>,
+    live_transcript: String,
+    live_pending: String,
+    last_action_summary: String,
+    last_action_unix_ms: u64,
+    recent_activity: Vec<UiActivityItem>,
 }
 
 impl Controller {
@@ -200,6 +206,11 @@ impl Controller {
             next_session_id: 1,
             guided: None,
             preflight: None,
+            live_transcript: String::new(),
+            live_pending: String::new(),
+            last_action_summary: String::new(),
+            last_action_unix_ms: 0,
+            recent_activity: Vec::new(),
         }
     }
 
@@ -253,6 +264,9 @@ impl Controller {
     }
 
     pub fn barge_in(&mut self) {
+        self.live_transcript.clear();
+        self.live_pending.clear();
+        self.router.stream_transcribe_reset();
         if self.config.feel.barge_in_enabled {
             self.bump_intent_epoch();
             if let Some(ref mut g) = self.guided {
@@ -264,6 +278,160 @@ impl Controller {
             }
             self.overlay
                 .set_voice_banner(Some("MIC: SPEAKING...".into()), None);
+        }
+    }
+
+    /// Feed a live ~240 ms PCM chunk while speaking so the floating Skydive pill renders real-time words.
+    pub fn handle_voice_stream_chunk(&mut self, pcm_16k: &[f32]) {
+        if let Some((confirmed, pending)) = self.router.stream_transcribe_chunk(pcm_16k) {
+            if !confirmed.is_empty() {
+                self.live_transcript = confirmed;
+            }
+            self.live_pending = pending;
+        }
+    }
+
+    pub fn reset_voice_stream(&mut self) {
+        self.router.stream_transcribe_reset();
+        self.live_pending.clear();
+    }
+
+    pub fn record_ui_activity(
+        &mut self,
+        source: &str,
+        text: String,
+        tier: Option<u8>,
+        route_ms: Option<f64>,
+        outcome: String,
+    ) {
+        if !outcome.is_empty() {
+            self.last_action_summary = outcome.clone();
+            self.last_action_unix_ms = ActionTrace::now_ms();
+        }
+        self.recent_activity.push(UiActivityItem {
+            ts_unix_ms: ActionTrace::now_ms(),
+            source: source.to_string(),
+            text,
+            tier,
+            route_ms,
+            outcome,
+        });
+        if self.recent_activity.len() > 30 {
+            let excess = self.recent_activity.len() - 30;
+            self.recent_activity.drain(0..excess);
+        }
+    }
+
+    /// Hot-apply updated user settings from the Setup/Settings Hub without restarting `ehd`.
+    pub fn apply_user_config(&mut self, cfg: EventHorizonConfig) {
+        self.overlay.set_dry_run(cfg.safety.dry_run);
+        let _ = self.overlay.apply_config(OverlayConfigParams {
+            enabled: Some(cfg.overlay.enabled),
+            show_badges: Some(cfg.overlay.show_badges),
+            show_dirty_tiles: Some(cfg.overlay.show_dirty_tiles),
+            highlight_ttl_ms: Some(cfg.overlay.highlight_ttl_ms),
+            max_badges: Some(cfg.overlay.max_badges),
+            badge_scale: Some(cfg.overlay.badge_scale),
+        });
+        self.config = cfg;
+    }
+
+    /// Build a fast, single-RPC UI snapshot for the Skydive Floating Command Pill & Settings Hub.
+    pub fn build_ui_state(
+        &mut self,
+        listening: bool,
+        speaking: bool,
+        audio_level: f32,
+        mic_device: Option<String>,
+        tier2_st: &Tier2StatusResponse,
+    ) -> UiStateResponse {
+        let _ = self.sync_abort_state();
+        let active_win = self.os.active_window().ok();
+        let (active_app, active_window_title) = active_win
+            .map(|w| (w.app, w.title))
+            .or_else(|| {
+                self.last_snapshot
+                    .as_ref()
+                    .map(|s| (s.window.app.clone(), s.window.title.clone()))
+            })
+            .unwrap_or_default();
+
+        let (session_active, session_goal, session_step, session_max_steps, session_inflight_tier2, session_history, completed_summary) =
+            if let Some(ref g) = self.guided {
+                (
+                    g.active,
+                    g.goal.clone(),
+                    g.step_count,
+                    g.max_steps,
+                    g.inflight_epoch.is_some(),
+                    g.history.iter().rev().take(8).rev().cloned().collect(),
+                    g.completed_summary.clone(),
+                )
+            } else {
+                (false, String::new(), 0, self.config.safety.max_steps_per_task, false, vec![], None)
+            };
+
+        let now_ms = ActionTrace::now_ms();
+        let recent_action = now_ms.saturating_sub(self.last_action_unix_ms) < 2500;
+        let ui_mood = if self.phase == SessionPhase::Aborted {
+            "aborted"
+        } else if speaking {
+            "speaking"
+        } else if session_inflight_tier2 || matches!(self.phase, SessionPhase::Planning | SessionPhase::Escalating) {
+            "thinking"
+        } else if session_active || matches!(self.phase, SessionPhase::Executing | SessionPhase::Verifying) {
+            "acting"
+        } else if recent_action && completed_summary.is_some() {
+            "done"
+        } else if listening {
+            "listening"
+        } else {
+            "idle"
+        };
+
+        let last_summary = if !self.last_action_summary.is_empty() {
+            self.last_action_summary.clone()
+        } else if let Some(ref g) = self.guided {
+            g.last_plan_summary.clone().unwrap_or_default()
+        } else {
+            String::new()
+        };
+
+        UiStateResponse {
+            ui_mood: ui_mood.into(),
+            phase: self.phase,
+            listening,
+            speaking,
+            audio_level,
+            live_transcript: self.live_transcript.clone(),
+            live_pending: self.live_pending.clone(),
+            last_transcript: self.router.last_transcript.clone().unwrap_or_default(),
+            last_action_summary: last_summary,
+            last_tier: self.router.last_tier,
+            last_route_ms: self.router.last_route_ms,
+            session_active,
+            session_goal,
+            session_step,
+            session_max_steps,
+            session_inflight_tier2,
+            session_history,
+            active_app,
+            active_window_title,
+            dry_run: self.config.safety.dry_run,
+            overlay_enabled: self.config.overlay.enabled,
+            mic_device,
+            abort_epoch: abort_epoch(),
+            whistle_loaded: self.router.whistle_loaded(),
+            needle_loaded: self.router.needle_loaded(),
+            jepa_loaded: self.jepa.is_loaded(),
+            tier2_enabled: self.config.tier2.enabled,
+            tier2_running: tier2_st.running,
+            tier2_model: tier2_st.model_name.clone(),
+            tier2_gpu: tier2_st.gpu_name.clone(),
+            tier2_vram_free_mb: tier2_st.vram_free_mb,
+            tier2_vram_total_mb: tier2_st.vram_total_mb,
+            tier3_enabled: self.config.tier3.enabled,
+            recent_activity: self.recent_activity.iter().rev().take(15).cloned().collect(),
         }
     }
 
@@ -378,6 +546,28 @@ impl Controller {
         }
 
         let resp = self.apply_route_decision(decision, true, false, allow_live);
+        if !resp.transcript.is_empty() {
+            self.live_transcript = resp.transcript.clone();
+            self.live_pending.clear();
+            let outcome = resp
+                .executions
+                .first()
+                .map(|e| e.summary.clone())
+                .unwrap_or_else(|| {
+                    if resp.escalated {
+                        "Escalating to Bonsai 27B...".into()
+                    } else {
+                        resp.rationale.clone()
+                    }
+                });
+            self.record_ui_activity(
+                "voice",
+                resp.transcript.clone(),
+                Some(resp.tier),
+                Some(resp.route_ms),
+                outcome,
+            );
+        }
         if listening_after {
             let banner = if resp.escalated {
                 format!("T2 ESCALATE ({:.0}ms): \"{}\"", resp.route_ms, resp.transcript)
@@ -1032,13 +1222,16 @@ impl Controller {
             total_ms: elapsed_ms,
         });
 
+        let resp_summary = format!("[LIVE] {action_summary}");
+        self.last_action_summary = action_summary.clone();
+        self.last_action_unix_ms = ActionTrace::now_ms();
         Ok(ExecuteActionResponse {
             executed: true,
             dry_run: false,
             risk,
             awaiting_confirm: false,
             stale_retried,
-            summary: format!("[LIVE] {action_summary}"),
+            summary: resp_summary,
             elapsed_ms,
             refreshed_snapshot,
         })

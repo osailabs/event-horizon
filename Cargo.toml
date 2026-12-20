@@ -16,6 +16,7 @@ members = [
     "crates/eh-jepa",
     "crates/ehd",
     "crates/eh-cli",
+    "crates/eh-app",
 ]
 
 [workspace.package]
@@ -62,6 +63,7 @@ version = "0.58"
 features = [
     "Win32_Foundation",
     "Win32_Graphics_Gdi",
+    "Win32_Security",
     "Win32_System_Com",
     "Win32_System_LibraryLoader",
     "Win32_System_Ole",

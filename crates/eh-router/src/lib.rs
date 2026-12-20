@@ -414,6 +414,32 @@ impl VoiceRouter {
         Ok(transcript.text.trim().to_string())
     }
 
+    /// Feed an incremental ~240 ms 16 kHz PCM chunk into Whistle's streaming decoder for live
+    /// word-by-word transcript display inside the floating Skydive pill.
+    /// Returns `Some((confirmed_text, pending_text))` when Whistle is loaded.
+    pub fn stream_transcribe_chunk(&mut self, pcm_16k: &[f32]) -> Option<(String, String)> {
+        let engine = self.cactus.as_mut()?;
+        if !engine.whistle_loaded() {
+            return None;
+        }
+        match engine.stream_process(pcm_16k, self.language.as_deref(), &self.last_bias_terms) {
+            Ok(chunk) => Some((chunk.text.trim().to_string(), chunk.pending.trim().to_string())),
+            Err(e) => {
+                tracing::debug!(error = %e, "Whistle stream chunk skip");
+                None
+            }
+        }
+    }
+
+    /// Flush & reset Whistle's incremental streaming buffer at the start/end of an utterance.
+    pub fn stream_transcribe_reset(&mut self) {
+        if let Some(ref mut engine) = self.cactus {
+            if engine.whistle_loaded() {
+                let _ = engine.stream_stop();
+            }
+        }
+    }
+
     /// Route a raw 16 kHz mono float32 spoken utterance through:
     /// Tier 0A (Whistle 80 ms speech embeddings) -> Whistle ASR (with `#N` keyword biasing)
     /// -> Tier 0B (deterministic reflexes) -> Tier 1 (Needle 3 SAN).

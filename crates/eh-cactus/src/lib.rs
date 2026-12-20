@@ -690,5 +690,15 @@ mod tests {
             .route_with_needle("summarize this entire repo and email my boss", Some(&snap), &feel)
             .expect("escalate");
         assert!(esc.escalated);
+
+        // Verify incremental Whistle streaming transcription + stop/reset don't fail
+        if engine.whistle_loaded() {
+            let silence = vec![0.0f32; 3840];
+            let chunk = engine
+                .stream_process(&silence, Some("en"), &[])
+                .expect("stream_process");
+            let _ = chunk.text;
+            let _ = engine.stream_stop().expect("stream_stop");
+        }
     }
 }

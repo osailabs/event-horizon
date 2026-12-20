@@ -10,6 +10,7 @@ use std::collections::VecDeque;
 pub const SAMPLE_RATE: usize = 16_000;
 const FRAME_SAMPLES: usize = 320; // 20 ms at 16 kHz
 const PREROLL_FRAMES: usize = 8; // 160 ms lookback
+const STREAM_CHUNK_SAMPLES: usize = 3_840; // 240 ms incremental streaming chunk for live Whistle transcript
 const MAX_UTTERANCE_SAMPLES: usize = SAMPLE_RATE * 12; // 12 s hard cap
 
 #[derive(Debug, Clone)]
@@ -36,6 +37,8 @@ impl Default for VadConfig {
 pub enum VadEvent {
     /// Voice onset detected — trigger barge-in / listening HUD indicator immediately.
     SpeechStart,
+    /// Incremental 16 kHz audio chunk (~240 ms) emitted while speaking for real-time streaming ASR display.
+    SpeechChunk(Vec<f32>),
     /// Completed speech utterance (16 kHz mono float32 in `[-1.0, 1.0]`).
     UtteranceComplete(Vec<f32>),
 }
@@ -48,6 +51,8 @@ pub struct VoiceActivityDetector {
     voiced_frames: usize,
     silent_frames: usize,
     noise_floor_rms: f32,
+    smoothed_level: f32,
+    stream_cursor: usize,
     utterance: Vec<f32>,
 }
 
@@ -55,6 +60,8 @@ impl VoiceActivityDetector {
     pub fn new(cfg: VadConfig) -> Self {
         Self {
             noise_floor_rms: (cfg.min_rms * 0.5).max(0.002),
+            smoothed_level: 0.0,
+            stream_cursor: 0,
             cfg,
             pending: Vec::with_capacity(FRAME_SAMPLES * 2),
             preroll: VecDeque::with_capacity(PREROLL_FRAMES + 1),
@@ -71,6 +78,11 @@ impl VoiceActivityDetector {
 
     pub fn is_speaking(&self) -> bool {
         self.in_speech
+    }
+
+    /// Smoothed normalized microphone level in `0.0..=1.0` for live Skydive audio waveform bars.
+    pub fn smoothed_level(&self) -> f32 {
+        self.smoothed_level
     }
 
     /// Push arbitrary chunks of 16 kHz mono `f32` PCM and collect any VAD state transitions.
@@ -96,6 +108,7 @@ impl VoiceActivityDetector {
         self.in_speech = false;
         self.voiced_frames = 0;
         self.silent_frames = 0;
+        self.stream_cursor = 0;
         if valid && !pcm.is_empty() {
             Some(pcm)
         } else {
@@ -108,11 +121,20 @@ impl VoiceActivityDetector {
         let threshold = self.cfg.min_rms.max(self.noise_floor_rms * 2.6);
         let is_voiced = rms >= threshold;
 
+        // Perceptually scaled mic level (0..1) with fast attack and smooth release
+        let target_lvl = ((rms / (threshold * 4.0).max(0.04)).sqrt()).clamp(0.0, 1.0);
+        if target_lvl > self.smoothed_level {
+            self.smoothed_level = self.smoothed_level * 0.35 + target_lvl * 0.65;
+        } else {
+            self.smoothed_level = self.smoothed_level * 0.80 + target_lvl * 0.20;
+        }
+
         if !self.in_speech {
             if is_voiced {
                 self.in_speech = true;
                 self.voiced_frames = 1;
                 self.silent_frames = 0;
+                self.stream_cursor = 0;
                 self.utterance.clear();
                 for pre in self.preroll.drain(..) {
                     self.utterance.extend_from_slice(&pre);
@@ -148,9 +170,18 @@ impl VoiceActivityDetector {
             self.in_speech = false;
             self.voiced_frames = 0;
             self.silent_frames = 0;
+            self.stream_cursor = 0;
             if valid {
                 events.push(VadEvent::UtteranceComplete(pcm));
             }
+            return;
+        }
+
+        // Emit incremental chunk every ~240 ms while actively speaking for live streaming ASR preview
+        if self.voiced_frames >= 3 && self.utterance.len().saturating_sub(self.stream_cursor) >= STREAM_CHUNK_SAMPLES {
+            let chunk = self.utterance[self.stream_cursor..].to_vec();
+            self.stream_cursor = self.utterance.len();
+            events.push(VadEvent::SpeechChunk(chunk));
         }
     }
 }

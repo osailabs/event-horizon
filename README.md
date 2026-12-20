@@ -8,19 +8,31 @@ Drive your machine directly with voice or keyboard nudges, let a tiny local rout
 
 ## Quickstart (Windows)
 
+### Easy Desktop App (Recommended — No Terminal Workflow Needed)
+
+Run `.\setup.ps1` once (or launch `event-horizon.exe` directly after building) to get the **Skydive-style floating command pill**, **live streaming speech transcript & audio waveform**, **1-click model installer**, **system tray**, and global hotkeys:
+
 ```powershell
-# Build release binaries (`ehd.exe` + `eh-cli.exe`)
+# Builds release binaries, creates Desktop & Start Menu shortcuts, and launches Event Horizon
+.\setup.ps1
+```
+
+- **`Ctrl + Shift + Space`** — Focus / show the Floating Command Bar to type or steer live
+- **`Alt + Shift + Space`** — Toggle Microphone Listening on/off from any app
+- **`Esc × 2`** — Instant Emergency Stop (halts AI and releases all held keys/buttons)
+- Click **`⚙`** on the pill (or right-click the **System Tray** icon) to install Voice / SIAN / Ternary Bonsai 2.5 27B models in 1 click, test your mic, or configure an optional Cloud API fallback.
+
+### Developer CLI & MCP Mode
+
+```powershell
+# Build full workspace (`event-horizon.exe`, `ehd.exe`, `eh-cli.exe`)
 cargo build --release
 
 # Terminal 1 — start local daemon (live control by default; double-Esc aborts anytime, pass --dry-run to simulate)
 .\target\release\ehd.exe
 
 # Terminal 2 — pilot your PC directly by voice, text prompt, or autonomous run
-.\target\release\eh-cli.exe watch-hud --interval-ms 500
 .\target\release\eh-cli.exe voice start
-.\target\release\eh-cli.exe voice say "click explorer" --delay-ms 2000
-.\target\release\eh-cli.exe tier2 plan "find the settings button and open it" --delay-ms 2000 --execute
-.\target\release\eh-cli.exe guide start "search for dark theme in settings" --delay-ms 2000
 .\target\release\eh-cli.exe auto run "open settings and switch to dark theme" --delay-ms 2000
 
 # Expose Event Horizon as a safety-gated MCP server for Claude / Codex / T3 Code

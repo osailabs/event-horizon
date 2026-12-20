@@ -15,7 +15,7 @@
 mod mcp_server;
 
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 use std::sync::{mpsc, Arc};
 use std::time::Duration;
 
@@ -32,9 +32,10 @@ use eh_proto::{
     default_ipc_endpoint, methods, AcpPermissionParams, AcpPermissionPrompt, AcpPromptParams,
     AutoAnswerParams, AutoApproveParams, AutoStartParams, CaptureFrameParams, DomSnapshotParams,
     ExecuteActionParams, HelloResponse, JepaInspectParams, JepaSetDepthParams, McpCallParams,
-    OverlayConfigParams, RpcRequest, RpcResponse, SessionAnswerParams, SessionStartParams,
-    SessionSteerParams, SetDryRunParams, Tier2PlanParams, Tier3PlanParams, VoiceEnrollParams,
-    VoiceRouteTextParams, VoiceStartParams, PROTOCOL_VERSION,
+    OverlayConfigParams, RpcRequest, RpcResponse, SaveConfigParams, SessionAnswerParams,
+    SessionStartParams, SessionSteerParams, SetDryRunParams, Tier2PlanParams, Tier3PlanParams,
+    UiSubmitParams, UiSubmitResponse, VoiceEnrollParams, VoiceRouteTextParams, VoiceStartParams,
+    PROTOCOL_VERSION,
 };
 use eh_tier3::acp::{AcpClient, AcpControlHandle, AcpObserver, AcpPermissionDecision};
 use eh_tier3::mcp_client::McpClientPool;
@@ -91,6 +92,7 @@ enum WorkerJob {
     },
     SyncAbort,
     VoiceSpeechStart,
+    VoiceSpeechChunk(Vec<f32>),
     VoiceUtterance {
         pcm: Vec<f32>,
         allow_live: bool,
@@ -237,6 +239,8 @@ impl AcpObserver for DaemonAcpObserver {
 struct VoiceCaptureSession {
     device_name: String,
     stop: Arc<AtomicBool>,
+    speaking: Arc<AtomicBool>,
+    level_bits: Arc<AtomicU32>,
     thread: Option<std::thread::JoinHandle<()>>,
 }
 
@@ -249,6 +253,10 @@ impl VoiceCaptureSession {
     ) -> Result<Self, String> {
         let stop = Arc::new(AtomicBool::new(false));
         let stop_bg = Arc::clone(&stop);
+        let speaking = Arc::new(AtomicBool::new(false));
+        let speaking_bg = Arc::clone(&speaking);
+        let level_bits = Arc::new(AtomicU32::new(0.0f32.to_bits()));
+        let level_bg = Arc::clone(&level_bits);
         let hint_owned = device_hint.map(|s| s.to_string());
         let (init_tx, init_rx) = mpsc::sync_channel::<Result<String, String>>(1);
 
@@ -275,9 +283,14 @@ impl VoiceCaptureSession {
                         for ev in vad.push_samples(&scratch) {
                             match ev {
                                 VadEvent::SpeechStart => {
+                                    speaking_bg.store(true, Ordering::Relaxed);
                                     let _ = worker_tx.try_send(WorkerJob::VoiceSpeechStart);
                                 }
+                                VadEvent::SpeechChunk(chunk) => {
+                                    let _ = worker_tx.try_send(WorkerJob::VoiceSpeechChunk(chunk));
+                                }
                                 VadEvent::UtteranceComplete(pcm) => {
+                                    speaking_bg.store(false, Ordering::Relaxed);
                                     let _ = worker_tx.try_send(WorkerJob::VoiceUtterance {
                                         pcm,
                                         allow_live,
@@ -285,10 +298,14 @@ impl VoiceCaptureSession {
                                 }
                             }
                         }
+                        speaking_bg.store(vad.is_speaking(), Ordering::Relaxed);
+                        level_bg.store(vad.smoothed_level().to_bits(), Ordering::Relaxed);
                     }
                     std::thread::sleep(Duration::from_millis(10));
                 }
 
+                speaking_bg.store(false, Ordering::Relaxed);
+                level_bg.store(0.0f32.to_bits(), Ordering::Relaxed);
                 if let Some(pcm) = vad.flush() {
                     let _ = worker_tx.try_send(WorkerJob::VoiceUtterance { pcm, allow_live });
                 }
@@ -300,11 +317,21 @@ impl VoiceCaptureSession {
             Ok(Ok(device_name)) => Ok(Self {
                 device_name,
                 stop,
+                speaking,
+                level_bits,
                 thread: Some(thread),
             }),
             Ok(Err(e)) => Err(e),
             Err(_) => Err("eh-voice-mic thread exited during startup".into()),
         }
+    }
+
+    fn current_level(&self) -> f32 {
+        f32::from_bits(self.level_bits.load(Ordering::Relaxed))
+    }
+
+    fn is_speaking(&self) -> bool {
+        self.speaking.load(Ordering::Relaxed)
     }
 
     fn stop_now(&mut self) {
@@ -1286,6 +1313,172 @@ fn dispatch_rpc(
             }
         }
 
+        // ---- Desktop UX (`eh-app` Skydive Floating Pill & Setup/Settings Hub) ----
+        methods::UI_STATE => {
+            let listening = voice_session.is_some();
+            let speaking = voice_session
+                .as_ref()
+                .map(|s| s.is_speaking())
+                .unwrap_or(false);
+            let level = voice_session
+                .as_ref()
+                .map(|s| s.current_level())
+                .unwrap_or(0.0);
+            let dev = voice_session.as_ref().map(|s| s.device_name.clone());
+            let t2_st = tier2_backend.status();
+            let st = ctrl.build_ui_state(listening, speaking, level, dev, &t2_st);
+            RpcResponse::ok(id, serde_json::to_value(st).unwrap_or(json!({})))
+        }
+
+        methods::UI_SUBMIT => {
+            let params: UiSubmitParams = match serde_json::from_value(req.params) {
+                Ok(p) => p,
+                Err(e) => {
+                    let _ = reply.send(RpcResponse::err(id, -32602, format!("invalid ui.submit params: {e}")));
+                    return;
+                }
+            };
+            let text = params.text.trim().to_string();
+            if text.is_empty() {
+                RpcResponse::ok(
+                    id,
+                    serde_json::to_value(UiSubmitResponse {
+                        mode: "noop".into(),
+                        summary: String::new(),
+                        tier: 0,
+                        session_started: false,
+                    })
+                    .unwrap_or(json!({})),
+                )
+            } else if ctrl.has_active_guided_session() {
+                let (steer_resp, maybe_req) = ctrl.steer_session(SessionSteerParams {
+                    text: text.clone(),
+                    allow_live: params.allow_live,
+                });
+                ctrl.record_ui_activity("text", text, Some(2), None, steer_resp.message.clone());
+                if let Some(llm_req) = maybe_req {
+                    let _ = tier2_tx.send(Tier2Job::GuidedPlan { req: llm_req });
+                }
+                RpcResponse::ok(
+                    id,
+                    serde_json::to_value(UiSubmitResponse {
+                        mode: "steer".into(),
+                        summary: steer_resp.message,
+                        tier: 2,
+                        session_started: false,
+                    })
+                    .unwrap_or(json!({})),
+                )
+            } else {
+                // Fast-path: try Tier 0 / Tier 1 first; escalate seamlessly to a live Guided Session!
+                let vr = ctrl.route_text_utterance(VoiceRouteTextParams {
+                    text: text.clone(),
+                    refresh_dom: true,
+                    execute: true,
+                    confirmed: false,
+                    allow_live: params.allow_live,
+                });
+                if vr.escalated {
+                    let (_st, maybe_req) = ctrl.start_guided_session_opts(
+                        SessionStartParams {
+                            mode: eh_core::ControlMode::Guided,
+                            prompt: text.clone(),
+                            max_steps: None,
+                            vision_mode: None,
+                            allow_live: params.allow_live,
+                        },
+                        true,
+                    );
+                    let started = maybe_req.is_some();
+                    if let Some(llm_req) = maybe_req {
+                        let _ = tier2_tx.send(Tier2Job::GuidedPlan { req: llm_req });
+                    }
+                    let summary = format!("Running: {text}");
+                    ctrl.record_ui_activity("text", text, Some(2), Some(vr.route_ms), summary.clone());
+                    RpcResponse::ok(
+                        id,
+                        serde_json::to_value(UiSubmitResponse {
+                            mode: "guided".into(),
+                            summary,
+                            tier: 2,
+                            session_started: started,
+                        })
+                        .unwrap_or(json!({})),
+                    )
+                } else {
+                    let summary = vr
+                        .executions
+                        .first()
+                        .map(|e| e.summary.clone())
+                        .unwrap_or_else(|| vr.rationale.clone());
+                    ctrl.record_ui_activity("text", text, Some(vr.tier), Some(vr.route_ms), summary.clone());
+                    RpcResponse::ok(
+                        id,
+                        serde_json::to_value(UiSubmitResponse {
+                            mode: format!("tier{}", vr.tier),
+                            summary,
+                            tier: vr.tier,
+                            session_started: false,
+                        })
+                        .unwrap_or(json!({})),
+                    )
+                }
+            }
+        }
+
+        methods::CONFIG_GET => {
+            RpcResponse::ok(id, serde_json::to_value(ctrl.config()).unwrap_or(json!({})))
+        }
+
+        methods::CONFIG_SAVE => {
+            let params: SaveConfigParams = match serde_json::from_value(req.params) {
+                Ok(p) => p,
+                Err(e) => {
+                    let _ = reply.send(RpcResponse::err(id, -32602, format!("invalid config.save params: {e}")));
+                    return;
+                }
+            };
+            if params.persist {
+                match toml::to_string_pretty(&params.config) {
+                    Ok(serialized) => {
+                        if let Err(e) = std::fs::write("event-horizon.toml", serialized) {
+                            let _ = reply.send(RpcResponse::err(
+                                id,
+                                -32050,
+                                format!("failed writing event-horizon.toml: {e}"),
+                            ));
+                            return;
+                        }
+                    }
+                    Err(e) => {
+                        let _ = reply.send(RpcResponse::err(
+                            id,
+                            -32050,
+                            format!("failed serializing config: {e}"),
+                        ));
+                        return;
+                    }
+                }
+            }
+            let was_listening = voice_session.is_some();
+            ctrl.apply_user_config(params.config);
+            if was_listening {
+                if let Some(mut old) = voice_session.take() {
+                    old.stop_now();
+                }
+                let dev_hint = ctrl.config().voice.input_device.as_deref();
+                let vad_cfg = VadConfig {
+                    endpoint_ms: ctrl.config().feel.vad_endpoint_ms,
+                    min_rms: ctrl.config().voice.vad_min_rms,
+                    min_speech_ms: 140,
+                };
+                if let Ok(sess) = VoiceCaptureSession::start(dev_hint, vad_cfg, true, worker_tx.clone()) {
+                    *voice_session = Some(sess);
+                }
+            }
+            RpcResponse::ok(id, serde_json::to_value(ctrl.config()).unwrap_or(json!({})))
+        }
+
         other => RpcResponse::err(id, -32601, format!("method not found: {other}")),
     };
 
@@ -1463,7 +1656,11 @@ fn spawn_os_worker(
                     WorkerJob::VoiceSpeechStart => {
                         ctrl.barge_in();
                     }
+                    WorkerJob::VoiceSpeechChunk(chunk) => {
+                        ctrl.handle_voice_stream_chunk(&chunk);
+                    }
                     WorkerJob::VoiceUtterance { pcm, allow_live } => {
+                        ctrl.reset_voice_stream();
                         let still_listening = voice_session.is_some();
 
                         // If an ACP permission prompt is awaiting user approval, handle voice confirm/deny first!
