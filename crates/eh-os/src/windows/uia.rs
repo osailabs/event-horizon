@@ -33,10 +33,12 @@ use windows::Win32::UI::HiDpi::{
     SetProcessDpiAwarenessContext, DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
-    EnumWindows, GetClassNameW, GetForegroundWindow, GetWindow, GetWindowLongW, GetWindowRect,
-    GetWindowTextLengthW, GetWindowTextW, GetWindowThreadProcessId, IsIconic, IsWindowVisible,
-    PostMessageW, SetForegroundWindow, ShowWindowAsync, GWL_EXSTYLE, GW_HWNDNEXT, SW_MAXIMIZE,
-    SW_MINIMIZE, SW_RESTORE, WM_CLOSE, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW,
+    BringWindowToTop, EnumWindows, GetClassNameW, GetForegroundWindow, GetWindow, GetWindowLongW,
+    GetWindowRect, GetWindowTextLengthW, GetWindowTextW, GetWindowThreadProcessId, IsIconic,
+    IsWindowVisible, PostMessageW, SetForegroundWindow, SetWindowPos, ShowWindow, ShowWindowAsync,
+    GWL_EXSTYLE, GW_HWNDNEXT, HWND_NOTOPMOST, HWND_TOPMOST, SWP_NOMOVE, SWP_NOSIZE,
+    SWP_SHOWWINDOW, SW_MAXIMIZE, SW_MINIMIZE, SW_RESTORE, WM_CLOSE, WS_EX_NOACTIVATE,
+    WS_EX_TOOLWINDOW,
 };
 use windows::Win32::System::Threading::AttachThreadInput;
 
@@ -562,9 +564,15 @@ impl UiaState {
                 }
                 WindowOp::Focus => {
                     if IsIconic(hwnd).as_bool() {
-                        let _ = ShowWindowAsync(hwnd, SW_RESTORE);
+                        let _ = ShowWindow(hwnd, SW_RESTORE);
+                        thread::sleep(Duration::from_millis(35));
                     }
-                    bring_hwnd_to_front(hwnd);
+                    if !bring_hwnd_to_front(hwnd) {
+                        return Err(OsError::Platform(
+                            "Windows blocked foreground focus transfer (target may be elevated)"
+                                .into(),
+                        ));
+                    }
                 }
                 WindowOp::Close => {
                     let _ = PostMessageW(hwnd, WM_CLOSE, WPARAM(0), LPARAM(0));
@@ -978,22 +986,70 @@ unsafe fn find_matching_window(raw_query: &str, op: WindowOp) -> Option<HWND> {
     best.map(|(_, hwnd)| hwnd)
 }
 
-unsafe fn bring_hwnd_to_front(hwnd: HWND) {
+/// Reliably transfer Windows 11 foreground focus from a background daemon (`ehd.exe`) to `hwnd`,
+/// bypassing Windows' foreground-lock timeout via thread-input attach + `VK_MENU` unlock + topmost pulse.
+unsafe fn bring_hwnd_to_front(hwnd: HWND) -> bool {
+    if IsIconic(hwnd).as_bool() {
+        let _ = ShowWindow(hwnd, SW_RESTORE);
+        thread::sleep(Duration::from_millis(30));
+    }
     let fg = GetForegroundWindow();
     if fg == hwnd {
-        return;
+        return true;
     }
+
     let cur_tid = GetCurrentThreadId();
     let fg_tid = if !fg.0.is_null() {
         GetWindowThreadProcessId(fg, None)
     } else {
         0
     };
-    let attached = fg_tid != 0 && fg_tid != cur_tid && AttachThreadInput(cur_tid, fg_tid, true).as_bool();
+    let target_tid = GetWindowThreadProcessId(hwnd, None);
+
+    let att_fg =
+        fg_tid != 0 && fg_tid != cur_tid && AttachThreadInput(cur_tid, fg_tid, true).as_bool();
+    let att_tgt = target_tid != 0
+        && target_tid != cur_tid
+        && target_tid != fg_tid
+        && AttachThreadInput(cur_tid, target_tid, true).as_bool();
+
+    let _ = BringWindowToTop(hwnd);
     let _ = SetForegroundWindow(hwnd);
-    if attached {
+
+    if GetForegroundWindow() != hwnd {
+        // Punch through Windows 11 foreground lock using a harmless Alt tap + momentary TOPMOST pulse
+        let _ = input::key_chord(&["alt".to_string()]);
+        let _ = SetWindowPos(
+            hwnd,
+            HWND_TOPMOST,
+            0,
+            0,
+            0,
+            0,
+            SWP_NOMOVE | SWP_NOSIZE | SWP_SHOWWINDOW,
+        );
+        let _ = SetWindowPos(
+            hwnd,
+            HWND_NOTOPMOST,
+            0,
+            0,
+            0,
+            0,
+            SWP_NOMOVE | SWP_NOSIZE | SWP_SHOWWINDOW,
+        );
+        let _ = BringWindowToTop(hwnd);
+        let _ = SetForegroundWindow(hwnd);
+    }
+
+    if att_tgt {
+        let _ = AttachThreadInput(cur_tid, target_tid, false);
+    }
+    if att_fg {
         let _ = AttachThreadInput(cur_tid, fg_tid, false);
     }
+
+    thread::sleep(Duration::from_millis(25));
+    GetForegroundWindow() == hwnd
 }
 
 fn is_desktop_shell_class(cls: &str) -> bool {

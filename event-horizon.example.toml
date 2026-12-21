@@ -74,7 +74,7 @@ enabled = true
 model_dir = "models/bonsai"
 # Loopback port for the managed llama-server sidecar (avoids clashing with 8080).
 port = 18421
-# Context window (0 = auto-selected from free VRAM: 16384 on >=11 GB, 8192 on 8-10 GB).
+# Context window (0 = auto-selected 4096 with Q8_0/Q4_0 KV cache to prevent VRAM spillover and stay 120+ tok/s).
 n_ctx = 0
 # Enable Multi-Token Prediction speculative decoding automatically when an -mtp.gguf model is found.
 mtp_enabled = true

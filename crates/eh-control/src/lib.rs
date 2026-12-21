@@ -113,6 +113,10 @@ struct GuidedSession {
     consecutive_blocked_rejects: u8,
     /// Consecutive zero-progress turns (invalid JSON, blocked duplicate, or OS error) before aborting deadlock.
     consecutive_no_progress: u8,
+    /// Last active `(app, title)` window signature observed across turns (detects repeats even if `dom_hash` jitters).
+    last_window_sig: Option<(String, String)>,
+    /// `(action_fingerprint, repeat_count)` on the exact same unchanged `(app, title)` window.
+    same_window_action_streak: (Option<String>, u8),
 }
 
 impl GuidedSession {
@@ -1619,6 +1623,8 @@ impl Controller {
             failed_actions_here: Vec::new(),
             consecutive_blocked_rejects: 0,
             consecutive_no_progress: 0,
+            last_window_sig: None,
+            same_window_action_streak: (None, 0),
         };
 
         // SIAN Tier 1.5 real-time safety-blocker watchdog (UAC / login / CAPTCHA)
@@ -2203,7 +2209,7 @@ impl Controller {
                         short_label(&msg, 90)
                     ));
                     g.last_plan_summary = Some("Retrying after invalid model JSON".into());
-                    (g.step_count >= g.max_steps, g.consecutive_no_progress >= 8)
+                    (g.step_count >= g.max_steps, g.consecutive_no_progress >= 5)
                 } else {
                     (true, true)
                 };
@@ -2286,7 +2292,7 @@ impl Controller {
                     g.push_history(format!(
                         "REJECTED DUPLICATE: '{dup_fp}' ALREADY failed with 0% change on this screen — pick a DIFFERENT action!"
                     ));
-                    (g.step_count >= g.max_steps, g.consecutive_no_progress >= 8)
+                    (g.step_count >= g.max_steps, g.consecutive_no_progress >= 5)
                 } else {
                     (true, true)
                 };
@@ -2439,7 +2445,7 @@ impl Controller {
                             g.consecutive_no_progress = g.consecutive_no_progress.saturating_add(1);
                             g.push_history(format!("ACTION ERROR (retrying with fresh snapshot): {e}"));
                             g.last_plan_summary = Some(format!("Retrying after error: {e}"));
-                            g.consecutive_no_progress >= 8
+                            g.consecutive_no_progress >= 5
                         } else {
                             true
                         };
@@ -2698,19 +2704,69 @@ impl Controller {
                 })
                 .unwrap_or(false);
 
-            if same_as_prev {
-                if let Some(fp) = prev_action_fp {
+            let cur_win_sig = snap
+                .as_ref()
+                .map(|s| (s.window.app.clone(), s.window.title.clone()));
+            let same_window = cur_win_sig.is_some()
+                && self
+                    .guided
+                    .as_ref()
+                    .and_then(|g| g.last_window_sig.as_ref())
+                    == cur_win_sig.as_ref();
+
+            // Detect repeating the EXACT same non-movement action (e.g. `window_control Focus 'explorer'`
+            // or `press #12`) on the exact same unchanged `(app, title)` window EVEN IF `dom_hash` jitters!
+            let jitter_repeat_fp = if !same_as_prev && same_window {
+                if let Some(ref fp) = prev_action_fp {
+                    let is_repeatable_nav =
+                        fp.starts_with("key_chord") || fp.starts_with("scroll");
+                    if !is_repeatable_nav {
+                        if let Some(ref mut g) = self.guided {
+                            if g.same_window_action_streak.0.as_deref() == Some(fp.as_str()) {
+                                g.same_window_action_streak.1 =
+                                    g.same_window_action_streak.1.saturating_add(1);
+                            } else {
+                                g.same_window_action_streak = (Some(fp.clone()), 1);
+                            }
+                            if g.same_window_action_streak.1 >= 2 {
+                                Some(fp.clone())
+                            } else {
+                                None
+                            }
+                        } else {
+                            None
+                        }
+                    } else {
+                        None
+                    }
+                } else {
+                    None
+                }
+            } else {
+                if !same_window {
+                    if let Some(ref mut g) = self.guided {
+                        g.same_window_action_streak = (None, 0);
+                    }
+                }
+                None
+            };
+            if let Some(ref mut g) = self.guided {
+                g.last_window_sig = cur_win_sig;
+            }
+
+            if same_as_prev || jitter_repeat_fp.is_some() {
+                if let Some(fp) = jitter_repeat_fp.or(prev_action_fp) {
                     let deadlock = if let Some(ref mut g) = self.guided {
                         if !g.failed_actions_here.contains(&fp) {
                             g.failed_actions_here.push(fp.clone());
                         }
                         g.consecutive_no_progress = g.consecutive_no_progress.saturating_add(1);
                         let msg = format!(
-                            "NO-OP: '{fp}' caused 0% screen change on this state — DO NOT repeat it"
+                            "NO-OP: '{fp}' had no effect on this window — DO NOT repeat it"
                         );
                         g.push_history(msg.clone());
                         req_history.push(msg);
-                        g.consecutive_no_progress >= 8
+                        g.consecutive_no_progress >= 5
                     } else {
                         false
                     };
@@ -2718,7 +2774,7 @@ impl Controller {
                         if let Some(ref mut g) = self.guided {
                             g.active = false;
                             g.completed_summary =
-                                Some("Stopped: 8 consecutive actions caused no change".into());
+                                Some("Stopped: repeated actions caused no change".into());
                             g.last_plan_summary = g.completed_summary.clone();
                         }
                         self.phase = SessionPhase::Idle;
@@ -3325,6 +3381,8 @@ impl Controller {
             failed_actions_here: Vec::new(),
             consecutive_blocked_rejects: 0,
             consecutive_no_progress: 0,
+            last_window_sig: None,
+            same_window_action_streak: (None, 0),
         };
 
         self.preflight = Some(pf);
@@ -4408,7 +4466,7 @@ mod tests {
             }
             assert!(turns <= 12, "deadlock guard should have stopped well before 60 steps");
         }
-        assert_eq!(turns, 8);
+        assert_eq!(turns, 5);
         assert!(!ctrl.has_active_guided_session());
     }
 }

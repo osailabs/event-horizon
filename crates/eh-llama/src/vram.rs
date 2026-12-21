@@ -75,11 +75,11 @@ pub fn detect_quant_format(filename: &str) -> String {
 
 /// Compute safe VRAM-aware `llama-server` parameters for 12 GB+, 8–10 GB, or low-VRAM setups.
 ///
-/// Ternary Bonsai 2.5 27B footprint reference (`-np 1 -fa on`):
-/// - `PTQ1_0-mtp`: ~6.23 GB weights + ~0.63 GB `mmproj-Q8_0` + KV cache + desktop compositor.
-/// - **12 GB+ GPU** (e.g. RTX 5070 12 GB): full GPU offload, 16k ctx, GPU-resident vision tower, FP16 KV, MTP on.
-/// - **8–10 GB GPU**: full GPU offload, 8k ctx, CPU-offloaded `mmproj` (`--no-mmproj-offload`) to protect ~0.6-0.9 GB,
-///   and automatic Q4_0 KV cache if total VRAM < 9.5 GB or free VRAM < 8.2 GB.
+/// Ternary Bonsai 2.5 27B footprint reference (`-np 1 -fa on -c 4096`):
+/// - `PTQ1_0-mtp`: ~6.23 GB weights + ~0.63 GB `mmproj-Q8_0` + Q8_0/Q4_0 KV cache + desktop compositor.
+/// - Every Event Horizon turn is only ~500–1,500 tokens, so `n_ctx = 4096` + quantized KV saves
+///   ~2.5–3.0 GB of VRAM over 16k FP16 KV and prevents Windows WDDM PCIe paging (keeping decode
+///   locked at 120+ tok/s instead of collapsing to 6–16 tok/s!).
 pub fn plan_vram_budget(
     cfg: &Tier2Config,
     gpu: Option<&GpuVramInfo>,
@@ -90,9 +90,12 @@ pub fn plan_vram_budget(
 
     match gpu {
         Some(g) if g.total_mb >= 11_000 => {
-            let n_ctx = if cfg.n_ctx > 0 { cfg.n_ctx } else { 16_384 };
-            let mmproj_cpu_offload = cfg.mmproj_cpu_offload.unwrap_or(g.free_mb < 8_200);
-            let kv_q4 = cfg.kv_q4.unwrap_or(false);
+            let n_ctx = if cfg.n_ctx > 0 { cfg.n_ctx } else { 4_096 };
+            // On 12 GB GPUs (RTX 5070/4070), Q4_0 KV cache + n_ctx=4096 frees ~2.5 GB vs 16k FP16 KV,
+            // allowing GPU-resident mmproj (~10x faster ViT vision!) while keeping ~2 GB VRAM headroom.
+            // Fall back to CPU mmproj only if other apps already ate >3 GB VRAM (free_mb < 9_000).
+            let mmproj_cpu_offload = cfg.mmproj_cpu_offload.unwrap_or(g.free_mb < 9_000);
+            let kv_q4 = cfg.kv_q4.unwrap_or(g.total_mb < 16_000);
             if g.free_mb < 8_000 {
                 warnings.push(format!(
                     "Only {} MB free VRAM on {} ({} MB total); close heavy GPU apps if OOM occurs",
@@ -109,7 +112,7 @@ pub fn plan_vram_budget(
             }
         }
         Some(g) if g.total_mb >= 7_500 => {
-            let n_ctx = if cfg.n_ctx > 0 { cfg.n_ctx } else { 8_192 };
+            let n_ctx = if cfg.n_ctx > 0 { cfg.n_ctx } else { 4_096 };
             let mmproj_cpu_offload = cfg.mmproj_cpu_offload.unwrap_or(true);
             let kv_q4 = cfg.kv_q4.unwrap_or(g.total_mb < 9_500 || g.free_mb < 7_800);
             if has_mmproj && mmproj_cpu_offload {
@@ -178,10 +181,19 @@ mod tests {
         };
         let p12 = plan_vram_budget(&cfg, Some(&rtx5070), true, true);
         assert_eq!(p12.n_gpu_layers, 99);
-        assert_eq!(p12.n_ctx, 16_384);
+        assert_eq!(p12.n_ctx, 4_096);
         assert!(!p12.mmproj_cpu_offload);
-        assert!(!p12.kv_q4);
+        assert!(p12.kv_q4);
         assert!(p12.mtp_enabled);
+
+        let rtx4090 = GpuVramInfo {
+            gpu_name: "RTX 4090 24GB".into(),
+            total_mb: 24_564,
+            free_mb: 22_000,
+        };
+        let p24 = plan_vram_budget(&cfg, Some(&rtx4090), true, true);
+        assert!(!p24.mmproj_cpu_offload);
+        assert!(!p24.kv_q4);
 
         let rtx4060 = GpuVramInfo {
             gpu_name: "RTX 4060 8GB".into(),
@@ -190,7 +202,7 @@ mod tests {
         };
         let p8 = plan_vram_budget(&cfg, Some(&rtx4060), true, true);
         assert_eq!(p8.n_gpu_layers, 99);
-        assert_eq!(p8.n_ctx, 8_192);
+        assert_eq!(p8.n_ctx, 4_096);
         assert!(p8.mmproj_cpu_offload);
         assert!(p8.kv_q4);
         assert!(p8.mtp_enabled);

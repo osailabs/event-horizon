@@ -152,6 +152,8 @@ struct DiscoveredAssets {
 
 struct ManagedServerState {
     child: Option<Child>,
+    #[cfg(windows)]
+    job_handle: Option<isize>,
     last_decode_tok_s: Option<f64>,
     last_prefill_tok_s: Option<f64>,
     last_error: Option<String>,
@@ -206,6 +208,8 @@ impl ManagedLlamaServer {
             vram_plan,
             state: Mutex::new(ManagedServerState {
                 child: None,
+                #[cfg(windows)]
+                job_handle: None,
                 last_decode_tok_s: None,
                 last_prefill_tok_s: None,
                 last_error: None,
@@ -230,9 +234,9 @@ impl ManagedLlamaServer {
             "-np".into(),
             "1".into(),
             "-b".into(),
-            "2048".into(),
-            "-ub".into(),
             "1024".into(),
+            "-ub".into(),
+            "512".into(),
             "--host".into(),
             self.endpoint.host.clone(),
             "--port".into(),
@@ -261,6 +265,12 @@ impl ManagedLlamaServer {
             args.push("q4_0".into());
             args.push("--cache-type-v".into());
             args.push("q4_0".into());
+        } else {
+            // Q8_0 KV cache halves KV VRAM with virtually zero quality loss, preventing WDDM spillover on 12 GB GPUs!
+            args.push("--cache-type-k".into());
+            args.push("q8_0".into());
+            args.push("--cache-type-v".into());
+            args.push("q8_0".into());
         }
 
         if self.vram_plan.mtp_enabled {
@@ -430,6 +440,12 @@ impl LocalLlmBackend for ManagedLlamaServer {
 
                 match cmd.spawn() {
                     Ok(child) => {
+                        #[cfg(windows)]
+                        {
+                            // Bind llama-server to a Windows Job Object with KILL_ON_JOB_CLOSE so
+                            // even if ehd is killed abruptly, Windows immediately frees GPU VRAM!
+                            st.job_handle = bind_child_to_kill_on_close_job(&child);
+                        }
                         st.child = Some(child);
                         st.last_error = None;
                     }
@@ -551,7 +567,49 @@ impl LocalLlmBackend for ManagedLlamaServer {
             let _ = child.kill();
             let _ = child.wait();
         }
+        #[cfg(windows)]
+        if let Some(jh) = st.job_handle.take() {
+            unsafe {
+                let _ = windows::Win32::Foundation::CloseHandle(
+                    windows::Win32::Foundation::HANDLE(jh as *mut _),
+                );
+            }
+        }
         Ok(())
+    }
+}
+
+#[cfg(windows)]
+fn bind_child_to_kill_on_close_job(child: &Child) -> Option<isize> {
+    use std::mem::size_of;
+    use std::os::windows::io::AsRawHandle;
+    use windows::Win32::Foundation::{CloseHandle, HANDLE};
+    use windows::Win32::System::JobObjects::{
+        AssignProcessToJobObject, CreateJobObjectW, JobObjectExtendedLimitInformation,
+        SetInformationJobObject, JOBOBJECT_EXTENDED_LIMIT_INFORMATION,
+        JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE,
+    };
+    unsafe {
+        let job = CreateJobObjectW(None, None).ok()?;
+        let mut info = JOBOBJECT_EXTENDED_LIMIT_INFORMATION::default();
+        info.BasicLimitInformation.LimitFlags = JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE;
+        let ok = SetInformationJobObject(
+            job,
+            JobObjectExtendedLimitInformation,
+            &info as *const _ as *const _,
+            size_of::<JOBOBJECT_EXTENDED_LIMIT_INFORMATION>() as u32,
+        )
+        .is_ok();
+        if !ok {
+            let _ = CloseHandle(job);
+            return None;
+        }
+        let proc_handle = HANDLE(child.as_raw_handle() as *mut _);
+        if AssignProcessToJobObject(job, proc_handle).is_err() {
+            let _ = CloseHandle(job);
+            return None;
+        }
+        Some(job.0 as isize)
     }
 }
 

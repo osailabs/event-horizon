@@ -77,8 +77,11 @@ impl DaemonClient {
         self.ensure_started()
     }
 
-    /// Cleanly stop our managed `ehd.exe` child (if we spawned it).
+    /// Cleanly stop our managed `ehd.exe` child (if we spawned it), unloading Tier 2 GPU VRAM first.
     pub fn stop_managed(&self) {
+        if self.managed_child.lock().unwrap().is_some() {
+            let _ = self.call(methods::TIER2_UNLOAD, json!({}));
+        }
         if let Some(mut child) = self.managed_child.lock().unwrap().take() {
             let _ = child.kill();
             let _ = child.wait();

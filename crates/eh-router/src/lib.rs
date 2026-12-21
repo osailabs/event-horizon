@@ -285,6 +285,13 @@ pub fn parse_tier0_command(
         );
     }
 
+    // 5c. Explorer folder navigation & app-scoped commands ("in explorer, go to desktop",
+    //     "go to downloads in explorer", "go to desktop" while Explorer is active,
+    //     "in chrome, new tab", "in vs code, save")
+    if let Some((acts, rationale)) = parse_scoped_or_explorer_nav_reflex(&joined, snap, feel) {
+        return finish(acts, None, &rationale);
+    }
+
     // 6. Common keyboard chord / media / window reflexes
     if let Some(keys) = parse_chord_reflex(&joined) {
         return finish(vec![Action::KeyChord { keys }], None, "keyboard shortcut reflex");
@@ -1133,6 +1140,166 @@ fn parse_window_focus_reflex(joined: &str) -> Option<String> {
     }
 }
 
+fn parse_scoped_or_explorer_nav_reflex(
+    joined: &str,
+    snap: Option<&UiSnapshot>,
+    feel: &FeelConfig,
+) -> Option<(Vec<Action>, String)> {
+    // Pattern A: "go to <folder> in explorer" / "open <folder> in file explorer"
+    for suffix in [" in explorer", " in file explorer", " on explorer"] {
+        if let Some(prefix) = joined.strip_suffix(suffix) {
+            if let Some((shell_path, nice)) = parse_explorer_folder_target(prefix.trim()) {
+                return Some((
+                    build_explorer_nav_actions(true, shell_path),
+                    format!("explorer folder nav reflex -> focus explorer + '{nice}'"),
+                ));
+            }
+        }
+    }
+
+    // Pattern B: "in <app> <sub_cmd>" / "on <app> <sub_cmd>"
+    if let Some(rest) = joined
+        .strip_prefix("in ")
+        .or_else(|| joined.strip_prefix("on "))
+    {
+        let rest_clean = rest.strip_prefix("the ").unwrap_or(rest);
+        if let Some((app_key, sub_cmd)) = split_leading_known_app(rest_clean) {
+            let sub = sub_cmd.trim();
+            if !sub.is_empty() {
+                // Explorer folder navigation ("in explorer, go to desktop")
+                if matches!(app_key, "explorer" | "file explorer" | "files") {
+                    if let Some((shell_path, nice)) = parse_explorer_folder_target(sub) {
+                        return Some((
+                            build_explorer_nav_actions(true, shell_path),
+                            format!("explorer folder nav reflex -> focus explorer + '{nice}'"),
+                        ));
+                    }
+                }
+                // General app-scoped Tier 0 reflex ("in chrome, new tab", "in edge, refresh", "in vs code, save")
+                if let Some(sub_dec) = parse_tier0_command(sub, None, feel) {
+                    if sub_dec.special.is_none() && !sub_dec.actions.is_empty() {
+                        let mut acts = Vec::with_capacity(sub_dec.actions.len() + 2);
+                        acts.push(Action::WindowControl {
+                            op: WindowOp::Focus,
+                            target: Some(app_key.to_string()),
+                        });
+                        acts.push(Action::Wait { ms: 120 });
+                        acts.extend(sub_dec.actions);
+                        return Some((
+                            acts,
+                            format!("scoped reflex -> focus '{app_key}' + {}", sub_dec.rationale),
+                        ));
+                    }
+                }
+            }
+        }
+    }
+
+    // Pattern C: Explorer is ALREADY the active foreground window ("go to desktop", "open downloads")
+    if let Some(s) = snap {
+        if s.window.app.eq_ignore_ascii_case("explorer") {
+            if let Some((shell_path, nice)) = parse_explorer_folder_target(joined) {
+                return Some((
+                    build_explorer_nav_actions(false, shell_path),
+                    format!("active explorer folder nav reflex -> '{nice}'"),
+                ));
+            }
+        }
+    }
+
+    None
+}
+
+fn build_explorer_nav_actions(focus_explorer: bool, shell_path: &str) -> Vec<Action> {
+    let mut acts = Vec::with_capacity(7);
+    if focus_explorer {
+        acts.push(Action::WindowControl {
+            op: WindowOp::Focus,
+            target: Some("explorer".into()),
+        });
+        acts.push(Action::Wait { ms: 120 });
+    }
+    acts.push(Action::KeyChord {
+        keys: vec!["alt".into(), "d".into()],
+    });
+    acts.push(Action::Wait { ms: 70 });
+    acts.push(Action::TypeText {
+        text: shell_path.to_string(),
+    });
+    acts.push(Action::Wait { ms: 40 });
+    acts.push(Action::KeyChord {
+        keys: vec!["enter".into()],
+    });
+    acts
+}
+
+fn parse_explorer_folder_target(cmd: &str) -> Option<(&'static str, &'static str)> {
+    let raw = cmd
+        .strip_prefix("go to ")
+        .or_else(|| cmd.strip_prefix("navigate to "))
+        .or_else(|| cmd.strip_prefix("open "))
+        .or_else(|| cmd.strip_prefix("show "))
+        .or_else(|| cmd.strip_prefix("switch to "))?
+        .trim();
+    let clean = raw
+        .strip_prefix("the ")
+        .or_else(|| raw.strip_prefix("my "))
+        .unwrap_or(raw)
+        .trim_end_matches(" folder")
+        .trim();
+    match clean {
+        "desktop" => Some(("shell:Desktop", "Desktop")),
+        "downloads" | "download" => Some(("shell:Downloads", "Downloads")),
+        "documents" | "document" | "docs" => Some(("shell:Personal", "Documents")),
+        "pictures" | "photos" | "images" => Some(("shell:My Pictures", "Pictures")),
+        "videos" | "video" => Some(("shell:My Video", "Videos")),
+        "music" => Some(("shell:My Music", "Music")),
+        "home" | "quick access" => Some(("shell:Home", "Home")),
+        "this pc" | "my computer" | "computer" | "drives" => {
+            Some(("shell:MyComputerFolder", "This PC"))
+        }
+        "recycle bin" | "trash" => Some(("shell:RecycleBinFolder", "Recycle Bin")),
+        "appdata" | "app data" => Some(("%APPDATA%", "AppData")),
+        _ => None,
+    }
+}
+
+fn split_leading_known_app(s: &str) -> Option<(&'static str, &str)> {
+    // Check longest multi-word app names first
+    const KNOWN: &[&str] = &[
+        "visual studio code",
+        "windows terminal",
+        "microsoft edge",
+        "command prompt",
+        "file explorer",
+        "google chrome",
+        "vs code",
+        "explorer",
+        "terminal",
+        "powershell",
+        "notepad",
+        "browser",
+        "chrome",
+        "firefox",
+        "discord",
+        "spotify",
+        "vscode",
+        "edge",
+        "code",
+        "slack",
+        "steam",
+        "cmd",
+    ];
+    for &app in KNOWN {
+        if let Some(rest) = s.strip_prefix(app) {
+            if let Some(tail) = rest.strip_prefix(' ') {
+                return Some((app, tail));
+            }
+        }
+    }
+    None
+}
+
 fn parse_app_launch_reflex(joined: &str) -> Option<String> {
     if let Some(rest) = joined.strip_prefix("launch ") {
         let app = rest.trim();
@@ -1446,5 +1613,31 @@ mod tests {
         // "close tab" must still route to Ctrl+W, NOT WindowControl::Close
         let tab = parse_tier0_command("close tab", Some(&snap), &feel).unwrap();
         assert_eq!(tab.actions[0], Action::KeyChord { keys: vec!["ctrl".into(), "w".into()] });
+
+        // Explorer folder navigation & app-scoped commands ("in explorer, go to desktop", "in chrome, new tab")
+        let exp = parse_tier0_command("in explorer, go to desktop", Some(&snap), &feel).unwrap();
+        assert_eq!(
+            exp.actions[0],
+            Action::WindowControl {
+                op: WindowOp::Focus,
+                target: Some("explorer".into())
+            }
+        );
+        assert_eq!(exp.actions[2], Action::KeyChord { keys: vec!["alt".into(), "d".into()] });
+        assert_eq!(exp.actions[4], Action::TypeText { text: "shell:Desktop".into() });
+        assert_eq!(exp.actions[6], Action::KeyChord { keys: vec!["enter".into()] });
+
+        let exp2 = parse_tier0_command("go to downloads in explorer", Some(&snap), &feel).unwrap();
+        assert_eq!(exp2.actions[4], Action::TypeText { text: "shell:Downloads".into() });
+
+        let scoped = parse_tier0_command("in chrome, new tab", Some(&snap), &feel).unwrap();
+        assert_eq!(
+            scoped.actions[0],
+            Action::WindowControl {
+                op: WindowOp::Focus,
+                target: Some("chrome".into())
+            }
+        );
+        assert_eq!(scoped.actions[2], Action::KeyChord { keys: vec!["ctrl".into(), "t".into()] });
     }
 }

@@ -103,7 +103,7 @@ pub const TIER2_SYSTEM_PROMPT: &str = concat!(
     "Decisions: \"actions\"|\"need_vision\"|\"complete\"|\"ask_user\"|\"escalate\".\n",
     "Action kinds: press(elementId) | set_value(elementId,text,submit) | pointer_click(x,y,button,count) | scroll(dx,dy) | key_chord(keys) | type_text(text) | window_control(op,target?) | wait(ms).\n",
     "Rules:\n",
-    "1. Prefer window_control(op=\"focus\"|\"minimize\"|\"maximize\"|\"restore\"|\"close\", target=\"explorer\"/app) for any window operation, and press/set_value with #N when listed; never invent IDs.\n",
+    "1. If the goal targets an app in OPEN WINDOWS that is NOT active WINDOW, call window_control(op=\"focus\",target=app) ONCE. NEVER call window_control(focus) if that app is ALREADY the active WINDOW. Prefer press/set_value with #N when listed; never invent IDs.\n",
     "2. If NO screenshot is attached and you must see visuals (game board like 2048, canvas, image, video, missing target), return {\"decision\":\"need_vision\",\"confidence\":1.0,\"rationale\":\"need screenshot\",\"actions\":[]}.\n",
     "3. With a screenshot, use pointer_click (0..1000 norm coords in clean mode) or key_chord (e.g. [\"left\"],[\"down\"],[\"right\"],[\"up\"]).\n",
     "4. Emit 1-3 steps (1 smart move/turn for turn-based games like 2048). NEVER repeat any action listed under BLOCKED.\n",
@@ -205,16 +205,28 @@ fn format_user_context_parts(
     prefix.push_str(req.goal.trim());
     prefix.push('\n');
 
-    if !req.constraints.is_empty() {
+    // Separate static user constraints (kept in KV-cached prefix) from dynamic per-turn hints
+    // like `OPEN WINDOWS:` / `[VIS ...]` (placed in tail so KV prefix cache hits ~90% every turn!).
+    let mut static_constraints = Vec::new();
+    let mut dynamic_hints = Vec::new();
+    for c in &req.constraints {
+        if c.starts_with("OPEN WINDOWS:") || c.starts_with("[VIS ") {
+            dynamic_hints.push(c.as_str());
+        } else {
+            static_constraints.push(c.as_str());
+        }
+    }
+
+    if !static_constraints.is_empty() {
         prefix.push_str("CONSTRAINTS:\n");
-        for c in &req.constraints {
+        for c in static_constraints {
             prefix.push_str("- ");
             prefix.push_str(c);
             prefix.push('\n');
         }
     }
 
-    // 2. Compact active window + UI elements (only include pixel bounds in SetOfMark mode;
+    // 2. Compact active window + goal-prioritized UI elements (only include pixel bounds in SetOfMark mode;
     // cap noisy browser chrome to 20 nodes on opaque Clean-vision windows to keep prefill fast!)
     let is_clean_vision = matches!(
         vision.map(|v| v.style),
@@ -237,10 +249,11 @@ fn format_user_context_parts(
             let max_ui = if is_clean_vision && snap.dom_opaque {
                 20
             } else {
-                64
+                80
             };
+            let selected = select_priority_elements(snap, &req.goal, req.utterance.as_deref(), max_ui);
             prefix.push_str("UI:\n");
-            for el in snap.elements.iter().take(max_ui) {
+            for el in selected {
                 let mut flags = Vec::new();
                 if el.focused {
                     flags.push("focused");
@@ -276,8 +289,12 @@ fn format_user_context_parts(
         prefix.push_str("WINDOW: (no DOM)\n");
     }
 
-    // 3. Tiny dynamic tail AFTER the image
+    // 3. Tiny dynamic tail AFTER the image (keeps SYSTEM + GOAL + WINDOW + UI + IMAGE KV-cached!)
     let mut tail = String::with_capacity(512);
+    for hint in dynamic_hints {
+        tail.push_str(hint);
+        tail.push('\n');
+    }
     if let Some(img) = vision {
         if img.style == crate::som::VisionImageStyle::SetOfMark {
             tail.push_str(&format!(
@@ -325,6 +342,90 @@ fn format_user_context_parts(
     (prefix, tail)
 }
 
+/// Select up to `max_ui` elements while guaranteeing that any element whose name matches keywords
+/// from `goal`/`utterance` (e.g. File Explorer's `Desktop` treeitem at #87!) is ALWAYS included.
+fn select_priority_elements<'a>(
+    snap: &'a UiSnapshot,
+    goal: &str,
+    utterance: Option<&str>,
+    max_ui: usize,
+) -> Vec<&'a eh_core::UiElement> {
+    if snap.elements.len() <= max_ui {
+        return snap.elements.iter().collect();
+    }
+    let mut keywords: Vec<String> = Vec::new();
+    for src in [Some(goal), utterance].into_iter().flatten() {
+        for raw in src.split(|c: char| !c.is_ascii_alphanumeric()) {
+            let w = raw.to_ascii_lowercase();
+            if w.len() >= 3
+                && !matches!(
+                    w.as_str(),
+                    "the" | "and" | "for" | "with" | "from" | "into" | "onto" | "click" | "open"
+                        | "press" | "please" | "button" | "window"
+                )
+                && !keywords.contains(&w)
+            {
+                keywords.push(w);
+            }
+        }
+    }
+
+    let mut chosen: Vec<&eh_core::UiElement> = Vec::with_capacity(max_ui);
+    let mut picked_ids: Vec<u32> = Vec::with_capacity(max_ui);
+
+    // 1. Goal-keyword matches first (across ALL 200 DOM nodes!)
+    if !keywords.is_empty() {
+        for el in &snap.elements {
+            if chosen.len() >= max_ui {
+                break;
+            }
+            if el.sensitive {
+                continue;
+            }
+            let lc = el.name.to_ascii_lowercase();
+            if !lc.is_empty() && keywords.iter().any(|kw| lc.contains(kw.as_str())) {
+                chosen.push(el);
+                picked_ids.push(el.id);
+            }
+        }
+    }
+
+    // 2. Focused element(s) next
+    for el in &snap.elements {
+        if chosen.len() >= max_ui {
+            break;
+        }
+        if el.focused && !picked_ids.contains(&el.id) {
+            chosen.push(el);
+            picked_ids.push(el.id);
+        }
+    }
+
+    // 3. Fill remaining budget in natural DOM order (prioritizing named controls)
+    for el in &snap.elements {
+        if chosen.len() >= max_ui {
+            break;
+        }
+        if !el.name.trim().is_empty() && !picked_ids.contains(&el.id) {
+            chosen.push(el);
+            picked_ids.push(el.id);
+        }
+    }
+    for el in &snap.elements {
+        if chosen.len() >= max_ui {
+            break;
+        }
+        if !picked_ids.contains(&el.id) {
+            chosen.push(el);
+            picked_ids.push(el.id);
+        }
+    }
+
+    // Sort by original `#id` so DOM numbering stays stable across turns for GPU KV cache reuse!
+    chosen.sort_by_key(|e| e.id);
+    chosen
+}
+
 #[derive(Debug, Deserialize)]
 #[serde(rename_all = "camelCase")]
 struct RawTier2Output {
@@ -353,23 +454,23 @@ fn default_conf() -> f32 {
 #[serde(rename_all = "camelCase")]
 struct RawTier2Action {
     kind: String,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "de_opt_u32")]
     element_id: Option<u32>,
     #[serde(default)]
     text: Option<String>,
     #[serde(default)]
     submit: Option<bool>,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "de_opt_i32")]
     x: Option<i32>,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "de_opt_i32")]
     y: Option<i32>,
     #[serde(default)]
     button: Option<String>,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "de_opt_u8")]
     count: Option<u8>,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "de_opt_i32")]
     dx: Option<i32>,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "de_opt_i32")]
     dy: Option<i32>,
     #[serde(default)]
     keys: Option<Vec<String>>,
@@ -379,8 +480,73 @@ struct RawTier2Action {
     op: Option<String>,
     #[serde(default)]
     target: Option<String>,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "de_opt_u32")]
     ms: Option<u32>,
+}
+
+fn de_opt_u32<'de, D>(de: D) -> Result<Option<u32>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    let opt = Option::<Value>::deserialize(de)?;
+    let Some(val) = opt else {
+        return Ok(None);
+    };
+    match val {
+        Value::Null => Ok(None),
+        Value::Number(n) => {
+            if let Some(u) = n.as_u64() {
+                Ok(Some(u as u32))
+            } else if let Some(f) = n.as_f64() {
+                Ok(Some(f.round().max(0.0) as u32))
+            } else {
+                Err(serde::de::Error::custom("expected integer"))
+            }
+        }
+        Value::String(s) => {
+            let clean = s.trim().trim_start_matches('#');
+            clean
+                .parse::<u32>()
+                .map(Some)
+                .map_err(|_| serde::de::Error::custom(format!("expected u32 or '#N', got '{s}'")))
+        }
+        other => Err(serde::de::Error::custom(format!("expected u32, got {other}"))),
+    }
+}
+
+fn de_opt_i32<'de, D>(de: D) -> Result<Option<i32>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    let opt = Option::<Value>::deserialize(de)?;
+    let Some(val) = opt else {
+        return Ok(None);
+    };
+    match val {
+        Value::Null => Ok(None),
+        Value::Number(n) => {
+            if let Some(i) = n.as_i64() {
+                Ok(Some(i as i32))
+            } else if let Some(f) = n.as_f64() {
+                Ok(Some(f.round() as i32))
+            } else {
+                Err(serde::de::Error::custom("expected integer"))
+            }
+        }
+        Value::String(s) => s
+            .trim()
+            .parse::<f64>()
+            .map(|f| Some(f.round() as i32))
+            .map_err(|_| serde::de::Error::custom(format!("expected i32, got '{s}'"))),
+        other => Err(serde::de::Error::custom(format!("expected i32, got {other}"))),
+    }
+}
+
+fn de_opt_u8<'de, D>(de: D) -> Result<Option<u8>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    Ok(de_opt_u32(de)?.map(|v| v.min(255) as u8))
 }
 
 #[derive(Debug, Clone)]
