@@ -10,12 +10,15 @@
 //!    (with cached schema hash so `cactus_init` only runs when the DOM changes).
 //! 4. **Clean Escalation:** Declines ambiguous/multi-step intents with `Action::Escalate { target_tier: 2 }`.
 
+pub mod profiles;
+
 use std::collections::HashSet;
 use std::path::Path;
 use std::time::Instant;
 
 use eh_cactus::{CactusEngine, CactusError};
-use eh_core::{Action, FeelConfig, MouseButton, ScrollUnit, UiSnapshot, VoiceConfig, WindowOp};
+use eh_core::{Action, FeelConfig, MouseButton, ScrollUnit, UiSnapshot, VoiceConfig, WindowInfo, WindowOp};
+use profiles::ProfileRegistry;
 
 #[derive(Debug, Clone, PartialEq)]
 pub enum SpecialCommand {
@@ -24,6 +27,8 @@ pub enum SpecialCommand {
     CancelPending,
     /// Click at the current OS mouse cursor coordinates ("click", "double click", "right click").
     ClickHere { button: MouseButton, count: u8 },
+    /// Drag smoothly starting from the current OS mouse cursor coordinates by `(dx, dy)` pixels.
+    DragRel { dx: i32, dy: i32, button: MouseButton, duration_ms: u32 },
 }
 
 #[derive(Debug, Clone)]
@@ -93,6 +98,19 @@ pub fn parse_tier0_command(
     snap: Option<&UiSnapshot>,
     feel: &FeelConfig,
 ) -> Option<RouteDecision> {
+    parse_tier0_with_context(raw_text, snap, snap.map(|s| &s.window), None, feel)
+}
+
+/// Ultra-fast Tier 0 check requiring ONLY `active_window` (`< 0.05 ms`, ZERO UIA tree walk!).
+/// Checks active app-specific voice driving profiles (DaVinci Resolve, Premiere Pro, League of Legends,
+/// Microsoft Paint, custom `profiles/*.toml`) plus universal controls & native app launching.
+pub fn parse_tier0_with_context(
+    raw_text: &str,
+    snap: Option<&UiSnapshot>,
+    active_window: Option<&WindowInfo>,
+    profiles: Option<&ProfileRegistry>,
+    feel: &FeelConfig,
+) -> Option<RouteDecision> {
     let t0 = Instant::now();
     let trimmed = raw_text.trim();
     if trimmed.is_empty() {
@@ -159,12 +177,53 @@ pub fn parse_tier0_command(
         );
     }
 
-    // 1b. Direct click at current cursor ("click", "double click", "right click", "middle click")
+    // 1a. Active App Voice Driving Profile (DaVinci Resolve, Premiere Pro, League of Legends, Paint, custom TOML!)
+    if let (Some(reg), Some(win)) = (profiles, active_window) {
+        if let Some(pm) = reg.match_command(&joined, win) {
+            return Some(RouteDecision {
+                transcript: trimmed.to_string(),
+                tier: 0,
+                engine: format!("profile_t0:{}", pm.profile_name),
+                confidence: 0.99,
+                route_ms: round2(t0.elapsed().as_secs_f64() * 1000.0),
+                actions: pm.actions,
+                special: pm.special,
+                escalated: false,
+                rationale: pm.rationale,
+            });
+        }
+    }
+
+    // 1b. Direct click & relative drag at current cursor ("click", "double click", "right click", "drag right 200")
     if let Some((button, count, label)) = parse_click_here_reflex(&joined) {
         return finish(
             vec![],
             Some(SpecialCommand::ClickHere { button, count }),
             label,
+        );
+    }
+    if let Some((dx, dy, button, dur_ms)) = parse_drag_rel_reflex(words) {
+        return finish(
+            vec![],
+            Some(SpecialCommand::DragRel {
+                dx,
+                dy,
+                button,
+                duration_ms: dur_ms,
+            }),
+            &format!("relative cursor drag reflex ({dx}, {dy})"),
+        );
+    }
+
+    // 1c. Explicit key holds ("hold space", "hold tab", "hold w")
+    if let Some((keys, hold_ms)) = parse_key_hold_reflex(words) {
+        return finish(
+            vec![Action::KeyHold {
+                keys: keys.clone(),
+                hold_ms,
+            }],
+            None,
+            &format!("key hold reflex -> [{}] ({hold_ms}ms)", keys.join("+")),
         );
     }
 
@@ -256,6 +315,7 @@ pub fn parse_tier0_command(
                 dy,
                 unit: ScrollUnit::Line,
                 at: None,
+                modifiers: vec![],
             }],
             None,
             "directional scroll reflex",
@@ -288,7 +348,9 @@ pub fn parse_tier0_command(
     // 5c. Explorer folder navigation & app-scoped commands ("in explorer, go to desktop",
     //     "go to downloads in explorer", "go to desktop" while Explorer is active,
     //     "in chrome, new tab", "in vs code, save")
-    if let Some((acts, rationale)) = parse_scoped_or_explorer_nav_reflex(&joined, snap, feel) {
+    if let Some((acts, rationale)) =
+        parse_scoped_or_explorer_nav_reflex(&joined, active_window, feel)
+    {
         return finish(acts, None, &rationale);
     }
 
@@ -338,34 +400,27 @@ pub fn parse_tier0_command(
         );
     }
 
-    // 8. Fast desktop app launcher ("open chrome", "open notepad", "launch calculator")
+    // 8. Native OS installed-app launcher ("open microsoft paint", "open davinci resolve",
+    //    "open premiere pro", "open league of legends", "launch notepad", "open chrome")
     //    Runs AFTER DOM lookup so "open settings" inside an app still clicks its own Settings button first.
     if let Some(app_query) = parse_app_launch_reflex(&joined) {
         return finish(
-            vec![
-                Action::KeyChord {
-                    keys: vec!["win".into()],
-                },
-                Action::Wait { ms: 240 },
-                Action::TypeText {
-                    text: app_query.clone(),
-                },
-                Action::Wait { ms: 280 },
-                Action::KeyChord {
-                    keys: vec!["enter".into()],
-                },
-            ],
+            vec![Action::LaunchApp {
+                query: app_query.clone(),
+            }],
             None,
-            &format!("desktop app launch reflex -> '{app_query}'"),
+            &format!("native OS app launch reflex -> '{app_query}'"),
         );
     }
 
     None
 }
 
-/// Stateful local voice-to-intent router owning the optional Cactus 4 (`Whistle` + `Needle 3`) engine.
+/// Stateful local voice-to-intent router owning the optional Cactus 4 (`Whistle` + `Needle 3`) engine
+/// and the active-app Voice Driving Profile registry.
 pub struct VoiceRouter {
     cactus: Option<CactusEngine>,
+    profiles: ProfileRegistry,
     init_error: Option<String>,
     language: Option<String>,
     last_bias_terms: Vec<String>,
@@ -379,6 +434,7 @@ impl VoiceRouter {
     pub fn new_tier0_only() -> Self {
         Self {
             cactus: None,
+            profiles: ProfileRegistry::default(),
             init_error: Some("tier0-only mode".into()),
             language: Some("en".into()),
             last_bias_terms: extract_bias_keywords(None, 64),
@@ -395,10 +451,12 @@ impl VoiceRouter {
         } else {
             Some(cfg.language.trim().to_string())
         };
+        let profiles = ProfileRegistry::default();
 
         match CactusEngine::load_from_dir(dir, cfg.threads) {
             Ok(engine) => Self {
                 cactus: Some(engine),
+                profiles,
                 init_error: None,
                 language: lang,
                 last_bias_terms: extract_bias_keywords(None, cfg.dynamic_bias_max_terms),
@@ -414,6 +472,7 @@ impl VoiceRouter {
                 );
                 Self {
                     cactus: None,
+                    profiles,
                     init_error: Some(e.to_string()),
                     language: lang,
                     last_bias_terms: extract_bias_keywords(None, cfg.dynamic_bias_max_terms),
@@ -423,6 +482,72 @@ impl VoiceRouter {
                 }
             }
         }
+    }
+
+    /// Ultra-fast Tier 0 + App Profile check using ONLY `active_window` (ZERO UIA tree walk!).
+    pub fn try_fast_no_dom(
+        &mut self,
+        text: &str,
+        active_window: Option<&WindowInfo>,
+        feel: &FeelConfig,
+    ) -> Option<RouteDecision> {
+        let dec = parse_tier0_with_context(text, None, active_window, Some(&self.profiles), feel)?;
+        // Never bypass DOM refresh for element-ID actions (`click number 1`) or ambiguous UI words
+        // like bare "open settings" / "open explorer" that might match a visible button inside the app.
+        if matches!(
+            dec.actions.first(),
+            Some(Action::Press { .. } | Action::SetValue { .. })
+        ) {
+            return None;
+        }
+        if let Some(Action::LaunchApp { query }) = dec.actions.first() {
+            if query.eq_ignore_ascii_case("settings")
+                || (query.eq_ignore_ascii_case("file explorer")
+                    && text.trim().eq_ignore_ascii_case("open explorer"))
+            {
+                return None;
+            }
+        }
+        self.record_last(&dec);
+        Some(dec)
+    }
+
+    pub fn profiles(&self) -> &ProfileRegistry {
+        &self.profiles
+    }
+
+    /// Fast audio transcription + Tier 0A speech-embedding check (used by Controller's lazy-DOM voice path).
+    pub fn match_speech_embedding(
+        &mut self,
+        pcm_16k: &[f32],
+        active_window: Option<&WindowInfo>,
+        feel: &FeelConfig,
+    ) -> Option<RouteDecision> {
+        if pcm_16k.len() > 16_000 * 16 / 10 {
+            return None;
+        }
+        let t0 = Instant::now();
+        let m = self
+            .cactus
+            .as_ref()?
+            .match_speech_reflex(pcm_16k, feel.t0_embed_threshold)
+            .ok()??;
+        let mut dec = parse_tier0_with_context(
+            &m.command,
+            None,
+            active_window,
+            Some(&self.profiles),
+            feel,
+        )?;
+        dec.engine = "whistle_embed_t0".into();
+        dec.confidence = m.similarity;
+        dec.route_ms = round2(t0.elapsed().as_secs_f64() * 1000.0);
+        dec.rationale = format!(
+            "Whistle 80ms speech-embedding reflex '{}' (cos={:.3})",
+            m.command, m.similarity
+        );
+        self.record_last(&dec);
+        Some(dec)
     }
 
     pub fn cactus_available(&self) -> bool {
@@ -538,7 +663,13 @@ impl VoiceRouter {
         if pcm_16k.len() <= 16_000 * 16 / 10 {
             if let Some(ref engine) = self.cactus {
                 if let Ok(Some(m)) = engine.match_speech_reflex(pcm_16k, feel.t0_embed_threshold) {
-                    if let Some(mut dec) = parse_tier0_command(&m.command, snap, feel) {
+                    if let Some(mut dec) = parse_tier0_with_context(
+                        &m.command,
+                        snap,
+                        snap.map(|s| &s.window),
+                        Some(&self.profiles),
+                        feel,
+                    ) {
                         dec.engine = "whistle_embed_t0".into();
                         dec.confidence = m.similarity;
                         dec.route_ms = round2(t_total.elapsed().as_secs_f64() * 1000.0);
@@ -587,15 +718,21 @@ impl VoiceRouter {
         Ok(dec)
     }
 
-    /// Route a text utterance through Tier 0 reflexes first, falling back to Tier 1 Needle 3.
+    /// Route a text utterance through Tier 0 reflexes + active-app profiles first, falling back to Tier 1 Needle 3.
     pub fn route_text(
         &mut self,
         text: &str,
         snap: Option<&UiSnapshot>,
         feel: &FeelConfig,
     ) -> RouteDecision {
-        // 1. Sub-millisecond Tier 0 deterministic reflexes
-        if let Some(dec) = parse_tier0_command(text, snap, feel) {
+        // 1. Sub-millisecond Tier 0 deterministic reflexes + active-app voice profiles
+        if let Some(dec) = parse_tier0_with_context(
+            text,
+            snap,
+            snap.map(|s| &s.window),
+            Some(&self.profiles),
+            feel,
+        ) {
             self.record_last(&dec);
             return dec;
         }
@@ -795,6 +932,96 @@ fn parse_click_here_reflex(joined: &str) -> Option<(MouseButton, u8, &'static st
         }
         _ => None,
     }
+}
+
+fn parse_drag_rel_reflex(words: &[&str]) -> Option<(i32, i32, MouseButton, u32)> {
+    let (button, dir, tail) = match words {
+        ["right", "drag", d, rest @ ..] => (MouseButton::Right, *d, rest),
+        ["middle", "drag", d, rest @ ..] => (MouseButton::Middle, *d, rest),
+        ["drag", d, rest @ ..] => (MouseButton::Left, *d, rest),
+        _ => return None,
+    };
+
+    let dist: i32 = match tail {
+        [] => 180,
+        ["a", "little"] | ["a", "bit"] | ["slightly"] | ["short"] => 80,
+        ["a", "lot"] | ["far"] | ["long"] | ["wide"] => 360,
+        [n] | [n, "px"] | [n, "pixels"] | [n, "pixel"] => {
+            let v = parse_small_number(n)? as i32;
+            if v >= 15 {
+                v.clamp(15, 1600)
+            } else {
+                (v * 120).clamp(60, 1600)
+            }
+        }
+        _ => return None,
+    };
+
+    let dur_ms = ((dist.unsigned_abs() * 7) / 10).clamp(160, 480);
+    match dir {
+        "left" => Some((-dist, 0, button, dur_ms)),
+        "right" => Some((dist, 0, button, dur_ms)),
+        "up" => Some((0, -dist, button, dur_ms)),
+        "down" => Some((0, dist, button, dur_ms)),
+        _ => None,
+    }
+}
+
+fn parse_key_hold_reflex(words: &[&str]) -> Option<(Vec<String>, u32)> {
+    let (raw_key, tail) = match words {
+        ["hold", "on", ..] => return None,
+        ["hold", "down", k, rest @ ..] => (*k, rest),
+        ["hold", k, rest @ ..] => (*k, rest),
+        _ => return None,
+    };
+
+    let norm_key = match raw_key {
+        "space" | "spacebar" => "space",
+        "tab" => "tab",
+        "shift" => "shift",
+        "ctrl" | "control" => "ctrl",
+        "alt" => "alt",
+        "enter" | "return" => "enter",
+        "escape" | "esc" => "escape",
+        "left" => "left",
+        "right" => "right",
+        "up" => "up",
+        "down" => "down",
+        k if k.len() == 1 && k.bytes().all(|b| b.is_ascii_alphanumeric()) => k,
+        k if matches!(
+            k,
+            "f1" | "f2"
+                | "f3"
+                | "f4"
+                | "f5"
+                | "f6"
+                | "f7"
+                | "f8"
+                | "f9"
+                | "f10"
+                | "f11"
+                | "f12"
+        ) =>
+        {
+            k
+        }
+        _ => return None,
+    };
+
+    let hold_ms: u32 = match tail {
+        [] => 700,
+        ["briefly"] | ["short"] => 350,
+        ["long"] => 1500,
+        ["for", n, "seconds"] | ["for", n, "second"] | [n, "seconds"] | [n, "second"] => {
+            (parse_small_number(n)? * 1000).clamp(150, 5000)
+        }
+        ["for", n, "ms"] | [n, "ms"] | ["for", n, "milliseconds"] => {
+            parse_small_number(n)?.clamp(80, 5000)
+        }
+        _ => return None,
+    };
+
+    Some((vec![norm_key.to_string()], hold_ms))
 }
 
 fn parse_scroll_reflex(words: &[&str], default_lines: i32) -> Option<(i32, i32)> {
@@ -1142,7 +1369,7 @@ fn parse_window_focus_reflex(joined: &str) -> Option<String> {
 
 fn parse_scoped_or_explorer_nav_reflex(
     joined: &str,
-    snap: Option<&UiSnapshot>,
+    active_window: Option<&WindowInfo>,
     feel: &FeelConfig,
 ) -> Option<(Vec<Action>, String)> {
     // Pattern A: "go to <folder> in explorer" / "open <folder> in file explorer"
@@ -1196,8 +1423,8 @@ fn parse_scoped_or_explorer_nav_reflex(
     }
 
     // Pattern C: Explorer is ALREADY the active foreground window ("go to desktop", "open downloads")
-    if let Some(s) = snap {
-        if s.window.app.eq_ignore_ascii_case("explorer") {
+    if let Some(win) = active_window {
+        if win.app.eq_ignore_ascii_case("explorer") {
             if let Some((shell_path, nice)) = parse_explorer_folder_target(joined) {
                 return Some((
                     build_explorer_nav_actions(false, shell_path),
@@ -1267,16 +1494,25 @@ fn parse_explorer_folder_target(cmd: &str) -> Option<(&'static str, &'static str
 fn split_leading_known_app(s: &str) -> Option<(&'static str, &str)> {
     // Check longest multi-word app names first
     const KNOWN: &[&str] = &[
+        "adobe premiere pro",
         "visual studio code",
+        "league of legends",
         "windows terminal",
+        "davinci resolve",
+        "microsoft paint",
         "microsoft edge",
         "command prompt",
         "file explorer",
         "google chrome",
+        "premiere pro",
         "vs code",
+        "photoshop",
+        "premiere",
         "explorer",
         "terminal",
         "powershell",
+        "resolve",
+        "blender",
         "notepad",
         "browser",
         "chrome",
@@ -1284,6 +1520,7 @@ fn split_leading_known_app(s: &str) -> Option<(&'static str, &str)> {
         "discord",
         "spotify",
         "vscode",
+        "paint",
         "edge",
         "code",
         "slack",
@@ -1301,17 +1538,42 @@ fn split_leading_known_app(s: &str) -> Option<(&'static str, &str)> {
 }
 
 fn parse_app_launch_reflex(joined: &str) -> Option<String> {
-    if let Some(rest) = joined.strip_prefix("launch ") {
-        let app = rest.trim();
+    if let Some(rest) = joined
+        .strip_prefix("launch ")
+        .or_else(|| joined.strip_prefix("start app "))
+        .or_else(|| joined.strip_prefix("open app "))
+    {
+        let app = rest
+            .trim()
+            .strip_prefix("the ")
+            .unwrap_or(rest.trim())
+            .trim_end_matches(" application")
+            .trim_end_matches(" app")
+            .trim();
         let wc = app.split_whitespace().count();
-        if !app.is_empty() && wc <= 3 {
+        if !app.is_empty() && wc <= 4 {
             return Some(canonical_app_name(app).unwrap_or(app).to_string());
         }
     }
-    if let Some(rest) = joined.strip_prefix("open ") {
-        let app = rest.trim().strip_prefix("the ").unwrap_or(rest.trim());
+    if let Some(rest) = joined
+        .strip_prefix("open ")
+        .or_else(|| joined.strip_prefix("start "))
+    {
+        let trimmed = rest.trim().strip_prefix("the ").unwrap_or(rest.trim());
+        let explicit_app_suffix =
+            trimmed.ends_with(" app") || trimmed.ends_with(" application");
+        let app = trimmed
+            .trim_end_matches(" application")
+            .trim_end_matches(" app")
+            .trim();
         if let Some(canon) = canonical_app_name(app) {
             return Some(canon.to_string());
+        }
+        if explicit_app_suffix {
+            let wc = app.split_whitespace().count();
+            if !app.is_empty() && wc <= 4 {
+                return Some(app.to_string());
+            }
         }
     }
     None
@@ -1327,21 +1589,46 @@ fn canonical_app_name(name: &str) -> Option<&'static str> {
         "terminal" | "windows terminal" => Some("Terminal"),
         "powershell" => Some("PowerShell"),
         "cmd" | "command prompt" => Some("Command Prompt"),
-        "file explorer" | "files" => Some("File Explorer"),
+        "explorer" | "file explorer" | "files" => Some("File Explorer"),
         "vs code" | "vscode" | "visual studio code" => Some("Visual Studio Code"),
+        "t3 code" | "t3" => Some("T3 Code"),
         "spotify" => Some("Spotify"),
         "discord" => Some("Discord"),
         "slack" => Some("Slack"),
         "steam" => Some("Steam"),
-        "paint" => Some("Paint"),
+        "paint" | "ms paint" | "mspaint" | "microsoft paint" => Some("Paint"),
         "snipping tool" => Some("Snipping Tool"),
         "windows settings" | "system settings" | "settings" => Some("Settings"),
         "word" | "microsoft word" => Some("Word"),
         "excel" | "microsoft excel" => Some("Excel"),
-        "powerpoint" => Some("PowerPoint"),
-        "outlook" => Some("Outlook"),
+        "powerpoint" | "microsoft powerpoint" => Some("PowerPoint"),
+        "outlook" | "microsoft outlook" => Some("Outlook"),
         "obs" | "obs studio" => Some("OBS Studio"),
+        "davinci" | "resolve" | "davinci resolve" => Some("DaVinci Resolve"),
+        "premiere" | "premiere pro" | "adobe premiere" | "adobe premiere pro" => {
+            Some("Adobe Premiere Pro")
+        }
+        "after effects" | "adobe after effects" => Some("Adobe After Effects"),
+        "photoshop" | "adobe photoshop" => Some("Adobe Photoshop"),
+        "illustrator" | "adobe illustrator" => Some("Adobe Illustrator"),
+        "lightroom" | "adobe lightroom" => Some("Adobe Lightroom"),
+        "audition" | "adobe audition" => Some("Adobe Audition"),
+        "league" | "league of legends" | "lol" => Some("League of Legends"),
+        "valorant" => Some("VALORANT"),
+        "minecraft" => Some("Minecraft"),
         "blender" => Some("Blender"),
+        "figma" => Some("Figma"),
+        "gimp" => Some("GIMP"),
+        "krita" => Some("Krita"),
+        "audacity" => Some("Audacity"),
+        "fl studio" => Some("FL Studio"),
+        "ableton" | "ableton live" => Some("Ableton Live"),
+        "kicad" => Some("KiCad"),
+        "libreoffice" => Some("LibreOffice"),
+        "notion" => Some("Notion"),
+        "obsidian" => Some("Obsidian"),
+        "zoom" => Some("Zoom"),
+        "teams" | "microsoft teams" => Some("Microsoft Teams"),
         "vlc" => Some("VLC"),
         _ => None,
     }
@@ -1459,7 +1746,8 @@ mod tests {
                 dx: 0,
                 dy: 5,
                 unit: ScrollUnit::Line,
-                at: None
+                at: None,
+                modifiers: vec![],
             }
         );
 
@@ -1505,7 +1793,8 @@ mod tests {
                 dx: 0,
                 dy: 4,
                 unit: ScrollUnit::Line,
-                at: None
+                at: None,
+                modifiers: vec![],
             }
         );
 
@@ -1557,11 +1846,41 @@ mod tests {
         assert_eq!(t2.actions[0], Action::TypeText { text: "hello world".into() });
         assert_eq!(t2.actions[2], Action::KeyChord { keys: vec!["enter".into()] });
 
-        // Desktop app launch fallback when target is not in current DOM
+        // Native OS app launch fallback when target is not in current DOM
         let app = parse_tier0_command("open notepad", Some(&snap), &feel).unwrap();
-        assert_eq!(app.actions[0], Action::KeyChord { keys: vec!["win".into()] });
-        assert_eq!(app.actions[2], Action::TypeText { text: "Notepad".into() });
-        assert_eq!(app.actions[4], Action::KeyChord { keys: vec!["enter".into()] });
+        assert_eq!(app.actions[0], Action::LaunchApp { query: "Notepad".into() });
+
+        let paint = parse_tier0_command("open microsoft paint", Some(&snap), &feel).unwrap();
+        assert_eq!(paint.actions[0], Action::LaunchApp { query: "Paint".into() });
+
+        let resolve = parse_tier0_command("open davinci resolve", Some(&snap), &feel).unwrap();
+        assert_eq!(resolve.actions[0], Action::LaunchApp { query: "DaVinci Resolve".into() });
+
+        let prem = parse_tier0_command("open premiere pro", Some(&snap), &feel).unwrap();
+        assert_eq!(prem.actions[0], Action::LaunchApp { query: "Adobe Premiere Pro".into() });
+
+        let lol = parse_tier0_command("open league of legends", Some(&snap), &feel).unwrap();
+        assert_eq!(lol.actions[0], Action::LaunchApp { query: "League of Legends".into() });
+
+        // Relative drag & key hold motor primitives
+        let drag = parse_tier0_command("drag right 200", Some(&snap), &feel).unwrap();
+        assert!(matches!(
+            drag.special,
+            Some(SpecialCommand::DragRel {
+                dx: 200,
+                dy: 0,
+                button: MouseButton::Left,
+                ..
+            })
+        ));
+        let hold = parse_tier0_command("hold space for 2 seconds", Some(&snap), &feel).unwrap();
+        assert_eq!(
+            hold.actions[0],
+            Action::KeyHold {
+                keys: vec!["space".into()],
+                hold_ms: 2000
+            }
+        );
 
         // Basic media & zoom controls
         let z = parse_tier0_command("zoom in", Some(&snap), &feel).unwrap();

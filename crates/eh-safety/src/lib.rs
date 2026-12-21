@@ -35,11 +35,16 @@ pub fn classify_risk(
     match action {
         Action::Wait { .. }
         | Action::FocusWindow { .. }
+        | Action::PointerMove { .. }
         | Action::PointerMoveRel { .. }
         | Action::Scroll { .. }
         | Action::Escalate { .. }
         | Action::AskUser { .. }
         | Action::Complete { .. } => RiskClass::ReadOnly,
+
+        Action::PointerDrag { .. } | Action::KeyHold { .. } | Action::LaunchApp { .. } => {
+            RiskClass::Reversible
+        }
 
         Action::WindowControl { op, .. } => match op {
             eh_core::WindowOp::Focus => RiskClass::ReadOnly,

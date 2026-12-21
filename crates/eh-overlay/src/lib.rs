@@ -492,6 +492,31 @@ fn clean_cursor_action_tag(raw: &str) -> String {
     {
         return trimmed.replace('\'', "").chars().take(22).collect();
     }
+    if lc.starts_with("launch_app") {
+        if let Some(start) = trimmed.find('\'') {
+            if let Some(end_rel) = trimmed[start + 1..].find('\'') {
+                let inner = trimmed[start + 1..start + 1 + end_rel].trim();
+                if !inner.is_empty() {
+                    return format!("Open {inner}").chars().take(22).collect();
+                }
+            }
+        }
+        return "Launch".into();
+    }
+    if lc.starts_with("pointer_drag") {
+        return "Drag".into();
+    }
+    if lc.starts_with("key_hold") {
+        if let Some(s) = trimmed.find('[') {
+            if let Some(e) = trimmed[s + 1..].find(']') {
+                return format!("Hold {}", &trimmed[s + 1..s + 1 + e])
+                    .chars()
+                    .take(20)
+                    .collect();
+            }
+        }
+        return "Hold".into();
+    }
     // If summary has single-quoted element name like `press #17 (button 'Settings') at ...`, pull `'Settings'`!
     if let Some(start) = trimmed.find('\'') {
         if let Some(end_rel) = trimmed[start + 1..].find('\'') {

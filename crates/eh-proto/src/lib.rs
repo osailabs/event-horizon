@@ -94,6 +94,40 @@ pub fn validate_action(action: &Action) -> Result<(), ProtoError> {
                 ));
             }
         }
+        Action::KeyHold { keys, hold_ms } => {
+            if keys.is_empty() || keys.len() > 6 {
+                return Err(ProtoError::InvalidAction(
+                    "key_hold must contain 1..=6 keys".into(),
+                ));
+            }
+            if *hold_ms == 0 || *hold_ms > 10_000 {
+                return Err(ProtoError::InvalidAction(
+                    "key_hold holdMs must be 1..=10000 ms".into(),
+                ));
+            }
+        }
+        Action::PointerDrag { duration_ms, .. } => {
+            if *duration_ms > 10_000 {
+                return Err(ProtoError::InvalidAction(
+                    "pointer_drag durationMs cannot exceed 10000 ms".into(),
+                ));
+            }
+        }
+        Action::Scroll { modifiers, .. } => {
+            if modifiers.len() > 4 {
+                return Err(ProtoError::InvalidAction(
+                    "scroll modifiers cannot exceed 4 keys".into(),
+                ));
+            }
+        }
+        Action::LaunchApp { query } => {
+            let q = query.trim();
+            if q.is_empty() || q.len() > 128 {
+                return Err(ProtoError::InvalidAction(
+                    "launch_app query must be 1..=128 chars".into(),
+                ));
+            }
+        }
         Action::Wait { ms } => {
             if *ms > 30_000 {
                 return Err(ProtoError::InvalidAction(

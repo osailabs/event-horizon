@@ -1,5 +1,6 @@
 //! Native Windows `OsBackend` combining UIA COM, BitBlt tiled capture, and `SendInput`.
 
+pub mod apps;
 pub mod capture;
 pub mod input;
 pub mod uia;
@@ -14,6 +15,7 @@ use crate::{
 pub struct WindowsBackend {
     uia: uia::UiaState,
     capture: capture::CaptureState,
+    apps: apps::AppLauncher,
 }
 
 // SAFETY: `WindowsBackend` initializes COM in MTA (`COINIT_MULTITHREADED`) and is owned
@@ -25,6 +27,7 @@ impl WindowsBackend {
         Ok(Self {
             uia: uia::UiaState::new()?,
             capture: capture::CaptureState::new(),
+            apps: apps::AppLauncher::new(),
         })
     }
 }
@@ -101,8 +104,23 @@ impl OsBackend for WindowsBackend {
                 button,
                 count,
             } => input::pointer_click(x, y, button, count),
+            LowLevelEvent::PointerMove { x, y } => input::pointer_move_abs(x, y),
             LowLevelEvent::PointerMoveRel { dx, dy } => input::pointer_move_rel(dx, dy),
-            LowLevelEvent::Scroll { dx, dy, unit, at } => {
+            LowLevelEvent::PointerDrag {
+                from_x,
+                from_y,
+                to_x,
+                to_y,
+                button,
+                duration_ms,
+            } => input::pointer_drag(from_x, from_y, to_x, to_y, button, duration_ms),
+            LowLevelEvent::Scroll {
+                dx,
+                dy,
+                unit,
+                at,
+                modifiers,
+            } => {
                 self.uia.ensure_target_focused();
                 // If no explicit scroll point was supplied and the physical cursor is outside the
                 // active window (e.g. parked on taskbar or another monitor), scroll at window center!
@@ -126,11 +144,15 @@ impl OsBackend for WindowsBackend {
                         Some(win.bounds.center())
                     }
                 });
-                input::scroll(dx, dy, unit, effective_at)
+                input::scroll(dx, dy, unit, effective_at, &modifiers)
             }
             LowLevelEvent::KeyChord { keys } => {
                 self.uia.ensure_target_focused();
                 input::key_chord(&keys)
+            }
+            LowLevelEvent::KeyHold { keys, hold_ms } => {
+                self.uia.ensure_target_focused();
+                input::key_hold(&keys, hold_ms)
             }
             LowLevelEvent::TypeText { text } => {
                 self.uia.ensure_target_focused();
@@ -139,6 +161,10 @@ impl OsBackend for WindowsBackend {
             LowLevelEvent::FocusWindow { window_id } => self.uia.focus_window(&window_id),
             LowLevelEvent::WindowControl { op, target } => {
                 self.uia.window_control(op, target.as_deref())
+            }
+            LowLevelEvent::LaunchApp { query } => {
+                let _ = self.apps.launch(&query)?;
+                Ok(())
             }
         }
     }

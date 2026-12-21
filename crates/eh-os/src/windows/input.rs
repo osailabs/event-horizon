@@ -175,21 +175,108 @@ pub fn pointer_click(x: i32, y: i32, button: MouseButton, count: u8) -> Result<(
     Ok(())
 }
 
+pub fn pointer_move_abs(x: i32, y: i32) -> Result<(), OsError> {
+    let (nx, ny) = abs_coords(x, y);
+    send_inputs(&[mouse_input(
+        nx,
+        ny,
+        0,
+        MOUSEEVENTF_MOVE | MOUSEEVENTF_ABSOLUTE | MOUSEEVENTF_VIRTUALDESK,
+    )])
+}
+
 pub fn pointer_move_rel(dx: i32, dy: i32) -> Result<(), OsError> {
     send_inputs(&[mouse_input(dx, dy, 0, MOUSEEVENTF_MOVE)])
 }
 
-pub fn scroll(dx: i32, dy: i32, unit: ScrollUnit, at: Option<(i32, i32)>) -> Result<(), OsError> {
-    let mut events = Vec::new();
-    if let Some((x, y)) = at {
-        let (nx, ny) = abs_coords(x, y);
-        events.push(mouse_input(
+/// Smooth interpolated mouse drag (`from -> to`) for Microsoft Paint strokes, Premiere Pro /
+/// DaVinci Resolve timeline scrubbing & clip dragging, sliders, and game box-selection.
+pub fn pointer_drag(
+    from_x: i32,
+    from_y: i32,
+    to_x: i32,
+    to_y: i32,
+    button: MouseButton,
+    duration_ms: u32,
+) -> Result<(), OsError> {
+    let (down, up) = match button {
+        MouseButton::Left => (MOUSEEVENTF_LEFTDOWN, MOUSEEVENTF_LEFTUP),
+        MouseButton::Right => (MOUSEEVENTF_RIGHTDOWN, MOUSEEVENTF_RIGHTUP),
+        MouseButton::Middle => (MOUSEEVENTF_MIDDLEDOWN, MOUSEEVENTF_MIDDLEUP),
+    };
+    let (sx, sy) = abs_coords(from_x, from_y);
+    send_inputs(&[mouse_input(
+        sx,
+        sy,
+        0,
+        MOUSEEVENTF_MOVE | MOUSEEVENTF_ABSOLUTE | MOUSEEVENTF_VIRTUALDESK,
+    )])?;
+    thread::sleep(Duration::from_millis(12));
+    send_inputs(&[mouse_input(
+        sx,
+        sy,
+        0,
+        down | MOUSEEVENTF_ABSOLUTE | MOUSEEVENTF_VIRTUALDESK,
+    )])?;
+    thread::sleep(Duration::from_millis(14));
+
+    let steps = (duration_ms / 12).clamp(6, 48);
+    let step_delay = Duration::from_millis(((duration_ms / steps).max(4)) as u64);
+    for i in 1..=steps {
+        let t = i as f32 / steps as f32;
+        // Ease-in-out for natural continuous tool strokes & timeline drags
+        let e = t * t * (3.0 - 2.0 * t);
+        let cx = (from_x as f32 + (to_x - from_x) as f32 * e).round() as i32;
+        let cy = (from_y as f32 + (to_y - from_y) as f32 * e).round() as i32;
+        let (nx, ny) = abs_coords(cx, cy);
+        send_inputs(&[mouse_input(
             nx,
             ny,
             0,
             MOUSEEVENTF_MOVE | MOUSEEVENTF_ABSOLUTE | MOUSEEVENTF_VIRTUALDESK,
-        ));
+        )])?;
+        thread::sleep(step_delay);
     }
+
+    let (ex, ey) = abs_coords(to_x, to_y);
+    send_inputs(&[mouse_input(
+        ex,
+        ey,
+        0,
+        up | MOUSEEVENTF_ABSOLUTE | MOUSEEVENTF_VIRTUALDESK,
+    )])
+}
+
+pub fn scroll(
+    dx: i32,
+    dy: i32,
+    unit: ScrollUnit,
+    at: Option<(i32, i32)>,
+    modifiers: &[String],
+) -> Result<(), OsError> {
+    let mut mod_vks = Vec::with_capacity(modifiers.len());
+    for m in modifiers {
+        mod_vks.push(parse_vk(m)?);
+    }
+
+    if let Some((x, y)) = at {
+        let (nx, ny) = abs_coords(x, y);
+        send_inputs(&[mouse_input(
+            nx,
+            ny,
+            0,
+            MOUSEEVENTF_MOVE | MOUSEEVENTF_ABSOLUTE | MOUSEEVENTF_VIRTUALDESK,
+        )])?;
+        thread::sleep(Duration::from_millis(8));
+    }
+
+    if !mod_vks.is_empty() {
+        let downs: Vec<INPUT> = mod_vks.iter().map(|&vk| key_vk_input(vk, false)).collect();
+        send_inputs(&downs)?;
+        thread::sleep(Duration::from_millis(10));
+    }
+
+    let mut wheel_events = Vec::new();
     let scale = match unit {
         ScrollUnit::Line => 120,
         ScrollUnit::Pixel => 1,
@@ -198,13 +285,24 @@ pub fn scroll(dx: i32, dy: i32, unit: ScrollUnit, at: Option<(i32, i32)>) -> Res
         // Canonical schema: positive dy = scroll down, negative dy = scroll up.
         // Win32 MOUSEEVENTF_WHEEL uses positive WHEEL_DELTA for scrolling UP, so negate dy.
         let delta = (dy.saturating_neg().saturating_mul(scale)) as u32;
-        events.push(mouse_input(0, 0, delta, MOUSEEVENTF_WHEEL));
+        wheel_events.push(mouse_input(0, 0, delta, MOUSEEVENTF_WHEEL));
     }
     if dx != 0 {
         let delta = (dx.saturating_mul(scale)) as u32;
-        events.push(mouse_input(0, 0, delta, MOUSEEVENTF_HWHEEL));
+        wheel_events.push(mouse_input(0, 0, delta, MOUSEEVENTF_HWHEEL));
     }
-    send_inputs(&events)
+    let res = send_inputs(&wheel_events);
+
+    if !mod_vks.is_empty() {
+        thread::sleep(Duration::from_millis(10));
+        let ups: Vec<INPUT> = mod_vks
+            .iter()
+            .rev()
+            .map(|&vk| key_vk_input(vk, true))
+            .collect();
+        let _ = send_inputs(&ups);
+    }
+    res
 }
 
 pub fn type_text(text: &str) -> Result<(), OsError> {
@@ -310,6 +408,20 @@ pub fn key_chord(keys: &[String]) -> Result<(), OsError> {
         events.push(key_vk_input(vk, true));
     }
     send_inputs(&events)
+}
+
+/// Hold one or more keys down for `hold_ms` (e.g. game movement, camera lock, scoreboard, tool holds)
+/// and release cleanly in reverse order.
+pub fn key_hold(keys: &[String], hold_ms: u32) -> Result<(), OsError> {
+    let mut vks = Vec::with_capacity(keys.len());
+    for k in keys {
+        vks.push(parse_vk(k)?);
+    }
+    let downs: Vec<INPUT> = vks.iter().map(|&vk| key_vk_input(vk, false)).collect();
+    send_inputs(&downs)?;
+    thread::sleep(Duration::from_millis(hold_ms.clamp(20, 10_000) as u64));
+    let ups: Vec<INPUT> = vks.iter().rev().map(|&vk| key_vk_input(vk, true)).collect();
+    send_inputs(&ups)
 }
 
 /// Immediately lifts all modifier keys and mouse buttons without acquiring any mutex.

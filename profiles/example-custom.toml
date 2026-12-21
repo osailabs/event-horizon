@@ -1,0 +1,38 @@
+# Example Custom Event Horizon Voice Driving Profile
+# Rename to e.g. `profiles/blender.toml` or `profiles/league.toml` to activate automatically.
+# Custom profiles in `profiles/*.toml` take priority over built-in defaults (so you can remap e.g. Flash D vs F).
+
+name = "Blender"
+apps = ["blender"]
+
+[[commands]]
+phrases = ["grab", "move object"]
+keys = ["g"]
+
+[[commands]]
+phrases = ["rotate"]
+keys = ["r"]
+
+[[commands]]
+phrases = ["scale"]
+keys = ["s"]
+
+[[commands]]
+phrases = ["extrude"]
+keys = ["e"]
+
+[[commands]]
+phrases = ["edit mode", "object mode", "toggle mode"]
+keys = ["tab"]
+
+[[commands]]
+phrases = ["render", "render image"]
+keys = ["f12"]
+
+[[commands]]
+phrases = ["zoom in"]
+scroll = [0, -3]
+
+[[commands]]
+phrases = ["zoom out"]
+scroll = [0, 3]

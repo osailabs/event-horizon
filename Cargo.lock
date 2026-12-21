@@ -881,6 +881,8 @@ version = "0.1.0"
 dependencies = [
  "eh-cactus",
  "eh-core",
+ "serde",
+ "toml 0.8.23",
  "tracing",
 ]
 

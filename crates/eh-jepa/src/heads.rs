@@ -1188,10 +1188,26 @@ pub fn action_to_sian_encoding(
             };
             (at, [cu, cv, 0.0, 0.0, 0.0, log_dt])
         }
+        Action::PointerMove { x, y } => {
+            let (cu, cv) = norm_pt((*x, *y));
+            (11, [cu, cv, 0.0, 0.0, 0.0, log_dt])
+        }
         Action::PointerMoveRel { dx, dy } => {
             let ndx = (*dx as f32 / fw).clamp(-1.0, 1.0);
             let ndy = (*dy as f32 / fh).clamp(-1.0, 1.0);
             (11, [u, v, ndx, ndy, 0.0, log_dt])
+        }
+        Action::PointerDrag {
+            from_x,
+            from_y,
+            to_x,
+            to_y,
+            ..
+        } => {
+            let (cu, cv) = norm_pt((*from_x, *from_y));
+            let ndx = ((*to_x - *from_x) as f32 / fw).clamp(-1.0, 1.0);
+            let ndy = ((*to_y - *from_y) as f32 / fh).clamp(-1.0, 1.0);
+            (11, [cu, cv, ndx, ndy, 0.0, log_dt])
         }
         Action::Scroll { dx, dy, at, .. } => {
             let (su, sv) = at.map(norm_pt).unwrap_or((u, v));
@@ -1224,9 +1240,10 @@ pub fn action_to_sian_encoding(
             };
             (at_idx, [u, v, 0.0, 0.0, 0.0, log_dt])
         }
-        Action::FocusWindow { .. } | Action::WindowControl { .. } => {
-            (10, [0.5, 0.5, 0.0, 0.0, 0.0, log_dt])
-        }
+        Action::KeyHold { .. } => (7, [u, v, 0.0, 0.0, 0.0, log_dt]),
+        Action::FocusWindow { .. }
+        | Action::WindowControl { .. }
+        | Action::LaunchApp { .. } => (10, [0.5, 0.5, 0.0, 0.0, 0.0, log_dt]),
         Action::Wait { .. }
         | Action::Escalate { .. }
         | Action::AskUser { .. }

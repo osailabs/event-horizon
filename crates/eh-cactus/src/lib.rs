@@ -596,6 +596,7 @@ fn map_needle_call(
                 dy,
                 unit: ScrollUnit::Line,
                 at: None,
+                modifiers: vec![],
             })
         }
         "nudge_pointer" => {

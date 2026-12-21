@@ -112,18 +112,35 @@ pub enum LowLevelEvent {
         button: MouseButton,
         count: u8,
     },
+    PointerMove {
+        x: i32,
+        y: i32,
+    },
     PointerMoveRel {
         dx: i32,
         dy: i32,
+    },
+    PointerDrag {
+        from_x: i32,
+        from_y: i32,
+        to_x: i32,
+        to_y: i32,
+        button: MouseButton,
+        duration_ms: u32,
     },
     Scroll {
         dx: i32,
         dy: i32,
         unit: ScrollUnit,
         at: Option<(i32, i32)>,
+        modifiers: Vec<String>,
     },
     KeyChord {
         keys: Vec<String>,
+    },
+    KeyHold {
+        keys: Vec<String>,
+        hold_ms: u32,
     },
     TypeText {
         text: String,
@@ -134,6 +151,9 @@ pub enum LowLevelEvent {
     WindowControl {
         op: WindowOp,
         target: Option<String>,
+    },
+    LaunchApp {
+        query: String,
     },
 }
 

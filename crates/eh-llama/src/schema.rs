@@ -16,6 +16,57 @@ pub const MAX_BATCH: usize = 5;
 /// Kept flat (enum discriminator + optional typed fields) so llama.cpp GBNF compilation is < 1 ms
 /// and stays maximally compatible with MTP speculative decoding.
 pub fn tier2_response_format() -> Value {
+    let action_props = json!({
+        "kind": {
+            "type": "string",
+            "enum": [
+                "press",
+                "set_value",
+                "pointer_click",
+                "pointer_move",
+                "pointer_move_rel",
+                "pointer_drag",
+                "scroll",
+                "key_chord",
+                "key_hold",
+                "type_text",
+                "window_control",
+                "launch_app",
+                "wait"
+            ]
+        },
+        "elementId": { "type": "integer", "minimum": 1 },
+        "text": { "type": "string" },
+        "submit": { "type": "boolean" },
+        "op": { "type": "string", "enum": ["focus", "minimize", "maximize", "restore", "close"] },
+        "target": { "type": "string" },
+        "query": { "type": "string" },
+        "fromX": { "type": "integer" },
+        "fromY": { "type": "integer" },
+        "toX": { "type": "integer" },
+        "toY": { "type": "integer" },
+        "durationMs": { "type": "integer", "minimum": 30, "maximum": 10000 },
+        "holdMs": { "type": "integer", "minimum": 20, "maximum": 10000 },
+        "modifiers": {
+            "type": "array",
+            "items": { "type": "string" },
+            "maxItems": 4
+        },
+        "x": { "type": "integer" },
+        "y": { "type": "integer" },
+        "button": { "type": "string", "enum": ["left", "right", "middle"] },
+        "count": { "type": "integer", "minimum": 1, "maximum": 3 },
+        "dx": { "type": "integer" },
+        "dy": { "type": "integer" },
+        "keys": {
+            "type": "array",
+            "items": { "type": "string" },
+            "minItems": 1,
+            "maxItems": 6
+        },
+        "ms": { "type": "integer", "minimum": 10, "maximum": 10000 }
+    });
+
     json!({
         "type": "json_schema",
         "json_schema": {
@@ -45,40 +96,7 @@ pub fn tier2_response_format() -> Value {
                             "type": "object",
                             "additionalProperties": false,
                             "required": ["kind"],
-                            "properties": {
-                                "kind": {
-                                    "type": "string",
-                                    "enum": [
-                                        "press",
-                                        "set_value",
-                                        "pointer_click",
-                                        "pointer_move_rel",
-                                        "scroll",
-                                        "key_chord",
-                                        "type_text",
-                                        "window_control",
-                                        "wait"
-                                    ]
-                                },
-                                "elementId": { "type": "integer", "minimum": 1 },
-                                "text": { "type": "string" },
-                                "submit": { "type": "boolean" },
-                                "op": { "type": "string", "enum": ["focus", "minimize", "maximize", "restore", "close"] },
-                                "target": { "type": "string" },
-                                "x": { "type": "integer" },
-                                "y": { "type": "integer" },
-                                "button": { "type": "string", "enum": ["left", "right", "middle"] },
-                                "count": { "type": "integer", "minimum": 1, "maximum": 3 },
-                                "dx": { "type": "integer" },
-                                "dy": { "type": "integer" },
-                                "keys": {
-                                    "type": "array",
-                                    "items": { "type": "string" },
-                                    "minItems": 1,
-                                    "maxItems": 6
-                                },
-                                "ms": { "type": "integer", "minimum": 10, "maximum": 10000 }
-                            }
+                            "properties": action_props
                         }
                     },
                     "question": { "type": "string" },
@@ -101,9 +119,9 @@ pub const TIER2_SYSTEM_PROMPT: &str = concat!(
     "You are Event Horizon Tier 2 desktop controller. Reply with ONE minified single-line JSON object ONLY (no newlines, markdown, or unused keys; rationale <=3 words).\n",
     "Example: {\"decision\":\"actions\",\"confidence\":0.95,\"rationale\":\"slide left\",\"actions\":[{\"kind\":\"key_chord\",\"keys\":[\"left\"]}]}\n",
     "Decisions: \"actions\"|\"need_vision\"|\"complete\"|\"ask_user\"|\"escalate\".\n",
-    "Action kinds: press(elementId) | set_value(elementId,text,submit) | pointer_click(x,y,button,count) | scroll(dx,dy) | key_chord(keys) | type_text(text) | window_control(op,target?) | wait(ms).\n",
+    "Action kinds: press(elementId) | set_value(elementId,text,submit) | pointer_click(x,y,button,count) | pointer_move(x,y) | pointer_drag(fromX,fromY,toX,toY,button,durationMs) | scroll(dx,dy,modifiers?) | key_chord(keys) | key_hold(keys,holdMs) | type_text(text) | window_control(op,target?) | launch_app(query) | wait(ms).\n",
     "Rules:\n",
-    "1. If the goal targets an app in OPEN WINDOWS that is NOT active WINDOW, call window_control(op=\"focus\",target=app) ONCE. NEVER call window_control(focus) if that app is ALREADY the active WINDOW. Prefer press/set_value with #N when listed; never invent IDs.\n",
+    "1. To open/start ANY app not in OPEN WINDOWS, call launch_app(query=\"Paint\"/app) — NEVER type into Start Menu! If the goal targets an app in OPEN WINDOWS that is NOT active WINDOW, call window_control(op=\"focus\",target=app) ONCE. Prefer press/set_value with #N when listed; never invent IDs.\n",
     "2. If NO screenshot is attached and you must see visuals (game board like 2048, canvas, image, video, missing target), return {\"decision\":\"need_vision\",\"confidence\":1.0,\"rationale\":\"need screenshot\",\"actions\":[]}.\n",
     "3. With a screenshot, use pointer_click (0..1000 norm coords in clean mode) or key_chord (e.g. [\"left\"],[\"down\"],[\"right\"],[\"up\"]).\n",
     "4. Emit 1-3 steps (1 smart move/turn for turn-based games like 2048). NEVER repeat any action listed under BLOCKED.\n",
@@ -464,6 +482,22 @@ struct RawTier2Action {
     x: Option<i32>,
     #[serde(default, deserialize_with = "de_opt_i32")]
     y: Option<i32>,
+    #[serde(default, deserialize_with = "de_opt_i32")]
+    from_x: Option<i32>,
+    #[serde(default, deserialize_with = "de_opt_i32")]
+    from_y: Option<i32>,
+    #[serde(default, deserialize_with = "de_opt_i32")]
+    to_x: Option<i32>,
+    #[serde(default, deserialize_with = "de_opt_i32")]
+    to_y: Option<i32>,
+    #[serde(default, deserialize_with = "de_opt_u32")]
+    duration_ms: Option<u32>,
+    #[serde(default, deserialize_with = "de_opt_u32")]
+    hold_ms: Option<u32>,
+    #[serde(default)]
+    modifiers: Option<Vec<String>>,
+    #[serde(default)]
+    query: Option<String>,
     #[serde(default)]
     button: Option<String>,
     #[serde(default, deserialize_with = "de_opt_u8")]
@@ -699,42 +733,84 @@ fn convert_action(
                 count,
             })
         }
+        "pointer_move" | "hover" => {
+            let rx = raw
+                .x
+                .ok_or_else(|| LlmError::InvalidOutput("pointer_move missing x".into()))?;
+            let ry = raw
+                .y
+                .ok_or_else(|| LlmError::InvalidOutput("pointer_move missing y".into()))?;
+            let (x, y) = map_vision_pt(rx, ry, vision);
+            Ok(Action::PointerMove { x, y })
+        }
         "pointer_move_rel" => Ok(Action::PointerMoveRel {
             dx: raw.dx.unwrap_or(0),
             dy: raw.dy.unwrap_or(0),
         }),
+        "pointer_drag" | "drag" => {
+            let fx = raw
+                .from_x
+                .ok_or_else(|| LlmError::InvalidOutput("pointer_drag missing fromX".into()))?;
+            let fy = raw
+                .from_y
+                .ok_or_else(|| LlmError::InvalidOutput("pointer_drag missing fromY".into()))?;
+            let tx = raw
+                .to_x
+                .ok_or_else(|| LlmError::InvalidOutput("pointer_drag missing toX".into()))?;
+            let ty = raw
+                .to_y
+                .ok_or_else(|| LlmError::InvalidOutput("pointer_drag missing toY".into()))?;
+            let (from_x, from_y) = map_vision_pt(fx, fy, vision);
+            let (to_x, to_y) = map_vision_pt(tx, ty, vision);
+            let button = match raw.button.as_deref().unwrap_or("left") {
+                "right" => MouseButton::Right,
+                "middle" => MouseButton::Middle,
+                _ => MouseButton::Left,
+            };
+            let duration_ms = raw.duration_ms.unwrap_or(240).clamp(30, 10_000);
+            Ok(Action::PointerDrag {
+                from_x,
+                from_y,
+                to_x,
+                to_y,
+                button,
+                duration_ms,
+            })
+        }
         "scroll" => Ok(Action::Scroll {
             dx: raw.dx.unwrap_or(0),
             dy: raw.dy.unwrap_or(3),
             unit: ScrollUnit::Line,
             at: None,
+            modifiers: raw.modifiers.unwrap_or_default(),
         }),
+        "key_hold" => {
+            let raw_keys = raw
+                .keys
+                .filter(|k| !k.is_empty())
+                .or_else(|| raw.key.filter(|k| !k.trim().is_empty()).map(|k| vec![k]))
+                .ok_or_else(|| LlmError::InvalidOutput("key_hold missing keys".into()))?;
+            let keys = split_chord_keys(raw_keys)?;
+            let hold_ms = raw.hold_ms.unwrap_or(350).clamp(20, 10_000);
+            Ok(Action::KeyHold { keys, hold_ms })
+        }
+        "launch_app" | "open_app" => {
+            let query = raw
+                .query
+                .or(raw.target)
+                .or(raw.text)
+                .map(|s| s.trim().to_string())
+                .filter(|s| !s.is_empty())
+                .ok_or_else(|| LlmError::InvalidOutput("launch_app missing query".into()))?;
+            Ok(Action::LaunchApp { query })
+        }
         "key_chord" | "key_press" | "press_key" | "key" => {
             let raw_keys = raw
                 .keys
                 .filter(|k| !k.is_empty())
                 .or_else(|| raw.key.filter(|k| !k.trim().is_empty()).map(|k| vec![k]))
                 .ok_or_else(|| LlmError::InvalidOutput("key_chord missing keys".into()))?;
-            // Auto-split combined chord notation like ["Win+Down"] or ["Ctrl+Shift+T"] while preserving literal "+"
-            let mut keys = Vec::with_capacity(raw_keys.len());
-            for item in raw_keys {
-                let t = item.trim();
-                if t == "+" {
-                    keys.push("+".into());
-                } else if t.contains('+') {
-                    for part in t.split('+') {
-                        let p = part.trim();
-                        if !p.is_empty() {
-                            keys.push(p.to_string());
-                        }
-                    }
-                } else if !t.is_empty() {
-                    keys.push(t.to_string());
-                }
-            }
-            if keys.is_empty() {
-                return Err(LlmError::InvalidOutput("key_chord resolved to empty keys".into()));
-            }
+            let keys = split_chord_keys(raw_keys)?;
             Ok(Action::KeyChord { keys })
         }
         "window_control" | "window" => {
@@ -775,6 +851,41 @@ fn convert_action(
 }
 
 /// Strip optional `<think>...</think>` blocks or markdown code fences to isolate the JSON object.
+fn map_vision_pt(rx: i32, ry: i32, vision: Option<&PreparedVisionImage>) -> (i32, i32) {
+    if let Some(img) = vision {
+        if img.style == crate::som::VisionImageStyle::Clean {
+            img.map_normalized_1000_to_desktop(rx, ry)
+        } else {
+            img.map_image_point_to_desktop(rx, ry)
+        }
+    } else {
+        (rx, ry)
+    }
+}
+
+fn split_chord_keys(raw_keys: Vec<String>) -> Result<Vec<String>, LlmError> {
+    let mut keys = Vec::with_capacity(raw_keys.len());
+    for item in raw_keys {
+        let t = item.trim();
+        if t == "+" {
+            keys.push("+".into());
+        } else if t.contains('+') {
+            for part in t.split('+') {
+                let p = part.trim();
+                if !p.is_empty() {
+                    keys.push(p.to_string());
+                }
+            }
+        } else if !t.is_empty() {
+            keys.push(t.to_string());
+        }
+    }
+    if keys.is_empty() {
+        return Err(LlmError::InvalidOutput("key_chord resolved to empty keys".into()));
+    }
+    Ok(keys)
+}
+
 fn extract_json_object(raw: &str) -> Option<&str> {
     let mut s = raw.trim();
     if let Some(end_think) = s.rfind("</think>") {

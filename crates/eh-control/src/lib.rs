@@ -490,22 +490,26 @@ impl Controller {
         })
     }
 
-    /// Route a text utterance through Tier 0 + Tier 1 Needle 3 and optionally execute it.
+    /// Route a text utterance through zero-DOM fast reflexes + active-app profiles first,
+    /// falling back to UIA DOM walk + Tier 0 UI-label match + Tier 1 Needle 3.
     pub fn route_text_utterance(&mut self, params: VoiceRouteTextParams) -> VoiceRouteResponse {
         let _ = self.sync_abort_state();
         let feel = self.config.feel.clone();
+        let active_win = self.os.active_window().ok();
 
-        // Check universal instant special reflexes (stop/abort/confirm/cancel) BEFORE refreshing DOM
-        // so pending confirmation handles stay bound to their verified snapshot_id!
-        if let Some(special_dec) = eh_router::parse_tier0_command(&params.text, self.last_snapshot.as_ref(), &feel) {
-            if special_dec.special.is_some() {
-                return self.apply_route_decision(
-                    special_dec,
-                    params.execute,
-                    params.confirmed,
-                    params.allow_live,
-                );
-            }
+        // Zero-DOM-walk fast path: instant safety/confirm reflexes, active-app voice profiles
+        // (DaVinci Resolve, Premiere Pro, League of Legends, Paint, custom TOML), drags, holds,
+        // chords, window controls, and native OS app launches (`open microsoft paint`).
+        if let Some(fast_dec) = self
+            .router
+            .try_fast_no_dom(&params.text, active_win.as_ref(), &feel)
+        {
+            return self.apply_route_decision(
+                fast_dec,
+                params.execute,
+                params.confirmed,
+                params.allow_live,
+            );
         }
 
         if params.refresh_dom {
@@ -526,8 +530,8 @@ impl Controller {
             .map_err(|e| e.to_string())
     }
 
-    /// Route a finalized 16 kHz mono spoken utterance (Whistle 80 ms embed -> Whistle ASR -> Tier 0/1)
-    /// and execute it through safety & dry-run gates.
+    /// Route a finalized 16 kHz mono spoken utterance (Whistle 80 ms embed -> Whistle ASR ->
+    /// zero-DOM active-app profile / Tier 0 -> lazy UIA DOM walk -> Tier 1) and execute it.
     pub fn process_voice_audio(
         &mut self,
         pcm_16k: &[f32],
@@ -535,16 +539,60 @@ impl Controller {
         listening_after: bool,
     ) -> Result<VoiceRouteResponse, String> {
         let _ = self.sync_abort_state();
-        if self.pending_confirm.is_none() {
-            let _ = self.snapshot_dom(None, None);
-        }
-        let snap = self.last_snapshot.clone();
+        let t_voice = Instant::now();
         let feel = self.config.feel.clone();
         let max_terms = self.config.voice.dynamic_bias_max_terms;
-        let decision = self
-            .router
-            .route_audio(pcm_16k, snap.as_ref(), &feel, max_terms)
-            .map_err(|e| e.to_string())?;
+        let active_win = self.os.active_window().ok();
+
+        let decision = if let Some(dec) =
+            self.router
+                .match_speech_embedding(pcm_16k, active_win.as_ref(), &feel)
+        {
+            // Fast Path A: Direct 80ms Whistle speech-embedding reflex (ZERO DOM walk, ZERO ASR)
+            dec
+        } else if self.router.whistle_loaded() {
+            // Fast Path B: Transcribe first, then try zero-DOM active-app profile + Tier 0 reflexes!
+            // Avoids 50-150ms of UIA tree walking during games, NLE editing, painting, and chords.
+            let text = self
+                .router
+                .transcribe_audio(pcm_16k, None, max_terms)
+                .map_err(|e| e.to_string())?;
+            if text.is_empty() {
+                RouteDecision {
+                    transcript: String::new(),
+                    tier: 0,
+                    engine: "whistle_empty".into(),
+                    confidence: 0.0,
+                    route_ms: round2(t_voice.elapsed().as_secs_f64() * 1000.0),
+                    actions: vec![],
+                    special: None,
+                    escalated: false,
+                    rationale: "Whistle decoded empty/silence".into(),
+                }
+            } else if let Some(mut fast_dec) =
+                self.router
+                    .try_fast_no_dom(&text, active_win.as_ref(), &feel)
+            {
+                fast_dec.route_ms = round2(t_voice.elapsed().as_secs_f64() * 1000.0);
+                fast_dec
+            } else {
+                if self.pending_confirm.is_none() {
+                    let _ = self.snapshot_dom(None, None);
+                }
+                let snap = self.last_snapshot.clone();
+                let mut dec = self.router.route_text(&text, snap.as_ref(), &feel);
+                dec.route_ms = round2(t_voice.elapsed().as_secs_f64() * 1000.0);
+                dec
+            }
+        } else {
+            if self.pending_confirm.is_none() {
+                let _ = self.snapshot_dom(None, None);
+            }
+            let snap = self.last_snapshot.clone();
+            self.router
+                .route_audio(pcm_16k, snap.as_ref(), &feel, max_terms)
+                .map_err(|e| e.to_string())?
+        };
 
         if decision.transcript.is_empty() && decision.special.is_none() && decision.actions.is_empty() {
             if listening_after {
@@ -672,6 +720,51 @@ impl Controller {
                         y: pt.1,
                         button,
                         count,
+                    };
+                    match self.execute_action(ExecuteActionParams {
+                        action: act,
+                        tier: decision.tier,
+                        confidence: decision.confidence,
+                        confirmed,
+                        allow_live,
+                    }) {
+                        Ok(res) => executions.push(res),
+                        Err(e) => executions.push(ExecuteActionResponse {
+                            executed: false,
+                            dry_run: self.config.safety.dry_run && !allow_live,
+                            risk: RiskClass::Reversible,
+                            awaiting_confirm: false,
+                            stale_retried: false,
+                            summary: format!("[ERROR] {e}"),
+                            elapsed_ms: 0.0,
+                            refreshed_snapshot: None,
+                        }),
+                    }
+                }
+                Some(SpecialCommand::DragRel {
+                    dx,
+                    dy,
+                    button,
+                    duration_ms,
+                }) => {
+                    let pt = self
+                        .os
+                        .cursor_position()
+                        .or_else(|| {
+                            self.os
+                                .active_window()
+                                .ok()
+                                .filter(|w| w.bounds.is_valid())
+                                .map(|w| w.bounds.center())
+                        })
+                        .unwrap_or((640, 360));
+                    let act = Action::PointerDrag {
+                        from_x: pt.0,
+                        from_y: pt.1,
+                        to_x: pt.0.saturating_add(dx),
+                        to_y: pt.1.saturating_add(dy),
+                        button,
+                        duration_ms,
                     };
                     match self.execute_action(ExecuteActionParams {
                         action: act,
@@ -1065,23 +1158,67 @@ impl Controller {
                     count: *count,
                 });
             }
+            Action::PointerMove { x, y } => {
+                target_point = Some((*x, *y));
+                action_summary = format!("pointer_move to ({x}, {y})");
+                low_level_event = Some(LowLevelEvent::PointerMove { x: *x, y: *y });
+            }
             Action::PointerMoveRel { dx, dy } => {
                 action_summary = format!("pointer_move_rel ({dx}, {dy})");
                 low_level_event = Some(LowLevelEvent::PointerMoveRel { dx: *dx, dy: *dy });
             }
-            Action::Scroll { dx, dy, unit, at } => {
+            Action::PointerDrag {
+                from_x,
+                from_y,
+                to_x,
+                to_y,
+                button,
+                duration_ms,
+            } => {
+                target_point = Some((*to_x, *to_y));
+                action_summary = format!(
+                    "pointer_drag {button:?} ({from_x},{from_y})->({to_x},{to_y}) ({duration_ms}ms)"
+                );
+                low_level_event = Some(LowLevelEvent::PointerDrag {
+                    from_x: *from_x,
+                    from_y: *from_y,
+                    to_x: *to_x,
+                    to_y: *to_y,
+                    button: *button,
+                    duration_ms: *duration_ms,
+                });
+            }
+            Action::Scroll {
+                dx,
+                dy,
+                unit,
+                at,
+                modifiers,
+            } => {
                 target_point = *at;
-                action_summary = format!("scroll dx={dx} dy={dy} ({unit:?})");
+                action_summary = if modifiers.is_empty() {
+                    format!("scroll dx={dx} dy={dy} ({unit:?})")
+                } else {
+                    format!("scroll [{}] dx={dx} dy={dy} ({unit:?})", modifiers.join("+"))
+                };
                 low_level_event = Some(LowLevelEvent::Scroll {
                     dx: *dx,
                     dy: *dy,
                     unit: *unit,
                     at: *at,
+                    modifiers: modifiers.clone(),
                 });
             }
             Action::KeyChord { keys } => {
                 action_summary = format!("key_chord [{}]", keys.join("+"));
                 low_level_event = Some(LowLevelEvent::KeyChord { keys: keys.clone() });
+            }
+            Action::KeyHold { keys, hold_ms } => {
+                action_summary = format!("key_hold [{}] ({hold_ms}ms)", keys.join("+"));
+                low_level_event = Some(LowLevelEvent::KeyHold {
+                    keys: keys.clone(),
+                    hold_ms: *hold_ms,
+                });
             }
             Action::TypeText { text } => {
                 action_summary = format!("type_text ({} chars)", text.chars().count());
@@ -1101,6 +1238,12 @@ impl Controller {
                 low_level_event = Some(LowLevelEvent::WindowControl {
                     op: *op,
                     target: target.clone(),
+                });
+            }
+            Action::LaunchApp { query } => {
+                action_summary = format!("launch_app '{query}'");
+                low_level_event = Some(LowLevelEvent::LaunchApp {
+                    query: query.clone(),
                 });
             }
             Action::Wait { ms } => {
@@ -1354,7 +1497,12 @@ impl Controller {
         let need_vision_for_t2 = match mode {
             VisionFallbackMode::Off => false,
             VisionFallbackMode::Clean | VisionFallbackMode::Som => true,
-            VisionFallbackMode::Auto => snap.map(|s| s.dom_opaque).unwrap_or(true),
+            VisionFallbackMode::Auto => snap
+                .map(|s| {
+                    s.dom_opaque
+                        || is_visual_creative_or_game_app(&s.window.app, &s.window.title)
+                })
+                .unwrap_or(true),
         };
         let jepa_on_this_step = self.jepa.is_loaded()
             && (need_vision_for_t2
@@ -1852,10 +2000,22 @@ impl Controller {
             g.pending_question = None;
         }
 
-        // 4. Direct Correction: if the nudge matches a fast Tier 0 reflex ("click #4", "click", "scroll down", "undo"),
+        // 4. Direct Correction: if the nudge matches a fast Tier 0 reflex or active-app voice profile
+        // ("click #4", "click", "scroll down", "drag right 200", "split clip", "undo"),
         // execute it immediately (< 5 ms), log it into history so Tier 2 doesn't fight the user, and re-plan!
         let snap_for_t0 = self.last_snapshot.clone();
-        if let Some(t0_dec) = eh_router::parse_tier0_command(&text, snap_for_t0.as_ref(), &feel) {
+        let active_win_for_t0 = self
+            .os
+            .active_window()
+            .ok()
+            .or_else(|| snap_for_t0.as_ref().map(|s| s.window.clone()));
+        if let Some(t0_dec) = eh_router::parse_tier0_with_context(
+            &text,
+            snap_for_t0.as_ref(),
+            active_win_for_t0.as_ref(),
+            Some(self.router.profiles()),
+            &feel,
+        ) {
             let direct_actions: Vec<Action> = match t0_dec.special {
                 Some(SpecialCommand::ClickHere { button, count }) => {
                     let pt = self
@@ -1874,6 +2034,32 @@ impl Controller {
                         y: pt.1,
                         button,
                         count,
+                    }]
+                }
+                Some(SpecialCommand::DragRel {
+                    dx,
+                    dy,
+                    button,
+                    duration_ms,
+                }) => {
+                    let pt = self
+                        .os
+                        .cursor_position()
+                        .or_else(|| {
+                            self.os
+                                .active_window()
+                                .ok()
+                                .filter(|w| w.bounds.is_valid())
+                                .map(|w| w.bounds.center())
+                        })
+                        .unwrap_or((640, 360));
+                    vec![Action::PointerDrag {
+                        from_x: pt.0,
+                        from_y: pt.1,
+                        to_x: pt.0.saturating_add(dx),
+                        to_y: pt.1.saturating_add(dy),
+                        button,
+                        duration_ms,
                     }]
                 }
                 None => t0_dec.actions.clone(),
@@ -3578,17 +3764,75 @@ fn round2(v: f64) -> f64 {
     (v * 100.0).round() / 100.0
 }
 
+fn is_visual_creative_or_game_app(app: &str, title: &str) -> bool {
+    let app_lc = app.trim().to_ascii_lowercase();
+    let title_lc = title.trim().to_ascii_lowercase();
+    const VISUAL_APPS: &[&str] = &[
+        "mspaint",
+        "paint",
+        "paintdotnet",
+        "resolve",
+        "davinci",
+        "adobe premiere pro",
+        "premiere",
+        "afterfx",
+        "photoshop",
+        "illustrator",
+        "lightroom",
+        "blender",
+        "figma",
+        "gimp",
+        "krita",
+        "aseprite",
+        "obs64",
+        "obs studio",
+        "league of legends",
+        "valorant",
+        "dota2",
+        "cs2",
+        "overwatch",
+        "rocketleague",
+        "minecraft",
+        "fortnite",
+        "eldenring",
+        "cyberpunk2077",
+        "unity",
+        "unrealeditor",
+        "godot",
+    ];
+    if VISUAL_APPS
+        .iter()
+        .any(|p| app_lc == *p || app_lc.contains(p))
+    {
+        return true;
+    }
+    const VISUAL_TITLES: &[&str] = &[
+        "davinci resolve",
+        "adobe premiere pro",
+        "league of legends",
+        "figma",
+        "photopea",
+        "excalidraw",
+        "canva",
+    ];
+    VISUAL_TITLES.iter().any(|t| title_lc.contains(t))
+}
+
 fn action_kind_name(action: &Action) -> &'static str {
     match action {
         Action::Press { .. } => "press",
         Action::SetValue { .. } => "set_value",
         Action::PointerClick { .. } => "pointer_click",
+        Action::PointerMove { .. } => "pointer_move",
         Action::PointerMoveRel { .. } => "pointer_move_rel",
+        Action::PointerDrag { .. } => "pointer_drag",
         Action::Scroll { .. } => "scroll",
         Action::KeyChord { .. } => "key_chord",
+        Action::KeyHold { .. } => "key_hold",
         Action::TypeText { .. } => "type_text",
         Action::FocusWindow { .. } => "focus_window",
         Action::WindowControl { .. } => "window_control",
+        Action::LaunchApp { .. } => "launch_app",
         Action::Wait { .. } => "wait",
         Action::Escalate { .. } => "escalate",
         Action::AskUser { .. } => "ask_user",
@@ -3619,6 +3863,10 @@ fn action_fingerprint(action: &Action) -> Option<String> {
             let norm: Vec<String> = keys.iter().map(|k| normalize_key_alias(k)).collect();
             Some(format!("key_chord [{}]", norm.join("+")))
         }
+        Action::KeyHold { keys, hold_ms } if !keys.is_empty() => {
+            let norm: Vec<String> = keys.iter().map(|k| normalize_key_alias(k)).collect();
+            Some(format!("key_hold [{}] {}ms", norm.join("+"), hold_ms))
+        }
         Action::Press { element_id, .. } => Some(format!("press #{element_id}")),
         Action::SetValue {
             element_id, text, ..
@@ -3630,13 +3878,38 @@ fn action_fingerprint(action: &Action) -> Option<String> {
             (x / 16) * 16,
             (y / 16) * 16
         )),
+        Action::PointerMove { x, y } => {
+            Some(format!("pointer_move ~({},{})", (x / 16) * 16, (y / 16) * 16))
+        }
+        Action::PointerDrag {
+            from_x,
+            from_y,
+            to_x,
+            to_y,
+            button,
+            ..
+        } => Some(format!(
+            "pointer_drag {button:?} ~({},{})->({},{})",
+            (from_x / 16) * 16,
+            (from_y / 16) * 16,
+            (to_x / 16) * 16,
+            (to_y / 16) * 16
+        )),
         Action::WindowControl { op, target } => Some(format!(
             "window_control {op:?} '{}'",
             target.as_deref().unwrap_or("active")
         )),
-        Action::Scroll { dx, dy, .. } => {
-            Some(format!("scroll dx={} dy={}", dx.signum(), dy.signum()))
+        Action::LaunchApp { query } => {
+            Some(format!("launch_app '{}'", query.to_ascii_lowercase()))
         }
+        Action::Scroll {
+            dx, dy, modifiers, ..
+        } => Some(format!(
+            "scroll [{}] dx={} dy={}",
+            modifiers.join("+"),
+            dx.signum(),
+            dy.signum()
+        )),
         Action::TypeText { text } => Some(format!("type_text '{}'", short_label(text, 24))),
         _ => None,
     }
@@ -3939,6 +4212,66 @@ mod tests {
             .unwrap();
         assert!(req_opaque.snapshot.as_ref().unwrap().dom_opaque);
         assert!(req_opaque.frame.is_some());
+
+        // Known visual/creative/game apps (e.g. mspaint, DaVinci Resolve, Premiere, LoL) also
+        // capture Clean Vision automatically in Auto mode EVEN when ribbon DOM elements exist!
+        let mut paint_mock = MockOsBackend::new();
+        paint_mock.window.app = "mspaint".into();
+        paint_mock.window.title = "Untitled - Paint".into();
+        let mut ctrl_paint = Controller::new(Box::new(paint_mock), EventHorizonConfig::default());
+        let req_paint = ctrl_paint
+            .prepare_single_tier2_request("draw a red circle on the canvas", None)
+            .unwrap();
+        assert!(!req_paint.snapshot.as_ref().unwrap().dom_opaque);
+        assert!(req_paint.frame.is_some());
+    }
+
+    #[test]
+    fn zero_dom_fast_path_executes_app_profiles_launch_and_drag_without_uia_walk() {
+        // Active DaVinci Resolve window -> "split clip" executes Ctrl+B with ZERO UIA snapshot!
+        let mut mock = MockOsBackend::new();
+        mock.window.app = "Resolve".into();
+        mock.window.title = "DaVinci Resolve Studio - Main Cut".into();
+        let mut ctrl = Controller::new(Box::new(mock), EventHorizonConfig::default());
+
+        let r1 = ctrl.route_text_utterance(VoiceRouteTextParams {
+            text: "split clip".into(),
+            refresh_dom: true,
+            execute: true,
+            confirmed: false,
+            allow_live: true,
+        });
+        assert_eq!(r1.tier, 0);
+        assert_eq!(r1.engine, "profile_t0:DaVinci Resolve");
+        assert_eq!(r1.executions.len(), 1);
+        assert!(r1.executions[0].executed);
+        assert_eq!(ctrl.status().last_snapshot_id, None); // Proves ZERO UIA DOM walk occurred!
+
+        // Native OS app launcher ("open microsoft paint") also skips DOM walk and launches cleanly
+        let r2 = ctrl.route_text_utterance(VoiceRouteTextParams {
+            text: "open microsoft paint".into(),
+            refresh_dom: true,
+            execute: true,
+            confirmed: false,
+            allow_live: true,
+        });
+        assert_eq!(r2.tier, 0);
+        assert_eq!(r2.actions[0], Action::LaunchApp { query: "Paint".into() });
+        assert!(r2.executions[0].executed);
+        assert_eq!(ctrl.status().last_snapshot_id, None);
+
+        // Relative cursor drag ("drag right 200") resolves current cursor and emits PointerDrag
+        let r3 = ctrl.route_text_utterance(VoiceRouteTextParams {
+            text: "drag right 200".into(),
+            refresh_dom: true,
+            execute: true,
+            confirmed: false,
+            allow_live: true,
+        });
+        assert_eq!(r3.tier, 0);
+        assert!(r3.executions[0].executed);
+        assert!(r3.executions[0].summary.contains("pointer_drag"));
+        assert_eq!(ctrl.status().last_snapshot_id, None);
     }
 
     #[test]

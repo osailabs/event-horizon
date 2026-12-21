@@ -148,9 +148,10 @@ impl DirtyTileMask {
 }
 
 /// Pointer mouse buttons.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum MouseButton {
+    #[default]
     Left,
     Right,
     Middle,
@@ -205,9 +206,27 @@ pub enum Action {
         #[serde(default = "default_click_count")]
         count: u8,
     },
+    PointerMove {
+        x: i32,
+        y: i32,
+    },
     PointerMoveRel {
         dx: i32,
         dy: i32,
+    },
+    PointerDrag {
+        #[serde(rename = "fromX")]
+        from_x: i32,
+        #[serde(rename = "fromY")]
+        from_y: i32,
+        #[serde(rename = "toX")]
+        to_x: i32,
+        #[serde(rename = "toY")]
+        to_y: i32,
+        #[serde(default)]
+        button: MouseButton,
+        #[serde(rename = "durationMs", default = "default_drag_ms")]
+        duration_ms: u32,
     },
     Scroll {
         #[serde(default)]
@@ -217,9 +236,16 @@ pub enum Action {
         unit: ScrollUnit,
         #[serde(default)]
         at: Option<(i32, i32)>,
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        modifiers: Vec<String>,
     },
     KeyChord {
         keys: Vec<String>,
+    },
+    KeyHold {
+        keys: Vec<String>,
+        #[serde(rename = "holdMs", default = "default_hold_ms")]
+        hold_ms: u32,
     },
     TypeText {
         text: String,
@@ -234,6 +260,10 @@ pub enum Action {
         op: WindowOp,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         target: Option<String>,
+    },
+    /// Native OS installed-app launcher (StartApps / ShellExecuteW / Start Menu shortcuts).
+    LaunchApp {
+        query: String,
     },
     Wait {
         ms: u32,
@@ -259,6 +289,14 @@ pub enum Action {
 
 fn default_click_count() -> u8 {
     1
+}
+
+fn default_drag_ms() -> u32 {
+    240
+}
+
+fn default_hold_ms() -> u32 {
+    350
 }
 
 fn default_scroll_unit() -> ScrollUnit {
