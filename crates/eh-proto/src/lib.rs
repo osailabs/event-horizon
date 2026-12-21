@@ -289,6 +289,10 @@ pub struct ExecuteActionParams {
     /// Optional per-call live override; still blocked if daemon dry_run is true unless forced.
     #[serde(default)]
     pub allow_live: bool,
+    /// True when invoked by an active ACP/MCP agent turn so the action does NOT bump `intent_epoch`
+    /// and cancel its own parent session.
+    #[serde(default)]
+    pub from_agent: bool,
 }
 
 fn default_confidence() -> f32 {
@@ -428,7 +432,7 @@ pub struct VoiceEnrollResponse {
     pub total_enrolled: usize,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct Tier2StatusResponse {
     pub enabled: bool,

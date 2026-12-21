@@ -44,51 +44,224 @@ pub struct RouteDecision {
     pub rationale: String,
 }
 
-/// Extract a deduplicated dynamic keyword-biasing vocabulary from the live `#1..#N` UI DOM
-/// to sharpen Whistle ASR on app names, repo names, tabs, and toolbar buttons.
+/// Built-in high-value proper nouns, popular apps, web domains, and AI names so Whistle ASR
+/// reliably recognizes terms like "Firefox", "GitHub", "VS Code", "Spotify", and "Gemini Helium"
+/// even when those apps aren't currently focused.
+const CORE_PROPER_NOUNS: &[&str] = &[
+    "Firefox",
+    "Chrome",
+    "Google Chrome",
+    "Chromium",
+    "Brave",
+    "Edge",
+    "Safari",
+    "VS Code",
+    "Visual Studio Code",
+    "Sublime Text",
+    "Sublime",
+    "Cursor",
+    "T3 Code",
+    "Discord",
+    "Signal",
+    "Slack",
+    "Spotify",
+    "Steam",
+    "Obsidian",
+    "Notion",
+    "Figma",
+    "Blender",
+    "GIMP",
+    "Photoshop",
+    "OBS",
+    "DaVinci Resolve",
+    "YouTube",
+    "GitHub",
+    "Reddit",
+    "Gmail",
+    "ChatGPT",
+    "Claude",
+    "Gemini",
+    "Gemini Helium",
+    "Antigravity",
+    "Nanbeige",
+    "Bonsai",
+    "Event Horizon",
+    "Terminal",
+    "Settings",
+    "Files",
+    "Calculator",
+    "Bluetooth",
+    "Wi-Fi",
+    "Dark Mode",
+];
+
+/// Extract a deduplicated dynamic keyword-biasing vocabulary combining:
+/// 1. User-configured custom vocabulary (highest priority)
+/// 2. Core proper nouns & popular apps (`Firefox`, `GitHub`, `VS Code`, `Spotify`, ...)
+/// 3. Installed desktop app names on this machine (Linux `.desktop` / Windows apps)
+/// 4. Live active window app + `#1..#N` non-sensitive UI element labels
+/// 5. Core computer-use driving verbs
 pub fn extract_bias_keywords(snap: Option<&UiSnapshot>, max_terms: usize) -> Vec<String> {
-    let cap = max_terms.max(16);
+    extract_bias_keywords_with_extras(snap, &[], &[], max_terms)
+}
+
+pub fn extract_bias_keywords_with_extras(
+    snap: Option<&UiSnapshot>,
+    custom_vocab: &[String],
+    installed_apps: &[String],
+    max_terms: usize,
+) -> Vec<String> {
+    let cap = max_terms.max(48);
     let mut out = Vec::with_capacity(cap);
     let mut seen = HashSet::new();
 
-    // Prioritize live active window app name + visible non-sensitive #1..#N element labels first
-    if let Some(s) = snap {
-        let app = s.window.app.trim();
-        if !app.is_empty() && seen.insert(app.to_ascii_lowercase()) && out.len() < cap {
-            out.push(app.to_string());
+    fn push_term(
+        out: &mut Vec<String>,
+        seen: &mut HashSet<String>,
+        raw: &str,
+        limit: usize,
+    ) {
+        if out.len() >= limit {
+            return;
         }
+        let clean = raw.trim();
+        if clean.len() < 2 || clean.len() > 42 {
+            return;
+        }
+        if seen.insert(clean.to_ascii_lowercase()) {
+            out.push(clean.to_string());
+        }
+    }
+
+    // 1. User-defined custom proper nouns / acronyms (always guaranteed!)
+    for term in custom_vocab {
+        push_term(&mut out, &mut seen, term, cap);
+    }
+
+    // 2. Live active window app name + capped visible #1..#N DOM element labels (reserve room for apps!)
+    let dom_budget = (out.len() + (cap / 2).max(40)).min(cap.saturating_sub(48).max(out.len()));
+    if let Some(s) = snap {
+        push_term(&mut out, &mut seen, &s.window.app, cap);
         for el in &s.elements {
-            if out.len() >= cap {
+            if out.len() >= dom_budget {
                 break;
             }
             if el.sensitive {
                 continue;
             }
-            let clean = el.name.trim();
-            if clean.len() < 2 || clean.len() > 42 {
+            push_term(&mut out, &mut seen, &el.name, dom_budget);
+        }
+    }
+
+    // 3. Core proper nouns (`Firefox`, `YouTube`, `GitHub`, `VS Code`, `Event Horizon`, ...)
+    for &proper in CORE_PROPER_NOUNS {
+        push_term(&mut out, &mut seen, proper, cap);
+    }
+
+    // 4. Installed desktop app names discovered on this machine
+    for app in installed_apps {
+        push_term(&mut out, &mut seen, app, cap);
+    }
+
+    // 5. Fill any remaining slots with core driving verbs/commands
+    for core in [
+        "click", "press", "open", "launch", "close", "scroll", "nudge", "confirm", "cancel",
+        "abort", "undo", "redo", "escape", "enter", "tab", "new tab", "close tab", "next tab",
+        "previous tab", "search", "minimize", "maximize", "explorer",
+    ] {
+        push_term(&mut out, &mut seen, core, cap);
+    }
+
+    out
+}
+
+/// Normalize frequent tiny-ASR proper-noun splits & phonetic confusions on word boundaries
+/// (e.g., "open fire fox" / "open firebox" -> "open Firefox", "git hub" -> "GitHub").
+pub fn normalize_asr_proper_nouns(raw: &str) -> String {
+    let mut s = raw.trim().to_string();
+    if s.is_empty() {
+        return s;
+    }
+
+    // Ordered longest-first so multi-word forms match cleanly before shorter substrings
+    const REPLACEMENTS: &[(&str, &str)] = &[
+        ("visual studio code", "VS Code"),
+        ("event horizon", "Event Horizon"),
+        ("gemini helium", "Gemini Helium"),
+        ("anti gravity", "Antigravity"),
+        ("google chrome", "Google Chrome"),
+        ("sublime text", "Sublime Text"),
+        ("fire folks", "Firefox"),
+        ("fire forks", "Firefox"),
+        ("fire facts", "Firefox"),
+        ("fire focks", "Firefox"),
+        ("fire box", "Firefox"),
+        ("fire fox", "Firefox"),
+        ("firebox", "Firefox"),
+        ("firefox", "Firefox"),
+        ("you tube", "YouTube"),
+        ("youtube", "YouTube"),
+        ("git hub", "GitHub"),
+        ("get hub", "GitHub"),
+        ("github", "GitHub"),
+        ("v s code", "VS Code"),
+        ("vs code", "VS Code"),
+        ("vscode", "VS Code"),
+        ("t three code", "T3 Code"),
+        ("t 3 code", "T3 Code"),
+        ("t3 code", "T3 Code"),
+        ("chat g p t", "ChatGPT"),
+        ("chat gpt", "ChatGPT"),
+        ("chat gbt", "ChatGPT"),
+        ("chatgpt", "ChatGPT"),
+        ("spot if i", "Spotify"),
+        ("spot a fy", "Spotify"),
+        ("spottify", "Spotify"),
+        ("spotify", "Spotify"),
+        ("sub lime", "Sublime"),
+        ("dis cord", "Discord"),
+        ("discord", "Discord"),
+        ("red dit", "Reddit"),
+        ("g mail", "Gmail"),
+        ("gee mail", "Gmail"),
+        ("wi fi", "Wi-Fi"),
+        ("blue tooth", "Bluetooth"),
+        ("g imp", "GIMP"),
+        ("o b s", "OBS"),
+    ];
+
+    for &(needle, replacement) in REPLACEMENTS {
+        s = replace_phrase_ci_word_boundary(&s, needle, replacement);
+    }
+    s
+}
+
+fn replace_phrase_ci_word_boundary(text: &str, needle_lc: &str, replacement: &str) -> String {
+    let lower = text.to_ascii_lowercase();
+    if !lower.contains(needle_lc) {
+        return text.to_string();
+    }
+    let bytes = text.as_bytes();
+    let lb = lower.as_bytes();
+    let nlen = needle_lc.len();
+    let mut out = String::with_capacity(text.len() + 8);
+    let mut i = 0;
+    while i < bytes.len() {
+        if i + nlen <= lb.len() && &lb[i..i + nlen] == needle_lc.as_bytes() {
+            let left_ok = i == 0 || !bytes[i - 1].is_ascii_alphanumeric();
+            let right_ok =
+                i + nlen == bytes.len() || !bytes[i + nlen].is_ascii_alphanumeric();
+            if left_ok && right_ok {
+                out.push_str(replacement);
+                i += nlen;
                 continue;
             }
-            let key = clean.to_ascii_lowercase();
-            if seen.insert(key) {
-                out.push(clean.to_string());
-            }
         }
+        // Advance one UTF-8 character safely
+        let ch = text[i..].chars().next().unwrap();
+        out.push(ch);
+        i += ch.len_utf8();
     }
-
-    // Fill remaining slots with high-value core computer-use driving vocabulary
-    for core in [
-        "click", "press", "open", "scroll", "nudge", "confirm", "cancel", "abort", "undo", "redo",
-        "escape", "enter", "tab", "close tab", "next tab", "previous tab", "search", "settings",
-        "explorer", "terminal",
-    ] {
-        if out.len() >= cap {
-            break;
-        }
-        if seen.insert(core.to_string()) {
-            out.push(core.to_string());
-        }
-    }
-
     out
 }
 
@@ -265,24 +438,32 @@ pub fn parse_tier0_with_context(
                         }
                     }
                 } else if *first != "enter" && !rest.is_empty() {
-                    let (clean_text, submit) = strip_trailing_submit(&rest);
-                    if !clean_text.is_empty() {
-                        let mut acts = vec![Action::TypeText { text: clean_text }];
-                        if submit {
-                            acts.push(Action::Wait { ms: 20 });
-                            acts.push(Action::KeyChord {
-                                keys: vec!["enter".into()],
-                            });
-                        }
-                        return finish(
-                            acts,
-                            None,
+                    let rest_lc = rest.to_ascii_lowercase();
+                    // Don't hijack natural multi-step sentences like "type in the search bar and press enter"
+                    let looks_like_instruction = rest_lc.starts_with("in the ")
+                        || rest_lc.starts_with("into the ")
+                        || rest_lc.starts_with("of ")
+                        || rest_lc.contains(" and then ");
+                    if !looks_like_instruction {
+                        let (clean_text, submit) = strip_trailing_submit(&rest);
+                        if !clean_text.is_empty() {
+                            let mut acts = vec![Action::TypeText { text: clean_text }];
                             if submit {
-                                "direct type_text + enter reflex"
-                            } else {
-                                "direct type_text reflex"
-                            },
-                        );
+                                acts.push(Action::Wait { ms: 20 });
+                                acts.push(Action::KeyChord {
+                                    keys: vec!["enter".into()],
+                                });
+                            }
+                            return finish(
+                                acts,
+                                None,
+                                if submit {
+                                    "direct type_text + enter reflex"
+                                } else {
+                                    "direct type_text reflex"
+                                },
+                            );
+                        }
                     }
                 }
             }
@@ -423,6 +604,8 @@ pub struct VoiceRouter {
     profiles: ProfileRegistry,
     init_error: Option<String>,
     language: Option<String>,
+    custom_vocabulary: Vec<String>,
+    installed_apps: Vec<String>,
     last_bias_terms: Vec<String>,
     pub last_transcript: Option<String>,
     pub last_tier: Option<u8>,
@@ -437,7 +620,9 @@ impl VoiceRouter {
             profiles: ProfileRegistry::default(),
             init_error: Some("tier0-only mode".into()),
             language: Some("en".into()),
-            last_bias_terms: extract_bias_keywords(None, 64),
+            custom_vocabulary: Vec::new(),
+            installed_apps: Vec::new(),
+            last_bias_terms: extract_bias_keywords(None, 160),
             last_transcript: None,
             last_tier: None,
             last_route_ms: None,
@@ -452,6 +637,9 @@ impl VoiceRouter {
             Some(cfg.language.trim().to_string())
         };
         let profiles = ProfileRegistry::default();
+        let custom_vocab = cfg.custom_vocabulary.clone();
+        let initial_bias =
+            extract_bias_keywords_with_extras(None, &custom_vocab, &[], cfg.dynamic_bias_max_terms);
 
         match CactusEngine::load_from_dir(dir, cfg.threads) {
             Ok(engine) => Self {
@@ -459,7 +647,9 @@ impl VoiceRouter {
                 profiles,
                 init_error: None,
                 language: lang,
-                last_bias_terms: extract_bias_keywords(None, cfg.dynamic_bias_max_terms),
+                custom_vocabulary: custom_vocab,
+                installed_apps: Vec::new(),
+                last_bias_terms: initial_bias,
                 last_transcript: None,
                 last_tier: None,
                 last_route_ms: None,
@@ -475,13 +665,32 @@ impl VoiceRouter {
                     profiles,
                     init_error: Some(e.to_string()),
                     language: lang,
-                    last_bias_terms: extract_bias_keywords(None, cfg.dynamic_bias_max_terms),
+                    custom_vocabulary: custom_vocab,
+                    installed_apps: Vec::new(),
+                    last_bias_terms: initial_bias,
                     last_transcript: None,
                     last_tier: None,
                     last_route_ms: None,
                 }
             }
         }
+    }
+
+    /// Update installed desktop app names & custom user vocabulary for Whistle ASR proper-noun biasing.
+    pub fn set_vocabulary_context(
+        &mut self,
+        custom_vocab: Vec<String>,
+        installed_apps: Vec<String>,
+        max_terms: usize,
+    ) {
+        self.custom_vocabulary = custom_vocab;
+        self.installed_apps = installed_apps;
+        self.last_bias_terms = extract_bias_keywords_with_extras(
+            None,
+            &self.custom_vocabulary,
+            &self.installed_apps,
+            max_terms,
+        );
     }
 
     /// Ultra-fast Tier 0 + App Profile check using ONLY `active_window` (ZERO UIA tree walk!).
@@ -579,7 +788,12 @@ impl VoiceRouter {
 
     /// Update dynamic Whistle keyword biasing and proactively warm Needle's DOM schema cache.
     pub fn observe_snapshot(&mut self, snap: &UiSnapshot, max_terms: usize) {
-        self.last_bias_terms = extract_bias_keywords(Some(snap), max_terms);
+        self.last_bias_terms = extract_bias_keywords_with_extras(
+            Some(snap),
+            &self.custom_vocabulary,
+            &self.installed_apps,
+            max_terms,
+        );
     }
 
     /// Enroll one spoken reflex utterance into Whistle's `80 ms` speech-embedding `ReflexLibrary`.
@@ -595,7 +809,7 @@ impl VoiceRouter {
         engine.enroll_speech_reflex(command, pcm_16k)
     }
 
-    /// Transcribe 16 kHz mono audio with dynamic `#1..#N` keyword biasing (used for Flow 2 voice steering).
+    /// Transcribe 16 kHz mono audio with dynamic `#1..#N` + installed-app keyword biasing.
     pub fn transcribe_audio(
         &mut self,
         pcm_16k: &[f32],
@@ -603,7 +817,12 @@ impl VoiceRouter {
         max_bias_terms: usize,
     ) -> Result<String, CactusError> {
         if let Some(s) = snap {
-            self.last_bias_terms = extract_bias_keywords(Some(s), max_bias_terms);
+            self.last_bias_terms = extract_bias_keywords_with_extras(
+                Some(s),
+                &self.custom_vocabulary,
+                &self.installed_apps,
+                max_bias_terms,
+            );
         }
         let engine = self
             .cactus
@@ -615,19 +834,21 @@ impl VoiceRouter {
             &self.last_bias_terms,
             false,
         )?;
-        Ok(transcript.text.trim().to_string())
+        Ok(normalize_asr_proper_nouns(&transcript.text))
     }
 
     /// Feed an incremental ~240 ms 16 kHz PCM chunk into Whistle's streaming decoder for live
-    /// word-by-word transcript display inside the floating Skydive pill.
-    /// Returns `Some((confirmed_text, pending_text))` when Whistle is loaded.
+    /// word-by-word transcript display inside the floating Command Bar.
     pub fn stream_transcribe_chunk(&mut self, pcm_16k: &[f32]) -> Option<(String, String)> {
         let engine = self.cactus.as_mut()?;
         if !engine.whistle_loaded() {
             return None;
         }
         match engine.stream_process(pcm_16k, self.language.as_deref(), &self.last_bias_terms) {
-            Ok(chunk) => Some((chunk.text.trim().to_string(), chunk.pending.trim().to_string())),
+            Ok(chunk) => Some((
+                normalize_asr_proper_nouns(&chunk.text),
+                normalize_asr_proper_nouns(&chunk.pending),
+            )),
             Err(e) => {
                 tracing::debug!(error = %e, "Whistle stream chunk skip");
                 None
@@ -645,7 +866,7 @@ impl VoiceRouter {
     }
 
     /// Route a raw 16 kHz mono float32 spoken utterance through:
-    /// Tier 0A (Whistle 80 ms speech embeddings) -> Whistle ASR (with `#N` keyword biasing)
+    /// Tier 0A (Whistle 80 ms speech embeddings) -> Whistle ASR (with `#N` + proper-noun keyword biasing)
     /// -> Tier 0B (deterministic reflexes) -> Tier 1 (Needle 3 SAN).
     pub fn route_audio(
         &mut self,
@@ -656,7 +877,12 @@ impl VoiceRouter {
     ) -> Result<RouteDecision, CactusError> {
         let t_total = Instant::now();
         if let Some(s) = snap {
-            self.last_bias_terms = extract_bias_keywords(Some(s), max_bias_terms);
+            self.last_bias_terms = extract_bias_keywords_with_extras(
+                Some(s),
+                &self.custom_vocabulary,
+                &self.installed_apps,
+                max_bias_terms,
+            );
         }
 
         // 1. Tier 0A: Direct 80 ms speech-embedding reflex matcher for short utterances (<= 1.6 s)
@@ -684,7 +910,7 @@ impl VoiceRouter {
             }
         }
 
-        // 2. Whistle ASR with dynamic #1..#N UI label keyword biasing
+        // 2. Whistle ASR with dynamic #1..#N + installed-app proper-noun keyword biasing
         let engine = self
             .cactus
             .as_mut()
@@ -695,7 +921,7 @@ impl VoiceRouter {
             &self.last_bias_terms,
             false,
         )?;
-        let text = transcript.text.trim().to_string();
+        let text = normalize_asr_proper_nouns(&transcript.text);
         if text.is_empty() {
             let dec = RouteDecision {
                 transcript: String::new(),
@@ -737,20 +963,38 @@ impl VoiceRouter {
             return dec;
         }
 
-        // Fast-path straight to warm Tier 2 (skipping ~150ms CPU Needle 3 call) for obvious
-        // multi-step compound spoken goals or opaque canvas/game windows where DOM labels are absent.
+        // Fast-path straight to the smart AI Brain (Gemini Helium / Local Tier 2), skipping tiny
+        // Needle 3 whenever the user speaks a natural conversational request, question, search,
+        // compound multi-step goal, or opaque canvas/game window — prevents wrong local guesses!
         let lc_trimmed = text.trim().to_ascii_lowercase();
         let word_count = lc_trimmed.split_whitespace().count();
-        let is_compound_goal = word_count >= 6
+        let is_compound_goal = word_count >= 5
             && (lc_trimmed.contains(" and ")
                 || lc_trimmed.contains(" then ")
                 || lc_trimmed.contains(" until "));
+        let is_conversational_intent = word_count >= 5
+            || lc_trimmed.starts_with("find ")
+            || lc_trimmed.starts_with("search ")
+            || lc_trimmed.starts_with("look ")
+            || lc_trimmed.starts_with("check ")
+            || lc_trimmed.starts_with("show me ")
+            || lc_trimmed.starts_with("write ")
+            || lc_trimmed.starts_with("reply ")
+            || lc_trimmed.starts_with("send ")
+            || lc_trimmed.starts_with("summarize ")
+            || lc_trimmed.starts_with("what ")
+            || lc_trimmed.starts_with("where ")
+            || lc_trimmed.starts_with("how ")
+            || lc_trimmed.starts_with("why ")
+            || lc_trimmed.starts_with("help ");
         let is_opaque = snap.map(|s| s.dom_opaque).unwrap_or(false);
-        if is_compound_goal || is_opaque {
+        if is_compound_goal || is_conversational_intent || is_opaque {
             let reason = if is_compound_goal {
-                "multi-step voice goal routed directly to Tier 2"
+                "multi-step voice goal routed directly to AI Brain"
+            } else if is_conversational_intent {
+                "natural-language request routed directly to AI Brain"
             } else {
-                "opaque viewport routed directly to Tier 2 vision"
+                "opaque viewport routed directly to AI vision"
             };
             let dec = RouteDecision {
                 transcript: text.trim().to_string(),
@@ -1264,7 +1508,7 @@ fn find_unique_element_match(
 
 fn clean_window_target(raw: &str) -> Option<String> {
     let mut s = raw.trim();
-    for pre in ["the ", "my "] {
+    for pre in ["on ", "to ", "the ", "my "] {
         if let Some(rest) = s.strip_prefix(pre) {
             s = rest.trim();
         }
@@ -1353,10 +1597,19 @@ fn parse_window_control_reflex(joined: &str) -> Option<(WindowOp, Option<String>
 }
 
 fn parse_window_focus_reflex(joined: &str) -> Option<String> {
+    // Let compound goals ("focus firefox and open youtube") pass intact to the AI Brain!
+    if joined.contains(" and ") || joined.contains(" then ") {
+        return None;
+    }
     let rest = joined
-        .strip_prefix("switch to ")
+        .strip_prefix("switch over to ")
+        .or_else(|| joined.strip_prefix("switch to "))
+        .or_else(|| joined.strip_prefix("go back to "))
+        .or_else(|| joined.strip_prefix("focus on "))
         .or_else(|| joined.strip_prefix("focus "))
         .or_else(|| joined.strip_prefix("bring up "))
+        .or_else(|| joined.strip_prefix("pull up "))
+        .or_else(|| joined.strip_prefix("jump to "))
         .or_else(|| joined.strip_prefix("show window "))?;
     let cleaned = clean_window_target(rest)?;
     let wc = cleaned.split_whitespace().count();
@@ -1538,6 +1791,10 @@ fn split_leading_known_app(s: &str) -> Option<(&'static str, &str)> {
 }
 
 fn parse_app_launch_reflex(joined: &str) -> Option<String> {
+    // Never truncate multi-step goals ("open firefox and go to github") into a bare launch!
+    if joined.contains(" and ") || joined.contains(" then ") {
+        return None;
+    }
     if let Some(rest) = joined
         .strip_prefix("launch ")
         .or_else(|| joined.strip_prefix("start app "))
@@ -1958,5 +2215,73 @@ mod tests {
             }
         );
         assert_eq!(scoped.actions[2], Action::KeyChord { keys: vec!["ctrl".into(), "t".into()] });
+    }
+
+    #[test]
+    fn proper_noun_asr_normalization_and_bias_budget_preserve_firefox() {
+        assert_eq!(normalize_asr_proper_nouns("open fire fox"), "open Firefox");
+        assert_eq!(normalize_asr_proper_nouns("launch firebox please"), "launch Firefox please");
+        assert_eq!(normalize_asr_proper_nouns("go to git hub"), "go to GitHub");
+        assert_eq!(normalize_asr_proper_nouns("open v s code"), "open VS Code");
+        assert_eq!(normalize_asr_proper_nouns("ask gemini helium"), "ask Gemini Helium");
+
+        // Even with 120 noisy DOM elements, Firefox + custom vocab + installed apps MUST remain in bias list!
+        let mut snap = UiSnapshot {
+            snapshot_id: 1,
+            window: WindowInfo {
+                id: "w1".into(),
+                pid: 1,
+                app: "t3code".into(),
+                title: "T3 Code".into(),
+                bounds: Rect { x: 0, y: 0, w: 1200, h: 800 },
+                is_elevated: false,
+            },
+            elements: Vec::new(),
+            truncated: false,
+            dom_opaque: false,
+            hash: "h".into(),
+            elapsed_ms: 1.0,
+        };
+        for i in 1..=120 {
+            snap.elements.push(UiElement {
+                id: i,
+                role: "button".into(),
+                name: format!("Item Button {i}"),
+                bounds: Rect { x: 0, y: 0, w: 40, h: 20 },
+                actions: vec!["press".into()],
+                focused: false,
+                enabled: true,
+                sensitive: false,
+            });
+        }
+        let terms = extract_bias_keywords_with_extras(
+            Some(&snap),
+            &["MyCustomApp".into()],
+            &["Ptyxis".into(), "Signal".into()],
+            140,
+        );
+        assert!(terms.iter().any(|t| t == "MyCustomApp"));
+        assert!(terms.iter().any(|t| t == "Firefox"));
+        assert!(terms.iter().any(|t| t == "Ptyxis"));
+        assert!(terms.iter().any(|t| t == "Signal"));
+
+        // "Focus on firefox" (and phonetic split "focus on fire fox") must route at Tier 0 -> WindowControl Focus 'firefox'
+        let feel = FeelConfig::default();
+        let mut router = VoiceRouter::new_tier0_only();
+        let dec = router.route_text(&normalize_asr_proper_nouns("Focus on fire fox"), None, &feel);
+        assert_eq!(dec.tier, 0);
+        assert_eq!(
+            dec.actions,
+            vec![Action::WindowControl {
+                op: WindowOp::Focus,
+                target: Some("firefox".into()),
+            }]
+        );
+
+        // Compound & conversational goals must NOT be hijacked/truncated by Tier 0 — escalate cleanly!
+        let compound = router.route_text("open firefox and search for rust", None, &feel);
+        assert!(compound.escalated, "compound goal must escalate to AI Brain");
+        let conv = router.route_text("check my messages on signal", None, &feel);
+        assert!(conv.escalated, "conversational request must escalate to AI Brain");
     }
 }

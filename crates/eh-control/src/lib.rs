@@ -181,10 +181,16 @@ impl Controller {
     pub fn with_components(
         os: Box<dyn OsBackend>,
         overlay: Box<dyn OverlaySink>,
-        router: VoiceRouter,
+        mut router: VoiceRouter,
         config: EventHorizonConfig,
     ) -> Self {
         overlay.set_dry_run(config.safety.dry_run);
+        let installed_apps = os.installed_app_names();
+        router.set_vocabulary_context(
+            config.voice.custom_vocabulary.clone(),
+            installed_apps,
+            config.voice.dynamic_bias_max_terms,
+        );
         let jsonl = if config.telemetry.persist_jsonl {
             Some("event-horizon-traces.jsonl".into())
         } else {
@@ -286,27 +292,81 @@ impl Controller {
         self.live_transcript.clear();
         self.live_pending.clear();
         self.router.stream_transcribe_reset();
-        if self.config.feel.barge_in_enabled {
-            self.bump_intent_epoch();
-            if let Some(ref mut g) = self.guided {
-                if g.active && g.inflight_epoch.is_some() {
-                    g.inflight_epoch = None;
-                    g.cancelled_decodes += 1;
-                    self.phase = SessionPhase::Steering;
-                }
-            }
+        // NOTE: Do NOT call `bump_intent_epoch()` on raw VAD energy onset (`SpeechStart`) —
+        // ambient breaths, fan pulses, or desk taps would otherwise abort in-flight Gemini Helium
+        // / LLM turns mid-execution! Explicit spoken "stop"/"abort"/"cancel" still interrupts
+        // immediately in `handle_voice_stream_chunk()`, and full steering utterances preempt
+        // cleanly inside `steer_session()`.
+        if self.config.feel.barge_in_enabled && !self.has_active_guided_session() {
+            self.overlay.cursor_wake_speaking();
             self.overlay
                 .set_voice_banner(Some("MIC: SPEAKING...".into()), None);
         }
     }
 
-    /// Feed a live ~240 ms PCM chunk while speaking so the floating Skydive pill renders real-time words.
+    /// Feed a live ~240 ms PCM chunk while speaking so the floating pill renders real-time words.
     pub fn handle_voice_stream_chunk(&mut self, pcm_16k: &[f32]) {
         if let Some((confirmed, pending)) = self.router.stream_transcribe_chunk(pcm_16k) {
             if !confirmed.is_empty() {
                 self.live_transcript = confirmed;
             }
             self.live_pending = pending;
+
+            // Instant voice abort reflex when the user explicitly says "stop"/"abort"/"cancel"
+            // while an autonomous/guided AI Brain turn is running.
+            if self.config.feel.barge_in_enabled && self.has_active_guided_session() {
+                let live_lc = format!("{} {}", self.live_transcript, self.live_pending)
+                    .trim()
+                    .trim_matches(|c: char| !c.is_alphanumeric() && !c.is_whitespace())
+                    .to_ascii_lowercase();
+                if matches!(
+                    live_lc.as_str(),
+                    "stop" | "abort" | "cancel" | "halt" | "stop now" | "emergency stop"
+                ) {
+                    let _ = self.abort_now("voice barge-in stop");
+                }
+            }
+        }
+    }
+
+    /// Human-readable active brain status message for the Command Bar (never hardcoded to Bonsai).
+    fn active_brain_thinking_label(&self) -> String {
+        match self.config.primary_brain {
+            eh_core::PrimaryBrain::Acp => {
+                let raw = self
+                    .config
+                    .acp
+                    .model
+                    .as_deref()
+                    .filter(|s| !s.trim().is_empty())
+                    .unwrap_or("gemini-helium");
+                let nice = match raw {
+                    "gemini-helium" => "Gemini Helium",
+                    "gemini-4-neon" => "Gemini Neon",
+                    "gemini-4-carbon" => "Gemini Carbon",
+                    "gemini-4-hydrogen" => "Gemini Hydrogen",
+                    other => other,
+                };
+                format!("Asking {nice}...")
+            }
+            eh_core::PrimaryBrain::Tier3Api => {
+                let model = self.config.tier3.model.trim();
+                if model.is_empty() {
+                    "Asking Cloud AI...".into()
+                } else {
+                    format!("Asking {model}...")
+                }
+            }
+            eh_core::PrimaryBrain::Local => {
+                let model = self
+                    .config
+                    .tier2
+                    .model
+                    .as_deref()
+                    .filter(|s| !s.trim().is_empty())
+                    .unwrap_or("Local AI");
+                format!("Thinking with {model}...")
+            }
         }
     }
 
@@ -352,6 +412,12 @@ impl Controller {
             max_badges: Some(cfg.overlay.max_badges),
             badge_scale: Some(cfg.overlay.badge_scale),
         });
+        let installed_apps = self.os.installed_app_names();
+        self.router.set_vocabulary_context(
+            cfg.voice.custom_vocabulary.clone(),
+            installed_apps,
+            cfg.voice.dynamic_bias_max_terms,
+        );
         self.config = cfg;
     }
 
@@ -396,6 +462,8 @@ impl Controller {
             "aborted"
         } else if speaking {
             "speaking"
+        } else if self.phase == SessionPhase::Paused {
+            "paused"
         } else if session_inflight_tier2 || matches!(self.phase, SessionPhase::Planning | SessionPhase::Escalating) {
             "thinking"
         } else if session_active || matches!(self.phase, SessionPhase::Executing | SessionPhase::Verifying) {
@@ -631,7 +699,7 @@ impl Controller {
                 .map(|e| e.summary.clone())
                 .unwrap_or_else(|| {
                     if resp.escalated {
-                        "Escalating to Bonsai 27B...".into()
+                        self.active_brain_thinking_label()
                     } else {
                         resp.rationale.clone()
                     }
@@ -680,6 +748,7 @@ impl Controller {
                             confidence: conf,
                             confirmed: true,
                             allow_live: allow_live || orig_live,
+                            from_agent: false,
                         }) {
                             Ok(r) => executions.push(r),
                             Err(e) => executions.push(ExecuteActionResponse {
@@ -736,6 +805,7 @@ impl Controller {
                         confidence: decision.confidence,
                         confirmed,
                         allow_live,
+                        from_agent: false,
                     }) {
                         Ok(res) => executions.push(res),
                         Err(e) => executions.push(ExecuteActionResponse {
@@ -781,6 +851,7 @@ impl Controller {
                         confidence: decision.confidence,
                         confirmed,
                         allow_live,
+                        from_agent: false,
                     }) {
                         Ok(res) => executions.push(res),
                         Err(e) => executions.push(ExecuteActionResponse {
@@ -806,6 +877,7 @@ impl Controller {
                             confidence: decision.confidence,
                             confirmed,
                             allow_live,
+                            from_agent: false,
                         }) {
                             Ok(res) => {
                                 if res.awaiting_confirm {
@@ -1108,7 +1180,8 @@ impl Controller {
         &mut self,
         params: ExecuteActionParams,
     ) -> Result<ExecuteActionResponse, ControlError> {
-        self.execute_action_internal(params, true)
+        let bump_epoch = !params.from_agent;
+        self.execute_action_internal(params, bump_epoch)
     }
 
     fn execute_action_internal(
@@ -1261,10 +1334,12 @@ impl Controller {
                 });
             }
             Action::KeyChord { keys } => {
+                target_point = self.focused_or_window_point();
                 action_summary = format!("key_chord [{}]", keys.join("+"));
                 low_level_event = Some(LowLevelEvent::KeyChord { keys: keys.clone() });
             }
             Action::KeyHold { keys, hold_ms } => {
+                target_point = self.focused_or_window_point();
                 action_summary = format!("key_hold [{}] ({hold_ms}ms)", keys.join("+"));
                 low_level_event = Some(LowLevelEvent::KeyHold {
                     keys: keys.clone(),
@@ -1272,6 +1347,7 @@ impl Controller {
                 });
             }
             Action::TypeText { text } => {
+                target_point = self.focused_or_window_point();
                 action_summary = format!("type_text ({} chars)", text.chars().count());
                 low_level_event = Some(LowLevelEvent::TypeText { text: text.clone() });
             }
@@ -1282,6 +1358,11 @@ impl Controller {
                 });
             }
             Action::WindowControl { op, target } => {
+                if *op == eh_core::WindowOp::Focus {
+                    if let Some(ref t) = target {
+                        target_point = self.os.resolve_focus_target(t);
+                    }
+                }
                 action_summary = match target {
                     Some(t) => format!("{op:?} window '{t}'").to_ascii_lowercase(),
                     None => format!("{op:?} active window").to_ascii_lowercase(),
@@ -1292,6 +1373,7 @@ impl Controller {
                 });
             }
             Action::LaunchApp { query } => {
+                target_point = self.os.resolve_focus_target(query);
                 action_summary = format!("launch_app '{query}'");
                 low_level_event = Some(LowLevelEvent::LaunchApp {
                     query: query.clone(),
@@ -1428,6 +1510,35 @@ impl Controller {
             return Err(ControlError::Aborted(cur_abort));
         }
 
+        // Pre-action kinetic choreography: launch the Black-Hole cursor swoop right BEFORE
+        // injecting so the user sees the comet arc glide cleanly into the target as it acts!
+        let mut animated_cursor_pre = false;
+        if let Action::Scroll { dx, dy, at, .. } = &params.action {
+            self.overlay.cursor_scroll_flick(*dx, *dy, *at);
+            animated_cursor_pre = true;
+        } else if let Some(pt) = target_point {
+            let ripple = matches!(
+                params.action,
+                Action::Press { .. }
+                    | Action::SetValue { .. }
+                    | Action::PointerClick { .. }
+                    | Action::PointerDrag { .. }
+                    | Action::WindowControl { .. }
+                    | Action::LaunchApp { .. }
+            );
+            self.overlay.cursor_fly_to(
+                pt,
+                eh_overlay::AgentCursorMood::Acting,
+                Some(short_label(&action_summary, 28)),
+                ripple,
+                false,
+            );
+            animated_cursor_pre = true;
+            if self.overlay.status().enabled && self.os.capabilities().platform != "mock" {
+                std::thread::sleep(Duration::from_millis(85));
+            }
+        }
+
         let mut inject_ms = 0.0;
         if let Some(ev) = low_level_event {
             let t_inj = Instant::now();
@@ -1435,18 +1546,25 @@ impl Controller {
             inject_ms = t_inj.elapsed().as_secs_f64() * 1000.0;
         }
 
-        self.overlay.show_highlight(
-            TargetHighlight {
-                kind: HighlightKind::Live,
-                bounds: target_bounds,
-                point: target_point,
-                label: action_summary.clone(),
-            },
-            false,
-        );
+        if !animated_cursor_pre {
+            self.overlay.show_highlight(
+                TargetHighlight {
+                    kind: HighlightKind::Live,
+                    bounds: target_bounds,
+                    point: target_point,
+                    label: action_summary.clone(),
+                },
+                false,
+            );
+        }
 
         self.state_seq += 1;
-        self.phase = SessionPhase::Idle;
+        // Preserve active guided/ACP session state when an agent MCP tool runs mid-turn!
+        if params.from_agent && self.has_active_guided_session() {
+            self.phase = SessionPhase::Executing;
+        } else {
+            self.phase = SessionPhase::Idle;
+        }
         let elapsed_ms = round2(t_total.elapsed().as_secs_f64() * 1000.0);
 
         self.recorder.record(ActionTrace {
@@ -1477,6 +1595,22 @@ impl Controller {
             elapsed_ms,
             refreshed_snapshot,
         })
+    }
+
+    fn focused_or_window_point(&self) -> Option<(i32, i32)> {
+        if let Some(ref snap) = self.last_snapshot {
+            if let Some(el) = snap.elements.iter().find(|e| e.focused && e.bounds.is_valid()) {
+                return Some(el.bounds.center());
+            }
+            if snap.window.bounds.is_valid() {
+                return Some(snap.window.bounds.center());
+            }
+        }
+        self.os
+            .active_window()
+            .ok()
+            .filter(|w| w.bounds.is_valid())
+            .map(|w| w.bounds.center())
     }
 
     fn resolve_and_verify(
@@ -1687,6 +1821,7 @@ impl Controller {
                         confidence: res.confidence,
                         confirmed,
                         allow_live,
+                        from_agent: false,
                     },
                     false,
                 ) {
@@ -1790,7 +1925,15 @@ impl Controller {
         } else {
             self.snapshot_dom(None, None).ok()
         };
-        let (frame, vis) = self.observe_visual_state(snap.as_ref(), vision_mode, false);
+        let effective_vision_mode = if self.config.primary_brain == eh_core::PrimaryBrain::Acp
+            && self.config.acp.allow_screenshots
+            && vision_mode != VisionFallbackMode::Off
+        {
+            VisionFallbackMode::Clean
+        } else {
+            vision_mode
+        };
+        let (frame, vis) = self.observe_visual_state(snap.as_ref(), effective_vision_mode, false);
         let used_vision = frame.is_some();
 
         let goal = params.prompt.trim().to_string();
@@ -1850,6 +1993,8 @@ impl Controller {
         self.guided = Some(session);
         self.phase = SessionPhase::Planning;
 
+        self.overlay
+            .cursor_start_thinking(Some(self.active_brain_thinking_label()));
         self.overlay.set_voice_banner(
             Some(format!(
                 "GUIDED [0/{max_steps}]{}: \"{}\"",
@@ -2128,6 +2273,7 @@ impl Controller {
                             confidence: t0_dec.confidence,
                             confirmed: false,
                             allow_live: eff_live,
+                            from_agent: false,
                         },
                         false,
                     ) {
@@ -2273,6 +2419,7 @@ impl Controller {
                         confidence: conf,
                         confirmed: true,
                         allow_live: eff_live,
+                        from_agent: false,
                     },
                     false,
                 ) {
@@ -2471,12 +2618,29 @@ impl Controller {
                 };
             }
             Err(e) => {
+                let raw_err = e.to_string();
+                let lc_err = raw_err.to_ascii_lowercase();
+                let friendly = if lc_err.contains("authentication required") || lc_err.contains("acp login") {
+                    "Antigravity login needed — run `eh-cli acp login`".to_string()
+                } else if matches!(e, LlmError::NotFound(_) | LlmError::Disabled) {
+                    "No AI model configured — click ⚙ Settings (AGY Gemini Helium, Nanbeige, or Bonsai)".to_string()
+                } else {
+                    format!("AI error: {}", short_label(&raw_err, 88))
+                };
+                tracing::warn!(session_id, error = %raw_err, "Guided session failed; returning cleanly to Idle");
                 if let Some(ref mut g) = self.guided {
-                    g.push_history(format!("TIER 2 ERROR: {e}"));
+                    g.active = false;
+                    g.inflight_epoch = None;
+                    g.last_plan_summary = Some(friendly.clone());
+                    g.completed_summary = Some(friendly.clone());
+                    g.push_history(format!("PLANNER ERROR: {raw_err}"));
                 }
-                self.phase = SessionPhase::Paused;
+                self.last_action_summary = friendly.clone();
+                self.last_action_unix_ms = ActionTrace::now_ms();
+                self.phase = SessionPhase::Idle;
+                self.overlay.cursor_hide();
                 self.overlay.set_voice_banner(
-                    Some(format!("T2 PAUSED: {}", short_label(&e.to_string(), 36))),
+                    Some(short_label(&friendly, 48)),
                     Some(4000),
                 );
                 return GuidedStepOutcome::Idle;
@@ -2594,6 +2758,8 @@ impl Controller {
                         g.last_plan_summary = Some(format!("Complete: {summary}"));
                         g.push_history(format!("COMPLETE: {summary}"));
                     }
+                    self.last_action_summary = summary.clone();
+                    self.last_action_unix_ms = ActionTrace::now_ms();
                     self.phase = SessionPhase::Idle;
                     self.overlay.set_voice_banner(
                         Some(format!("GUIDED DONE: {}", short_label(summary, 36))),
@@ -2648,6 +2814,7 @@ impl Controller {
                         confidence: plan.confidence,
                         confirmed: false,
                         allow_live,
+                        from_agent: false,
                     },
                     false,
                 ) {
@@ -2883,7 +3050,16 @@ impl Controller {
             }
         }
 
-        let (mut frame, mut vis) = self.observe_visual_state(snap.as_ref(), vision_mode, true);
+        let effective_vision_mode = if self.config.primary_brain == eh_core::PrimaryBrain::Acp
+            && self.config.acp.allow_screenshots
+            && vision_mode != VisionFallbackMode::Off
+        {
+            VisionFallbackMode::Clean
+        } else {
+            vision_mode
+        };
+        let (mut frame, mut vis) =
+            self.observe_visual_state(snap.as_ref(), effective_vision_mode, true);
 
         // SIAN Tier 1.5 real-time safety-blocker watchdog (UAC / login / CAPTCHA)
         if let Some(ref v) = vis {
@@ -3263,6 +3439,7 @@ impl Controller {
                         confidence: res.confidence,
                         confirmed,
                         allow_live,
+                        from_agent: false,
                     },
                     false,
                 ) {
@@ -3985,12 +4162,19 @@ mod tests {
             sensitive: false,
         });
 
-        let cfg = EventHorizonConfig::default();
+        let mut cfg = EventHorizonConfig::default();
         assert!(!cfg.safety.dry_run);
         assert!(!cfg.safety.require_confirmation);
         assert!(!cfg.safety.enforce_allowed_apps);
         assert_eq!(cfg.safety.same_state_loop_limit, 0);
         assert!(!cfg.jepa.auto_pause_on_blocker);
+        assert_eq!(cfg.primary_brain, eh_core::PrimaryBrain::Acp);
+        assert!(cfg.acp.enabled);
+        assert_eq!(cfg.acp.preset, "antigravity");
+        assert_eq!(cfg.acp.model.as_deref(), Some("gemini-helium"));
+        // Disable ACP inside this local-only Tier 2 continuation unit test so low-confidence Tier 2
+        // continues locally instead of escalating to ACP.
+        cfg.acp.enabled = false;
 
         let mut ctrl = Controller::new(Box::new(mock), cfg).with_perception(Box::new(
             MockJepaPerception {
@@ -4012,6 +4196,7 @@ mod tests {
                 confidence: 0.9,
                 confirmed: false,
                 allow_live: false,
+                from_agent: false,
             })
             .unwrap();
         assert!(r_set.executed);
@@ -4028,6 +4213,7 @@ mod tests {
                 confidence: 0.9,
                 confirmed: false,
                 allow_live: false,
+                from_agent: false,
             })
             .unwrap();
         assert!(r_del.executed);
@@ -4106,6 +4292,7 @@ mod tests {
                 confidence: 1.0,
                 confirmed: false,
                 allow_live: false,
+                from_agent: false,
             })
             .unwrap();
         assert!(res.dry_run);
@@ -4124,6 +4311,7 @@ mod tests {
                 confidence: 0.99,
                 confirmed: false,
                 allow_live: true,
+                from_agent: false,
             })
             .unwrap();
         assert!(!res_del.executed);
@@ -4143,6 +4331,7 @@ mod tests {
                 confidence: 1.0,
                 confirmed: false,
                 allow_live: true,
+                from_agent: false,
             })
             .unwrap();
         assert!(!res_pw.executed);
@@ -4167,6 +4356,7 @@ mod tests {
                 confidence: 1.0,
                 confirmed: false,
                 allow_live: true,
+                from_agent: false,
             })
             .unwrap_err();
         assert!(err.to_string().contains("stale element"));
@@ -4664,7 +4854,9 @@ mod tests {
 
     #[test]
     fn need_vision_upgrades_session_to_clean_and_invalid_json_self_heals() {
-        let mut ctrl = Controller::new(Box::new(MockOsBackend::new()), EventHorizonConfig::default());
+        let mut cfg = EventHorizonConfig::default();
+        cfg.primary_brain = eh_core::PrimaryBrain::Local;
+        let mut ctrl = Controller::new(Box::new(MockOsBackend::new()), cfg);
 
         // Start in Auto vision mode on a DOM-rich mock window -> starts DOM-only (no frame attached)
         let (_st, req0) = ctrl.start_guided_session(SessionStartParams {
@@ -4852,5 +5044,85 @@ mod tests {
         }
         assert_eq!(turns, 5);
         assert!(!ctrl.has_active_guided_session());
+    }
+
+    #[test]
+    fn planner_error_ends_guided_session_cleanly_instead_of_sticking_at_step_zero() {
+        let mut ctrl = Controller::new(Box::new(MockOsBackend::new()), EventHorizonConfig::default());
+        let (_st, req0) = ctrl.start_guided_session(SessionStartParams {
+            mode: ControlMode::Guided,
+            prompt: "open dark theme settings".into(),
+            max_steps: Some(60),
+            vision_mode: Some(VisionFallbackMode::Off),
+            allow_live: true,
+        });
+        let req0 = req0.expect("guided request");
+        assert!(ctrl.has_active_guided_session());
+
+        let outcome = ctrl.apply_guided_tier2_result(
+            req0.session_id,
+            req0.intent_epoch,
+            req0.abort_epoch,
+            Err(LlmError::Http("ACP error in session/new: Authentication required".into())),
+        );
+        assert!(matches!(outcome, GuidedStepOutcome::Idle));
+        assert!(
+            !ctrl.has_active_guided_session(),
+            "failed planner must clear active session instead of sticking at Step 0/60"
+        );
+        assert_eq!(ctrl.status().phase, SessionPhase::Idle);
+        let ui = ctrl.build_ui_state(
+            true,
+            false,
+            0.0,
+            None,
+            &Tier2StatusResponse::default(),
+        );
+        assert!(!ui.session_active);
+        assert_ne!(ui.ui_mood, "acting");
+        assert!(
+            ui.last_action_summary.contains("eh-cli acp login"),
+            "got summary: {}",
+            ui.last_action_summary
+        );
+    }
+
+    #[test]
+    fn agent_mcp_execute_action_does_not_cancel_parent_guided_session() {
+        let mut ctrl = Controller::new(Box::new(MockOsBackend::new()), EventHorizonConfig::default());
+        let (_st, req0) = ctrl.start_guided_session(SessionStartParams {
+            mode: ControlMode::Guided,
+            prompt: "open firefox and search rust".into(),
+            max_steps: Some(20),
+            vision_mode: Some(VisionFallbackMode::Off),
+            allow_live: true,
+        });
+        let req0 = req0.expect("guided request");
+        let ep_before = ctrl.current_intent_epoch();
+        assert_eq!(ep_before, req0.intent_epoch);
+
+        // Agent calls MCP `click` -> `from_agent: true` MUST NOT bump intent_epoch or kill session!
+        let res = ctrl
+            .execute_action(ExecuteActionParams {
+                action: Action::PointerClick {
+                    x: 120,
+                    y: 220,
+                    button: eh_core::MouseButton::Left,
+                    count: 1,
+                },
+                tier: 3,
+                confidence: 0.95,
+                confirmed: false,
+                allow_live: true,
+                from_agent: true,
+            })
+            .unwrap();
+        assert!(res.executed);
+        assert_eq!(
+            ctrl.current_intent_epoch(),
+            ep_before,
+            "agent MCP action must never bump intent_epoch and self-cancel its own ACP session"
+        );
+        assert!(ctrl.has_active_guided_session());
     }
 }

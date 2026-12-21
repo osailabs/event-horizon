@@ -11,7 +11,7 @@ use std::collections::VecDeque;
 
 pub const SAMPLE_RATE: usize = 16_000;
 const FRAME_SAMPLES: usize = 320; // 20 ms at 16 kHz
-const PREROLL_FRAMES: usize = 8; // 160 ms lookback
+const PREROLL_FRAMES: usize = 12; // 240 ms lookback so soft initial consonants ("f", "s", "th") never clip
 const KEEP_TRAILING_SILENCE_FRAMES: usize = 10; // Keep ~200 ms trailing padding for ASR
 const STREAM_CHUNK_SAMPLES: usize = 3_840; // 240 ms incremental streaming chunk for live Whistle transcript
 const MAX_UTTERANCE_SAMPLES: usize = SAMPLE_RATE * 30; // 30 s hard cap
@@ -197,6 +197,7 @@ impl VoiceActivityDetector {
                         pcm.truncate(new_len);
                     }
                 }
+                normalize_speech_gain(&mut pcm);
                 events.push(VadEvent::UtteranceComplete(pcm));
             } else {
                 events.push(VadEvent::SpeechCancelled);
@@ -219,6 +220,27 @@ fn frame_rms(frame: &[f32]) -> f32 {
     }
     let sum_sq: f32 = frame.iter().map(|&s| s * s).sum();
     (sum_sq / frame.len() as f32).sqrt()
+}
+
+/// Remove DC offset and gently normalize low-gain microphone speech up toward a clean `-4 dBFS`
+/// target peak (capped at `8x` gain) so Whistle ASR receives consistent SNR without amplifying silence.
+fn normalize_speech_gain(pcm: &mut [f32]) {
+    if pcm.is_empty() {
+        return;
+    }
+    let mean: f32 = pcm.iter().copied().sum::<f32>() / pcm.len() as f32;
+    let mut peak = 0.0f32;
+    for s in pcm.iter_mut() {
+        *s -= mean;
+        peak = peak.max(s.abs());
+    }
+    if peak < 0.008 || peak >= 0.65 {
+        return;
+    }
+    let gain = (0.65 / peak).min(8.0);
+    for s in pcm.iter_mut() {
+        *s = (*s * gain).clamp(-0.98, 0.98);
+    }
 }
 
 #[cfg(test)]

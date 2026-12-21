@@ -70,6 +70,19 @@ impl AppLauncher {
         let q = clean_app_query(raw_query);
         find_best_entry(&self.entries, &q).map(|e| e.name.clone())
     }
+
+    /// Return clean deduplicated display names of indexed desktop apps for ASR keyword biasing.
+    pub fn installed_names(&self) -> Vec<String> {
+        let mut seen = HashSet::new();
+        let mut names = Vec::with_capacity(self.entries.len());
+        for e in &self.entries {
+            let trimmed = e.name.trim();
+            if trimmed.len() >= 2 && trimmed.len() <= 32 && seen.insert(trimmed.to_ascii_lowercase()) {
+                names.push(trimmed.to_string());
+            }
+        }
+        names
+    }
 }
 
 fn launch_desktop_app(app: &DesktopApp) -> Result<(), OsError> {

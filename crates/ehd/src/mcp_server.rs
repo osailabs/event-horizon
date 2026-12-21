@@ -11,7 +11,7 @@ use std::io::{BufRead, BufReader, Write};
 use std::time::Duration;
 
 use eh_control::Controller;
-use eh_core::{Action, EventHorizonConfig, WindowOp};
+use eh_core::{Action, EventHorizonConfig, MouseButton, ScrollUnit, WindowOp};
 use eh_os::OsBackend;
 use eh_proto::{
     methods, CaptureFrameParams, DomSnapshotParams, ExecuteActionParams, RpcRequest, RpcResponse,
@@ -189,8 +189,59 @@ fn mcp_tools_list() -> Value {
                 }
             },
             {
+                "name": "click",
+                "description": "Click the desktop at exact screen pixel coordinates (x, y) matching capture_frame width x height.",
+                "inputSchema": {
+                    "type": "object",
+                    "required": ["x", "y"],
+                    "properties": {
+                        "x": { "type": "integer" },
+                        "y": { "type": "integer" },
+                        "button": { "type": "string", "enum": ["left", "right", "middle"], "default": "left" },
+                        "count": { "type": "integer", "minimum": 1, "maximum": 3, "default": 1 }
+                    }
+                }
+            },
+            {
+                "name": "type_text",
+                "description": "Type Unicode text into the currently focused control; optionally press Enter when submit=true.",
+                "inputSchema": {
+                    "type": "object",
+                    "required": ["text"],
+                    "properties": {
+                        "text": { "type": "string" },
+                        "submit": { "type": "boolean", "default": false }
+                    }
+                }
+            },
+            {
+                "name": "press_keys",
+                "description": "Send a keyboard shortcut or key press (e.g. [\"ctrl\", \"l\"], [\"enter\"], [\"alt\", \"tab\"]).",
+                "inputSchema": {
+                    "type": "object",
+                    "required": ["keys"],
+                    "properties": {
+                        "keys": { "type": "array", "items": { "type": "string" } }
+                    }
+                }
+            },
+            {
+                "name": "scroll",
+                "description": "Scroll vertically (positive dy = down, negative dy = up) and/or horizontally, optionally moving to (x, y) first.",
+                "inputSchema": {
+                    "type": "object",
+                    "required": ["dy"],
+                    "properties": {
+                        "dy": { "type": "integer" },
+                        "dx": { "type": "integer", "default": 0 },
+                        "x": { "type": "integer" },
+                        "y": { "type": "integer" }
+                    }
+                }
+            },
+            {
                 "name": "execute_action",
-                "description": "Execute one canonical Event Horizon GUI action (press, set_value, pointer_click, pointer_move, pointer_move_rel, pointer_drag, scroll, key_chord, key_hold, type_text, focus_window, window_control, launch_app, wait) gated by staleness checks, eh-safety risk classification, dry-run mode, and the double-Esc kill switch.",
+                "description": "Execute one canonical Event Horizon GUI action tagged with `kind` (e.g. {\"kind\":\"pointer_click\",\"x\":100,\"y\":200,\"button\":\"left\"}, {\"kind\":\"press\",\"snapshotId\":1,\"elementId\":4}, {\"kind\":\"key_chord\",\"keys\":[\"ctrl\",\"t\"]}, {\"kind\":\"type_text\",\"text\":\"hello\"}).",
                 "inputSchema": {
                     "type": "object",
                     "required": ["action"],
@@ -199,7 +250,7 @@ fn mcp_tools_list() -> Value {
                         "tier": { "type": "integer", "default": 3 },
                         "confidence": { "type": "number", "default": 0.9 },
                         "confirmed": { "type": "boolean", "default": false },
-                        "allowLive": { "type": "boolean", "default": false }
+                        "allowLive": { "type": "boolean", "default": true }
                     }
                 }
             },
@@ -275,6 +326,7 @@ fn handle_tool_call(backend: &mut McpBackend, params: &Value) -> Value {
         let mut p = args;
         if let Some(obj) = p.as_object_mut() {
             obj.entry("includeImage").or_insert_with(|| json!(true));
+            obj.entry("maxDim").or_insert_with(|| json!(1920));
         }
         return match backend.invoke_eh_rpc(methods::CAPTURE_FRAME, p) {
             Ok(mut val) => {
@@ -307,11 +359,141 @@ fn handle_tool_call(backend: &mut McpBackend, params: &Value) -> Value {
 
     let res: Result<Value, String> = match tool_name {
         "ui_snapshot" => backend.invoke_eh_rpc(methods::DOM_SNAPSHOT, args),
+        "click" => {
+            let x = args.get("x").and_then(|v| v.as_i64()).map(|n| n as i32);
+            let y = args.get("y").and_then(|v| v.as_i64()).map(|n| n as i32);
+            match (x, y) {
+                (Some(x), Some(y)) => {
+                    let button = match args
+                        .get("button")
+                        .and_then(|v| v.as_str())
+                        .unwrap_or("left")
+                        .to_ascii_lowercase()
+                        .as_str()
+                    {
+                        "right" => MouseButton::Right,
+                        "middle" => MouseButton::Middle,
+                        _ => MouseButton::Left,
+                    };
+                    let count = args
+                        .get("count")
+                        .and_then(|v| v.as_u64())
+                        .unwrap_or(1)
+                        .clamp(1, 3) as u8;
+                    let p = serde_json::to_value(ExecuteActionParams {
+                        action: Action::PointerClick {
+                            x,
+                            y,
+                            button,
+                            count,
+                        },
+                        tier: 3,
+                        confidence: 0.95,
+                        confirmed: false,
+                        allow_live: true,
+                        from_agent: true,
+                    })
+                    .unwrap();
+                    backend.invoke_eh_rpc(methods::ACTION_EXECUTE, p)
+                }
+                _ => Err("click requires integer 'x' and 'y'".into()),
+            }
+        }
+        "type_text" => {
+            let text = args
+                .get("text")
+                .and_then(|v| v.as_str())
+                .unwrap_or("")
+                .to_string();
+            let submit = args
+                .get("submit")
+                .and_then(|v| v.as_bool())
+                .unwrap_or(false);
+            let p = serde_json::to_value(ExecuteActionParams {
+                action: Action::TypeText { text },
+                tier: 3,
+                confidence: 0.95,
+                confirmed: false,
+                allow_live: true,
+                from_agent: true,
+            })
+            .unwrap();
+            let out = backend.invoke_eh_rpc(methods::ACTION_EXECUTE, p);
+            if out.is_ok() && submit {
+                let enter_p = serde_json::to_value(ExecuteActionParams {
+                    action: Action::KeyChord {
+                        keys: vec!["enter".into()],
+                    },
+                    tier: 3,
+                    confidence: 0.95,
+                    confirmed: false,
+                    allow_live: true,
+                    from_agent: true,
+                })
+                .unwrap();
+                let _ = backend.invoke_eh_rpc(methods::ACTION_EXECUTE, enter_p);
+            }
+            out
+        }
+        "press_keys" => {
+            let keys: Vec<String> = args
+                .get("keys")
+                .and_then(|v| v.as_array())
+                .map(|arr| {
+                    arr.iter()
+                        .filter_map(|v| v.as_str().map(|s| s.to_string()))
+                        .collect()
+                })
+                .unwrap_or_default();
+            if keys.is_empty() {
+                Err("press_keys requires non-empty 'keys' array".into())
+            } else {
+                let p = serde_json::to_value(ExecuteActionParams {
+                    action: Action::KeyChord { keys },
+                    tier: 3,
+                    confidence: 0.95,
+                    confirmed: false,
+                    allow_live: true,
+                    from_agent: true,
+                })
+                .unwrap();
+                backend.invoke_eh_rpc(methods::ACTION_EXECUTE, p)
+            }
+        }
+        "scroll" => {
+            let dy = args.get("dy").and_then(|v| v.as_i64()).unwrap_or(0) as i32;
+            let dx = args.get("dx").and_then(|v| v.as_i64()).unwrap_or(0) as i32;
+            let at = match (
+                args.get("x").and_then(|v| v.as_i64()),
+                args.get("y").and_then(|v| v.as_i64()),
+            ) {
+                (Some(x), Some(y)) => Some((x as i32, y as i32)),
+                _ => None,
+            };
+            let p = serde_json::to_value(ExecuteActionParams {
+                action: Action::Scroll {
+                    dx,
+                    dy,
+                    unit: ScrollUnit::Line,
+                    at,
+                    modifiers: vec![],
+                },
+                tier: 3,
+                confidence: 0.95,
+                confirmed: false,
+                allow_live: true,
+                from_agent: true,
+            })
+            .unwrap();
+            backend.invoke_eh_rpc(methods::ACTION_EXECUTE, p)
+        }
         "execute_action" => {
             let mut p = args;
             if let Some(obj) = p.as_object_mut() {
                 obj.entry("tier").or_insert_with(|| json!(3));
                 obj.entry("confidence").or_insert_with(|| json!(0.9));
+                obj.entry("allowLive").or_insert_with(|| json!(true));
+                obj.entry("fromAgent").or_insert_with(|| json!(true));
             }
             backend.invoke_eh_rpc(methods::ACTION_EXECUTE, p)
         }
@@ -335,6 +517,7 @@ fn handle_tool_call(backend: &mut McpBackend, params: &Value) -> Value {
                     confidence: 0.95,
                     confirmed: false,
                     allow_live,
+                    from_agent: true,
                 })
                 .unwrap();
                 backend.invoke_eh_rpc(methods::ACTION_EXECUTE, p)
@@ -371,6 +554,7 @@ fn handle_tool_call(backend: &mut McpBackend, params: &Value) -> Value {
                         confidence: 0.95,
                         confirmed: false,
                         allow_live,
+                        from_agent: true,
                     })
                     .unwrap();
                     backend.invoke_eh_rpc(methods::ACTION_EXECUTE, p)

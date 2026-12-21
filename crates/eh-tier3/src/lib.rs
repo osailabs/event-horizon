@@ -306,8 +306,11 @@ for line in sys.stdin:
             AcpAgentConfig {
                 enabled: true,
                 name: "mock-acp".into(),
+                preset: "custom".into(),
                 command: py_bin.into(),
                 args: vec!["-u".into(), "-c".into(), acp_py.into()],
+                model: None,
+                thought_level: None,
                 pass_eh_mcp_server: true,
                 timeout_ms: 10_000,
                 ..Default::default()

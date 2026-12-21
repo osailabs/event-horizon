@@ -576,26 +576,42 @@ fn spawn_tier3_worker(
                             req.abort_epoch,
                         );
                         let res = if prefer_acp {
-                            let brief = build_acp_desktop_prompt(&req, &reason);
-                            let img_b64 = if acp_allow_screenshots {
-                                req.frame.as_ref().and_then(|frame| {
-                                    eh_llama::som::prepare_vision_image(
-                                        frame,
-                                        req.snapshot.as_ref(),
-                                        eh_llama::som::VisionImageStyle::Clean,
-                                        acp_vision_max_dim.clamp(384, 1280),
-                                    )
-                                    .ok()
-                                    .map(|img| {
-                                        img.data_uri
-                                            .strip_prefix("data:image/png;base64,")
-                                            .unwrap_or(&img.data_uri)
-                                            .to_string()
+                            // Prefer 1:1 native screen resolution (up to 1920 px) for frontier ACP
+                            // models so screenshot pixel coordinates match `click(x, y)` 1-to-1!
+                            let (img_b64, screen_dims) = if acp_allow_screenshots {
+                                req.frame
+                                    .as_ref()
+                                    .and_then(|frame| {
+                                        let max_dim = acp_vision_max_dim.max(1920).clamp(896, 1920);
+                                        eh_llama::som::prepare_vision_image(
+                                            frame,
+                                            req.snapshot.as_ref(),
+                                            eh_llama::som::VisionImageStyle::Clean,
+                                            max_dim,
+                                        )
+                                        .ok()
+                                        .map(|img| {
+                                            let b64 = img
+                                                .data_uri
+                                                .strip_prefix("data:image/png;base64,")
+                                                .unwrap_or(&img.data_uri)
+                                                .to_string();
+                                            (
+                                                Some(b64),
+                                                Some((
+                                                    frame.width,
+                                                    frame.height,
+                                                    img.encoded_w,
+                                                    img.encoded_h,
+                                                )),
+                                            )
+                                        })
                                     })
-                                })
+                                    .unwrap_or((None, None))
                             } else {
-                                None
+                                (None, None)
                             };
+                            let brief = build_acp_desktop_prompt(&req, &reason, screen_dims);
                             let used_vision = img_b64.is_some();
                             let t0 = std::time::Instant::now();
                             match acp_client.run_prompt_with_image(
@@ -1591,11 +1607,36 @@ fn dispatch_guided_plan(
     }
 }
 
-fn build_acp_desktop_prompt(req: &LlmActionRequest, reason: &str) -> String {
-    let mut s = String::with_capacity(1024);
-    s.push_str("You are controlling the user's desktop through Event Horizon's safety-gated `event-horizon` MCP tools.\n");
-    s.push_str("Use MCP tools (`launch_app`, `window_control`, `ui_snapshot`, `capture_frame` with `includeImage: true`, `execute_action`, `list_windows`) directly to complete the goal quickly and cleanly.\n");
-    s.push_str("Prefer `launch_app` to start apps, `window_control` to focus/manage windows, `#N` `press`/`set_value` when DOM elements exist, and `capture_frame(includeImage: true)` + `pointer_click` for visual/opaque apps.\n\n");
+fn build_acp_desktop_prompt(
+    req: &LlmActionRequest,
+    reason: &str,
+    screen_dims: Option<(u32, u32, u32, u32)>,
+) -> String {
+    let mut s = String::with_capacity(1280);
+    s.push_str("You are controlling the user's live desktop through Event Horizon's `event-horizon` MCP tools.\n");
+    s.push_str("Available MCP tools:\n");
+    s.push_str("- `click(x, y, button?, count?)`: click exact screen pixels (preferred for dock icons, buttons, tabs, links)\n");
+    s.push_str("- `type_text(text, submit?)`: type text into the focused input\n");
+    s.push_str("- `press_keys(keys)`: send keyboard shortcut (e.g. `[\"ctrl\", \"l\"]`, `[\"enter\"]`)\n");
+    s.push_str("- `scroll(dy, dx?, x?, y?)`: scroll vertically/horizontally\n");
+    s.push_str("- `window_control(op, target?)`: focus/minimize/maximize/close a window by app name (e.g. `op: \"focus\", target: \"firefox\"`)\n");
+    s.push_str("- `launch_app(query)`: launch an app by name\n");
+    s.push_str("- `capture_frame(includeImage: true)` / `ui_snapshot()` / `list_windows()`\n");
+    s.push_str("NOTE: GOAL may come from live speech recognition (minor homophones, phonetic splits, or clipped words are possible). Infer the user's true intent from the live screenshot and open windows, perform all needed steps cleanly via MCP tools, and do not guess blindly if the goal is unclear.\n");
+    if let Some((sw, sh, ew, eh)) = screen_dims {
+        if sw == ew && sh == eh {
+            s.push_str(&format!(
+                "COORDINATE SPACE: Screen & attached screenshot are BOTH {}x{} pixels (1:1 exact pixel match — pass pixel x,y directly to `click`).\n",
+                sw, sh
+            ));
+        } else {
+            s.push_str(&format!(
+                "COORDINATE SPACE: Screen is {}x{} pixels; attached screenshot is downscaled to {}x{}. Scale image (ix, iy) to screen pixels x = ix * {} / {}, y = iy * {} / {} when calling `click`.\n",
+                sw, sh, ew, eh, sw, ew, sh, eh
+            ));
+        }
+    }
+    s.push('\n');
     s.push_str(&format!("GOAL: {}\n", req.goal.trim()));
     if !reason.is_empty() && !reason.starts_with("primary_brain=") {
         s.push_str(&format!("CONTEXT: {reason}\n"));
@@ -1851,7 +1892,9 @@ fn spawn_os_worker(
 
                         if ctrl.has_active_guided_session() {
                             match ctrl.transcribe_voice_audio(&pcm) {
-                                Ok(text) if !text.is_empty() => {
+                                Ok(text)
+                                    if text.chars().filter(|c| c.is_alphanumeric()).count() >= 2 =>
+                                {
                                     let (steer_resp, maybe_req) = ctrl.steer_session(SessionSteerParams {
                                         text,
                                         allow_live,

@@ -215,6 +215,12 @@ pub trait OverlaySink: Send {
         let should_notify = {
             if let Ok(mut st) = self.shared().lock() {
                 st.window_bounds = if snap.window.bounds.is_valid() {
+                    st.cursor.set_work_region(Some((
+                        snap.window.bounds.x as f32,
+                        snap.window.bounds.y as f32,
+                        snap.window.bounds.w as f32,
+                        snap.window.bounds.h as f32,
+                    )));
                     Some(snap.window.bounds)
                 } else {
                     None
@@ -280,10 +286,35 @@ pub trait OverlaySink: Send {
         self.notify_changed();
     }
 
-    /// Hide the agent cursor cleanly (`0% CPU`).
+    /// Hide the agent cursor (or relax gracefully to calm hover when persistent mode is active).
     fn cursor_hide(&self) {
         if let Ok(mut st) = self.shared().lock() {
-            st.cursor.hide();
+            st.cursor.relax_or_hide();
+        }
+        self.notify_changed();
+    }
+
+    /// Wake the floating Black-Hole cursor attentively when the user starts speaking.
+    fn cursor_wake_speaking(&self) {
+        if let Ok(mut st) = self.shared().lock() {
+            st.cursor.wake_speaking();
+        }
+        self.notify_changed();
+    }
+
+    /// Launch Doppler-violet exploratory scanning swoops across the workspace while AI is thinking.
+    fn cursor_start_thinking(&self, label: Option<String>) {
+        if let Ok(mut st) = self.shared().lock() {
+            st.cursor.start_thinking_scan(label);
+        }
+        self.notify_changed();
+    }
+
+    /// Animate a crisp directional flick swoop when scrolling the desktop.
+    fn cursor_scroll_flick(&self, dx: i32, dy: i32, at: Option<(i32, i32)>) {
+        if let Ok(mut st) = self.shared().lock() {
+            let hold_ms = st.config.highlight_ttl_ms.clamp(240, 900);
+            st.cursor.flick_scroll(dx, dy, at, hold_ms);
         }
         self.notify_changed();
     }
@@ -357,16 +388,18 @@ pub trait OverlaySink: Send {
             match label {
                 None => {
                     if !st.cursor.keep_alive || st.cursor.mood == AgentCursorMood::Listening {
-                        st.cursor.hide();
+                        st.cursor.relax_or_hide();
                     }
                 }
                 Some(txt) => {
                     let upper = txt.to_ascii_uppercase();
+                    if upper.starts_with("MIC: SPEAKING") {
+                        st.cursor.wake_speaking();
+                        return;
+                    }
                     if upper.starts_with("MIC:") {
-                        // Mic listening/speaking waveforms & streaming transcripts live cleanly in the
-                        // Floating Command Pill without parking a lingering cursor in the middle of the desktop.
-                        if st.cursor.mood == AgentCursorMood::Listening {
-                            st.cursor.hide();
+                        if !st.cursor.keep_alive {
+                            st.cursor.relax_or_hide();
                         }
                         return;
                     }
@@ -379,8 +412,10 @@ pub trait OverlaySink: Send {
                         || upper.contains("GUIDED [")
                         || upper.contains("AUTO E2E")
                         || upper.contains("RECOVERING")
+                        || upper.starts_with("ACP:")
                     {
-                        (AgentCursorMood::Thinking, "Thinking...".into(), true)
+                        st.cursor.start_thinking_scan(Some("Thinking...".into()));
+                        return;
                     } else if upper.contains("ERR") || upper.contains("BLOCKER") {
                         (
                             AgentCursorMood::Abort,

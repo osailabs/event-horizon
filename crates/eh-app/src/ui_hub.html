@@ -3,20 +3,25 @@
 <head>
 <meta charset="utf-8" />
 <meta name="viewport" content="width=device-width, initial-scale=1" />
-<title>Event Horizon — Setup &amp; Settings</title>
+<title>Event Horizon — Control Center</title>
 <style>
   :root {
-    --bg: #090d16;
-    --panel: #111827;
-    --panel-2: #161f33;
-    --border: rgba(148, 163, 184, 0.16);
-    --text: #f8fafc;
-    --muted: #94a3b8;
-    --emerald: #10b981;
-    --cyan: #38bdf8;
-    --indigo: #818cf8;
-    --crimson: #ef4444;
-    --amber: #f59e0b;
+    --void: #05060b;
+    --surface: #0b0d16;
+    --surface-2: #111422;
+    --surface-3: #171b2d;
+    --border: rgba(251, 191, 36, 0.13);
+    --border-subtle: rgba(255, 255, 255, 0.08);
+    --border-hot: rgba(251, 191, 36, 0.45);
+    --text: #fafaf9;
+    --text-soft: #d4d4d8;
+    --muted: #9494a6;
+    --gold: #fbbf24;
+    --amber: #f97316;
+    --corona: #fef3c7;
+    --violet: #a78bfa;
+    --mint: #34d399;
+    --crimson: #f87171;
   }
 
   * { box-sizing: border-box; }
@@ -25,11 +30,15 @@
     padding: 0;
     width: 100%;
     height: 100%;
-    background: var(--bg);
+    background:
+      radial-gradient(620px 360px at 8% -10%, rgba(249, 115, 22, 0.11), transparent 65%),
+      radial-gradient(560px 340px at 95% 4%, rgba(139, 92, 246, 0.09), transparent 65%),
+      var(--void);
     color: var(--text);
-    font-family: "Segoe UI Variable", "Segoe UI", system-ui, -apple-system, sans-serif;
+    font-family: "Inter", "Segoe UI Variable", "Segoe UI", system-ui, -apple-system, sans-serif;
     font-size: 13.5px;
     overflow: hidden;
+    -webkit-font-smoothing: antialiased;
   }
 
   .app {
@@ -43,38 +52,101 @@
     display: flex;
     align-items: center;
     justify-content: space-between;
-    padding: 16px 24px;
-    background: linear-gradient(180deg, rgba(17, 24, 39, 0.96), rgba(9, 13, 22, 0.92));
+    gap: 16px;
+    padding: 15px 24px;
+    background: linear-gradient(180deg, rgba(11, 13, 22, 0.94), rgba(5, 6, 11, 0.88));
     border-bottom: 1px solid var(--border);
   }
 
   .brand {
     display: flex;
     align-items: center;
-    gap: 12px;
+    gap: 13px;
+    min-width: 0;
   }
-  .logo {
-    width: 34px;
-    height: 34px;
+
+  /* Animated Black Hole Singularity Logo */
+  .singularity {
+    position: relative;
+    width: 36px;
+    height: 36px;
     border-radius: 50%;
-    background: radial-gradient(circle at 35% 35%, #38bdf8, #4f46e5 58%, #090d16 90%);
-    box-shadow: 0 0 18px rgba(56, 189, 248, 0.35);
+    flex-shrink: 0;
     display: flex;
     align-items: center;
     justify-content: center;
   }
-  .logo-ring {
-    width: 16px;
-    height: 16px;
-    border-radius: 50%;
-    border: 2px solid #e0f2fe;
-    box-shadow: inset 0 0 8px rgba(56, 189, 248, 0.8);
+  .singularity.lg {
+    width: 58px;
+    height: 58px;
   }
+  .photon-ring {
+    position: absolute;
+    inset: 0;
+    border-radius: 50%;
+    background: conic-gradient(
+      from 0deg,
+      rgba(251, 191, 36, 0.14) 0deg,
+      rgba(254, 243, 199, 0.96) 68deg,
+      rgba(249, 115, 22, 0.92) 145deg,
+      rgba(251, 191, 36, 0.18) 225deg,
+      rgba(254, 243, 199, 0.78) 300deg,
+      rgba(251, 191, 36, 0.14) 360deg
+    );
+    box-shadow: 0 0 18px rgba(249, 115, 22, 0.45);
+    animation: eh-orbit 8s linear infinite;
+  }
+  .singularity.thinking .photon-ring {
+    background: conic-gradient(
+      from 0deg,
+      rgba(96, 165, 250, 0.16) 0deg,
+      rgba(224, 231, 255, 0.98) 70deg,
+      rgba(139, 92, 246, 0.94) 155deg,
+      rgba(96, 165, 250, 0.18) 235deg,
+      rgba(196, 181, 253, 0.85) 310deg,
+      rgba(96, 165, 250, 0.16) 360deg
+    );
+    box-shadow: 0 0 22px rgba(139, 92, 246, 0.6);
+    animation-duration: 1.5s;
+  }
+  .singularity.speaking .photon-ring,
+  .singularity.acting .photon-ring {
+    animation-duration: 1.8s;
+    box-shadow: 0 0 24px rgba(251, 191, 36, 0.7);
+  }
+  .void-core {
+    position: relative;
+    width: 64%;
+    height: 64%;
+    border-radius: 50%;
+    background: radial-gradient(circle at 50% 50%, #000000 70%, #0b0812 100%);
+    box-shadow: 0 0 0 1.2px rgba(254, 243, 199, 0.6), inset 0 0 6px #000000;
+    z-index: 2;
+  }
+  .accretion-slash {
+    position: absolute;
+    width: 118%;
+    height: 26%;
+    border-radius: 50%;
+    border: 1.5px solid rgba(254, 243, 199, 0.65);
+    border-top-color: transparent;
+    border-left-color: rgba(249, 115, 22, 0.85);
+    transform: rotate(-16deg);
+    z-index: 3;
+    pointer-events: none;
+  }
+
+  @keyframes eh-orbit {
+    from { transform: rotate(0deg); }
+    to { transform: rotate(360deg); }
+  }
+
   .brand h1 {
     margin: 0;
-    font-size: 16px;
-    font-weight: 650;
-    letter-spacing: -0.01em;
+    font-size: 15.5px;
+    font-weight: 700;
+    letter-spacing: -0.015em;
+    color: var(--corona);
   }
   .brand p {
     margin: 2px 0 0;
@@ -82,62 +154,154 @@
     color: var(--muted);
   }
 
+  /* Navigation Tabs */
   .tabs {
     display: flex;
-    gap: 6px;
-    background: rgba(255, 255, 255, 0.04);
+    gap: 4px;
+    background: rgba(255, 255, 255, 0.03);
     padding: 4px;
-    border-radius: 10px;
-    border: 1px solid var(--border);
+    border-radius: 12px;
+    border: 1px solid var(--border-subtle);
   }
   .tab {
     background: transparent;
     border: none;
     color: var(--muted);
     padding: 7px 14px;
-    border-radius: 7px;
+    border-radius: 8px;
     font-size: 12.5px;
     font-weight: 600;
     cursor: pointer;
     transition: all 140ms ease;
+    white-space: nowrap;
   }
   .tab:hover { color: var(--text); }
   .tab.active {
-    background: rgba(56, 189, 248, 0.16);
-    color: #e0f2fe;
-    box-shadow: inset 0 0 0 1px rgba(56, 189, 248, 0.35);
+    background: linear-gradient(135deg, rgba(251, 191, 36, 0.18), rgba(249, 115, 22, 0.14));
+    color: var(--corona);
+    box-shadow: inset 0 0 0 1px rgba(251, 191, 36, 0.36);
   }
 
-  /* Body */
+  /* Content Scroll Area */
   .content {
     flex: 1;
     overflow-y: auto;
     padding: 20px 24px 28px;
   }
-  .pane { display: none; }
+  .content::-webkit-scrollbar { width: 8px; }
+  .content::-webkit-scrollbar-track { background: transparent; }
+  .content::-webkit-scrollbar-thumb {
+    background: rgba(251, 191, 36, 0.16);
+    border-radius: 999px;
+  }
+  .content::-webkit-scrollbar-thumb:hover { background: rgba(251, 191, 36, 0.30); }
+
+  .pane { display: none; max-width: 880px; margin: 0 auto; }
   .pane.active { display: block; }
 
+  /* Cards */
   .card {
-    background: var(--panel);
-    border: 1px solid var(--border);
-    border-radius: 14px;
-    padding: 16px 18px;
+    background: linear-gradient(180deg, rgba(15, 18, 31, 0.92), rgba(10, 12, 21, 0.94));
+    border: 1px solid var(--border-subtle);
+    border-radius: 15px;
+    padding: 18px 20px;
     margin-bottom: 14px;
+    box-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.04);
   }
-
-  .card-title {
+  .card.hero {
+    border-color: var(--border);
+    background:
+      radial-gradient(280px 160px at 4% 50%, rgba(249, 115, 22, 0.13), transparent 72%),
+      radial-gradient(280px 160px at 96% 15%, rgba(167, 139, 250, 0.09), transparent 72%),
+      linear-gradient(180deg, rgba(14, 16, 28, 0.96), rgba(8, 10, 18, 0.98));
+  }
+  .card-head {
     display: flex;
     align-items: center;
     justify-content: space-between;
-    margin-bottom: 10px;
+    gap: 12px;
+    margin-bottom: 12px;
+    flex-wrap: wrap;
   }
-  .card-title h2 {
+  .card-head h2 {
     margin: 0;
     font-size: 14px;
     font-weight: 650;
+    letter-spacing: -0.01em;
+    color: var(--text);
   }
-  .muted { color: var(--muted); font-size: 12.5px; line-height: 1.45; }
+  .muted { color: var(--muted); font-size: 12.2px; line-height: 1.45; }
 
+  /* Hero Layout */
+  .hero-row {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 18px;
+    flex-wrap: wrap;
+  }
+  .hero-left {
+    display: flex;
+    align-items: center;
+    gap: 18px;
+    min-width: 0;
+  }
+  .hero-title {
+    margin: 0;
+    font-size: 17px;
+    font-weight: 700;
+    letter-spacing: -0.02em;
+    color: var(--corona);
+  }
+  .hero-sub {
+    margin: 4px 0 0;
+    font-size: 12.5px;
+    color: var(--muted);
+  }
+  .hero-actions {
+    display: flex;
+    align-items: center;
+    gap: 8px;
+    flex-wrap: wrap;
+  }
+
+  /* Quick Stat Tiles */
+  .stat-grid {
+    display: grid;
+    grid-template-columns: repeat(3, 1fr);
+    gap: 10px;
+    margin-top: 16px;
+  }
+  .stat-tile {
+    background: rgba(255, 255, 255, 0.025);
+    border: 1px solid var(--border-subtle);
+    border-radius: 11px;
+    padding: 11px 13px;
+    transition: border-color 140ms ease, background 140ms ease;
+  }
+  .stat-tile.clickable { cursor: pointer; }
+  .stat-tile.clickable:hover {
+    border-color: rgba(251, 191, 36, 0.35);
+    background: rgba(251, 191, 36, 0.05);
+  }
+  .stat-label {
+    font-size: 10.5px;
+    text-transform: uppercase;
+    letter-spacing: 0.06em;
+    color: var(--muted);
+    font-weight: 600;
+  }
+  .stat-val {
+    margin-top: 4px;
+    font-size: 13px;
+    font-weight: 600;
+    color: var(--text);
+    white-space: nowrap;
+    overflow: hidden;
+    text-overflow: ellipsis;
+  }
+
+  /* Badges */
   .badge {
     display: inline-flex;
     align-items: center;
@@ -146,52 +310,198 @@
     border-radius: 999px;
     font-size: 11px;
     font-weight: 650;
-    background: rgba(148, 163, 184, 0.14);
-    color: #cbd5e1;
+    background: rgba(148, 148, 166, 0.14);
+    color: var(--text-soft);
+    white-space: nowrap;
   }
-  .badge.ok { background: rgba(16, 185, 129, 0.18); color: #6ee7b7; }
-  .badge.info { background: rgba(56, 189, 248, 0.16); color: #7dd3fc; }
-  .badge.warn { background: rgba(245, 158, 11, 0.18); color: #fde68a; }
-  .badge.err { background: rgba(239, 68, 68, 0.20); color: #fca5a5; }
+  .badge.ok { background: rgba(52, 211, 153, 0.16); color: #6ee7b7; }
+  .badge.gold { background: rgba(251, 191, 36, 0.16); color: #fde68a; }
+  .badge.violet { background: rgba(167, 139, 250, 0.18); color: #ddd6fe; }
+  .badge.warn { background: rgba(249, 115, 22, 0.18); color: #fdba74; }
+  .badge.err { background: rgba(239, 68, 68, 0.22); color: #fecaca; }
 
-  .hw-grid {
+  /* Buttons */
+  .btn {
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    gap: 6px;
+    border: 1px solid rgba(255, 255, 255, 0.12);
+    background: rgba(255, 255, 255, 0.05);
+    color: var(--text);
+    padding: 8px 14px;
+    border-radius: 10px;
+    font-family: inherit;
+    font-size: 12.5px;
+    font-weight: 600;
+    cursor: pointer;
+    transition: all 140ms ease;
+    white-space: nowrap;
+  }
+  .btn:hover:not(:disabled) {
+    background: rgba(255, 255, 255, 0.11);
+    border-color: rgba(251, 191, 36, 0.32);
+  }
+  .btn:active:not(:disabled) { transform: scale(0.98); }
+  .btn:disabled { opacity: 0.45; cursor: not-allowed; }
+  .btn.sm { padding: 6px 11px; font-size: 12px; border-radius: 8px; }
+  .btn.gold {
+    background: linear-gradient(135deg, #d97706, #f59e0b 55%, #f97316);
+    border-color: rgba(254, 243, 199, 0.45);
+    color: #09070a;
+    font-weight: 700;
+    box-shadow: 0 0 18px rgba(245, 158, 11, 0.25);
+  }
+  .btn.gold:hover:not(:disabled) {
+    filter: brightness(1.09);
+    box-shadow: 0 0 22px rgba(251, 191, 36, 0.42);
+  }
+  .btn.violet {
+    background: linear-gradient(135deg, rgba(124, 58, 237, 0.85), rgba(139, 92, 246, 0.9));
+    border-color: rgba(196, 181, 253, 0.5);
+    color: #ffffff;
+  }
+  .btn.violet:hover:not(:disabled) { filter: brightness(1.1); }
+  .btn.danger {
+    background: rgba(239, 68, 68, 0.16);
+    border-color: rgba(248, 113, 113, 0.45);
+    color: #fecaca;
+  }
+  .btn.danger:hover:not(:disabled) { background: rgba(239, 68, 68, 0.28); }
+
+  /* 3-Card Brain Selector */
+  .brain-grid {
     display: grid;
     grid-template-columns: repeat(3, 1fr);
-    gap: 10px;
+    gap: 12px;
+    margin-bottom: 16px;
   }
-  .hw-tile {
-    background: var(--panel-2);
-    border: 1px solid var(--border);
-    border-radius: 10px;
-    padding: 11px 13px;
+  .brain-card {
+    position: relative;
+    background: var(--surface-2);
+    border: 1.5px solid var(--border-subtle);
+    border-radius: 14px;
+    padding: 15px 15px 14px;
+    cursor: pointer;
+    transition: all 150ms ease;
+    text-align: left;
+    color: var(--text);
+    font-family: inherit;
+    display: flex;
+    flex-direction: column;
+    gap: 6px;
   }
-  .hw-tile .label { font-size: 11px; color: var(--muted); text-transform: uppercase; letter-spacing: 0.04em; }
-  .hw-tile .val { margin-top: 4px; font-size: 13px; font-weight: 600; color: var(--text); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+  .brain-card:hover {
+    border-color: rgba(251, 191, 36, 0.34);
+    background: rgba(251, 191, 36, 0.04);
+  }
+  .brain-card.selected {
+    border-color: var(--gold);
+    background:
+      radial-gradient(180px 90px at 15% 0%, rgba(251, 191, 36, 0.16), transparent 72%),
+      var(--surface-2);
+    box-shadow: 0 0 0 1px rgba(251, 191, 36, 0.25), 0 8px 24px rgba(0, 0, 0, 0.35);
+  }
+  .brain-card-top {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 8px;
+  }
+  .brain-card-title {
+    font-size: 13.5px;
+    font-weight: 700;
+    color: var(--text);
+  }
+  .brain-card.selected .brain-card-title { color: var(--corona); }
+  .brain-card-desc {
+    font-size: 11.8px;
+    color: var(--muted);
+    line-height: 1.4;
+  }
+  .brain-panel { display: none; }
+  .brain-panel.active { display: block; }
 
-  /* Model Pack Cards */
-  .pack {
+  /* Chips & Segmented Controls */
+  .chip-row {
+    display: flex;
+    gap: 7px;
+    flex-wrap: wrap;
+    margin-bottom: 12px;
+  }
+  .choice-chip {
+    background: rgba(255, 255, 255, 0.04);
+    border: 1px solid var(--border-subtle);
+    color: var(--text-soft);
+    padding: 6px 12px;
+    border-radius: 999px;
+    font-family: inherit;
+    font-size: 12px;
+    font-weight: 600;
+    cursor: pointer;
+    transition: all 130ms ease;
+  }
+  .choice-chip:hover {
+    border-color: rgba(251, 191, 36, 0.4);
+    color: var(--corona);
+  }
+  .choice-chip.active {
+    background: rgba(251, 191, 36, 0.18);
+    border-color: var(--gold);
+    color: var(--corona);
+  }
+
+  .segmented {
+    display: inline-flex;
+    background: rgba(0, 0, 0, 0.35);
+    border: 1px solid var(--border-subtle);
+    border-radius: 10px;
+    padding: 3px;
+    gap: 3px;
+  }
+  .seg-btn {
+    border: none;
+    background: transparent;
+    color: var(--muted);
+    padding: 6px 12px;
+    border-radius: 7px;
+    font-family: inherit;
+    font-size: 12px;
+    font-weight: 600;
+    cursor: pointer;
+    transition: all 130ms ease;
+  }
+  .seg-btn:hover { color: var(--text); }
+  .seg-btn.active {
+    background: rgba(251, 191, 36, 0.2);
+    color: var(--corona);
+    box-shadow: inset 0 0 0 1px rgba(251, 191, 36, 0.38);
+  }
+
+  /* Packs & Runtime Rows */
+  .list-row {
     display: flex;
     align-items: center;
     justify-content: space-between;
     gap: 14px;
-    background: var(--panel-2);
-    border: 1px solid var(--border);
+    background: var(--surface-2);
+    border: 1px solid var(--border-subtle);
     border-radius: 11px;
-    padding: 13px 15px;
-    margin-bottom: 10px;
+    padding: 12px 15px;
+    margin-bottom: 9px;
   }
-  .pack:last-child { margin-bottom: 0; }
-  .pack-info { flex: 1; min-width: 0; }
-  .pack-head { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; }
-  .pack-name { font-weight: 650; font-size: 13.5px; }
-  .pack-size { font-size: 11.5px; color: var(--cyan); font-weight: 550; }
-  .pack-desc { margin-top: 4px; font-size: 12px; color: var(--muted); }
+  .list-row:last-child { margin-bottom: 0; }
+  .row-info { flex: 1; min-width: 0; }
+  .row-head { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; }
+  .row-title { font-weight: 650; font-size: 13px; color: var(--text); }
+  .row-meta { font-size: 11.5px; color: var(--gold); font-weight: 550; }
+  .row-desc { margin-top: 3px; font-size: 12px; color: var(--muted); }
 
   /* Progress Box */
   .progress-box {
     display: none;
-    background: rgba(56, 189, 248, 0.08);
-    border: 1px solid rgba(56, 189, 248, 0.35);
+    background: rgba(251, 191, 36, 0.06);
+    border: 1px solid rgba(251, 191, 36, 0.32);
     border-radius: 11px;
     padding: 12px 14px;
     margin-top: 12px;
@@ -200,7 +510,7 @@
   .progress-top { display: flex; justify-content: space-between; align-items: center; gap: 10px; margin-bottom: 8px; }
   .progress-bar-bg {
     width: 100%;
-    height: 8px;
+    height: 7px;
     border-radius: 999px;
     background: rgba(255, 255, 255, 0.08);
     overflow: hidden;
@@ -209,41 +519,153 @@
     height: 100%;
     width: 0%;
     border-radius: 999px;
-    background: linear-gradient(90deg, var(--cyan), var(--emerald));
+    background: linear-gradient(90deg, var(--amber), var(--gold), var(--corona));
     transition: width 150ms ease;
   }
 
-  /* Buttons */
-  .btn {
-    border: 1px solid rgba(255, 255, 255, 0.14);
-    background: rgba(255, 255, 255, 0.07);
-    color: var(--text);
-    padding: 8px 15px;
-    border-radius: 9px;
-    font-size: 12.5px;
+  /* Form Controls */
+  .form-grid {
+    display: grid;
+    grid-template-columns: 1fr 1fr;
+    gap: 14px;
+  }
+  .field { display: flex; flex-direction: column; gap: 6px; }
+  .field.full { grid-column: 1 / -1; }
+  .field label {
+    font-size: 12px;
+    color: var(--text-soft);
     font-weight: 600;
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+  }
+  .field label strong { color: var(--gold); font-weight: 700; }
+  .field-hint { font-size: 11.5px; color: var(--muted); line-height: 1.4; }
+  .range-ends {
+    display: flex;
+    justify-content: space-between;
+    font-size: 11px;
+    color: var(--muted);
+    margin-top: -2px;
+  }
+
+  select, input[type="text"], input[type="number"] {
+    background: var(--surface-2);
+    border: 1px solid var(--border-subtle);
+    color: var(--text);
+    padding: 9px 12px;
+    border-radius: 9px;
+    font-family: inherit;
+    font-size: 13px;
+    outline: none;
+    transition: border-color 130ms ease, box-shadow 130ms ease;
+  }
+  select:focus, input[type="text"]:focus, input[type="number"]:focus {
+    border-color: var(--gold);
+    box-shadow: 0 0 0 2px rgba(251, 191, 36, 0.14);
+  }
+
+  input[type="range"] {
+    -webkit-appearance: none;
+    appearance: none;
+    width: 100%;
+    height: 6px;
+    border-radius: 999px;
+    background: rgba(255, 255, 255, 0.1);
+    outline: none;
     cursor: pointer;
-    transition: all 130ms ease;
-    white-space: nowrap;
   }
-  .btn:hover:not(:disabled) { background: rgba(255, 255, 255, 0.14); }
-  .btn:disabled { opacity: 0.45; cursor: not-allowed; }
-  .btn.primary {
-    background: linear-gradient(135deg, #0284c7, #2563eb);
-    border-color: rgba(125, 211, 252, 0.45);
-    color: #ffffff;
+  input[type="range"]::-webkit-slider-thumb {
+    -webkit-appearance: none;
+    appearance: none;
+    width: 16px;
+    height: 16px;
+    border-radius: 50%;
+    background: radial-gradient(circle at 45% 40%, #fffbeb, #fbbf24 62%, #d97706 100%);
+    border: 2px solid #05060b;
+    box-shadow: 0 0 10px rgba(251, 191, 36, 0.55);
+    cursor: pointer;
   }
-  .btn.primary:hover:not(:disabled) { filter: brightness(1.12); }
-  .btn.emerald {
-    background: linear-gradient(135deg, #059669, #10b981);
-    border-color: rgba(110, 231, 183, 0.5);
-    color: #ffffff;
+
+  /* Toggle Switch Rows */
+  .toggle-row {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 16px;
+    padding: 11px 0;
+    border-bottom: 1px solid rgba(255, 255, 255, 0.06);
   }
-  .btn.danger {
-    background: rgba(239, 68, 68, 0.18);
-    border-color: rgba(248, 113, 113, 0.5);
-    color: #fecaca;
+  .toggle-row:last-child { border-bottom: none; padding-bottom: 2px; }
+  .toggle-row:first-child { padding-top: 2px; }
+  .toggle-title { font-weight: 600; font-size: 13px; color: var(--text); }
+  .toggle-desc { font-size: 12px; color: var(--muted); margin-top: 2px; }
+
+  .switch {
+    position: relative;
+    display: inline-block;
+    width: 42px;
+    height: 24px;
+    flex-shrink: 0;
   }
+  .switch input { opacity: 0; width: 0; height: 0; }
+  .switch-slider {
+    position: absolute;
+    inset: 0;
+    border-radius: 999px;
+    background: rgba(255, 255, 255, 0.12);
+    border: 1px solid rgba(255, 255, 255, 0.14);
+    transition: all 160ms ease;
+    cursor: pointer;
+  }
+  .switch-slider::before {
+    content: "";
+    position: absolute;
+    width: 16px;
+    height: 16px;
+    left: 3px;
+    top: 3px;
+    border-radius: 50%;
+    background: #d4d4d8;
+    transition: transform 160ms ease, background 160ms ease;
+  }
+  .switch input:checked + .switch-slider {
+    background: linear-gradient(135deg, #d97706, #fbbf24);
+    border-color: rgba(254, 243, 199, 0.5);
+    box-shadow: 0 0 12px rgba(251, 191, 36, 0.35);
+  }
+  .switch input:checked + .switch-slider::before {
+    transform: translateX(18px);
+    background: #09070a;
+  }
+
+  /* Collapsible Advanced Details */
+  details.advanced {
+    margin-top: 14px;
+    border: 1px solid var(--border-subtle);
+    border-radius: 11px;
+    background: rgba(0, 0, 0, 0.22);
+    padding: 10px 14px;
+  }
+  details.advanced summary {
+    cursor: pointer;
+    font-size: 12px;
+    font-weight: 600;
+    color: var(--muted);
+    user-select: none;
+    list-style: none;
+    display: flex;
+    align-items: center;
+    gap: 6px;
+  }
+  details.advanced summary::-webkit-details-marker { display: none; }
+  details.advanced summary::before {
+    content: "▸";
+    color: var(--gold);
+    transition: transform 140ms ease;
+  }
+  details.advanced[open] summary::before { transform: rotate(90deg); }
+  details.advanced[open] summary { color: var(--text-soft); margin-bottom: 12px; }
 
   /* Mic Tester */
   .mic-row {
@@ -252,21 +674,9 @@
     gap: 10px;
     margin-bottom: 10px;
   }
-  select, input[type="text"], input[type="number"] {
-    background: var(--panel-2);
-    border: 1px solid var(--border);
-    color: var(--text);
-    padding: 8px 11px;
-    border-radius: 8px;
-    font-family: inherit;
-    font-size: 13px;
-    outline: none;
-  }
-  select:focus, input[type="text"]:focus { border-color: var(--cyan); }
-
   .meter-bg {
     width: 100%;
-    height: 10px;
+    height: 8px;
     border-radius: 999px;
     background: rgba(255, 255, 255, 0.07);
     overflow: hidden;
@@ -276,78 +686,106 @@
     height: 100%;
     width: 0%;
     border-radius: 999px;
-    background: linear-gradient(90deg, #10b981, #38bdf8);
+    background: linear-gradient(90deg, #d97706, #fbbf24, #fef3c7);
     transition: width 70ms linear;
   }
-
   .live-preview-box {
-    background: #070b13;
-    border: 1px solid var(--border);
-    border-radius: 9px;
+    background: #06070d;
+    border: 1px solid var(--border-subtle);
+    border-radius: 10px;
     padding: 10px 13px;
-    min-height: 42px;
+    min-height: 44px;
     display: flex;
     align-items: center;
     font-size: 13.5px;
-    color: #e2e8f0;
+    color: var(--text);
   }
 
-  /* Settings Forms */
-  .form-grid {
-    display: grid;
-    grid-template-columns: 1fr 1fr;
-    gap: 14px;
-  }
-  .field { display: flex; flex-direction: column; gap: 5px; }
-  .field label { font-size: 12px; color: var(--muted); font-weight: 550; }
-  .field-row {
+  /* Shortcuts Strip */
+  .shortcut-strip {
     display: flex;
     align-items: center;
     justify-content: space-between;
-    padding: 9px 0;
-    border-bottom: 1px solid rgba(148, 163, 184, 0.09);
+    flex-wrap: wrap;
+    gap: 12px;
   }
-  .field-row:last-child { border-bottom: none; }
-
+  .shortcut-item {
+    display: flex;
+    align-items: center;
+    gap: 8px;
+    font-size: 12px;
+    color: var(--muted);
+  }
   .kbd {
     display: inline-block;
     padding: 2px 7px;
     font-size: 11px;
-    font-weight: 600;
-    border-radius: 5px;
-    background: rgba(255, 255, 255, 0.08);
-    border: 1px solid rgba(255, 255, 255, 0.16);
-    color: #e2e8f0;
+    font-weight: 650;
+    border-radius: 6px;
+    background: rgba(251, 191, 36, 0.08);
+    border: 1px solid rgba(251, 191, 36, 0.24);
+    color: var(--corona);
   }
 
-  /* Activity list */
+  /* Activity */
   .act-item {
     display: flex;
     align-items: flex-start;
     justify-content: space-between;
     gap: 12px;
-    padding: 10px 12px;
-    background: var(--panel-2);
-    border: 1px solid var(--border);
-    border-radius: 9px;
+    padding: 11px 14px;
+    background: var(--surface-2);
+    border: 1px solid var(--border-subtle);
+    border-radius: 11px;
     margin-bottom: 8px;
   }
-  .act-text { font-weight: 600; font-size: 13px; }
-  .act-out { font-size: 12px; color: var(--muted); margin-top: 2px; }
+  .act-item:last-child { margin-bottom: 0; }
+  .act-text { font-weight: 600; font-size: 13px; color: var(--text); }
+  .act-out { font-size: 12px; color: var(--muted); margin-top: 3px; }
 
-  /* Footer */
+  /* Sticky Footer */
   .footer {
     display: flex;
     align-items: center;
     justify-content: space-between;
+    gap: 14px;
     padding: 12px 24px;
-    background: rgba(11, 15, 25, 0.96);
+    background: linear-gradient(180deg, rgba(10, 12, 21, 0.94), rgba(5, 6, 11, 0.98));
     border-top: 1px solid var(--border);
   }
+  .footer-status {
+    display: flex;
+    align-items: center;
+    gap: 8px;
+    min-width: 0;
+  }
+  .dirty-dot {
+    display: none;
+    width: 8px;
+    height: 8px;
+    border-radius: 50%;
+    background: var(--gold);
+    box-shadow: 0 0 10px var(--gold);
+    flex-shrink: 0;
+  }
+  .dirty-dot.visible { display: inline-block; }
   #toast {
     font-size: 12.5px;
-    color: #6ee7b7;
+    color: var(--muted);
     font-weight: 550;
+    white-space: nowrap;
+    overflow: hidden;
+    text-overflow: ellipsis;
+  }
+  .footer-actions {
+    display: flex;
+    align-items: center;
+    gap: 9px;
+    flex-shrink: 0;
+  }
+
+  @media (max-width: 720px) {
+    .brain-grid, .stat-grid, .form-grid { grid-template-columns: 1fr; }
   }
 </style>
 </head>
@@ -355,305 +793,434 @@
 <div class="app">
   <div class="header">
     <div class="brand">
-      <div class="logo"><div class="logo-ring"></div></div>
+      <div id="headerSingularity" class="singularity">
+        <div class="photon-ring"></div>
+        <div class="void-core"></div>
+        <div class="accretion-slash"></div>
+      </div>
       <div>
         <h1>Event Horizon</h1>
-        <p>Local voice &amp; visual desktop control</p>
+        <p>Voice &amp; Autonomous Desktop Control</p>
       </div>
     </div>
 
     <div class="tabs">
-      <button class="tab active" data-tab="setup">Setup &amp; Models</button>
-      <button class="tab" data-tab="settings">Voice &amp; Settings</button>
-      <button class="tab" data-tab="activity">Live Activity</button>
+      <button class="tab active" data-tab="overview">Overview</button>
+      <button class="tab" data-tab="brain">AI Brain</button>
+      <button class="tab" data-tab="voice">Voice &amp; Feel</button>
+      <button class="tab" data-tab="activity">Activity</button>
     </div>
   </div>
 
   <div class="content">
-    <!-- TAB 1: SETUP & MODELS -->
-    <div id="pane-setup" class="pane active">
-      <div class="card">
-        <div class="card-title">
-          <h2>System Check</h2>
-          <span id="daemonBadge" class="badge warn">Connecting…</span>
+    <!-- TAB 1: OVERVIEW -->
+    <div id="pane-overview" class="pane active">
+      <div class="card hero">
+        <div class="hero-row">
+          <div class="hero-left">
+            <div id="heroSingularity" class="singularity lg">
+              <div class="photon-ring"></div>
+              <div class="void-core"></div>
+              <div class="accretion-slash"></div>
+            </div>
+            <div>
+              <div style="display:flex;align-items:center;gap:10px;flex-wrap:wrap;">
+                <h2 id="heroTitle" class="hero-title">Connecting to Event Horizon…</h2>
+                <span id="daemonBadge" class="badge warn">Starting</span>
+              </div>
+              <p id="heroSub" class="hero-sub">Warming local voice reflexes, floating singularity cursor, and AI brain.</p>
+            </div>
+          </div>
+
+          <div class="hero-actions">
+            <button id="heroDemoBtn" class="btn">Preview Cursor</button>
+            <button id="heroMicBtn" class="btn gold">Start Listening</button>
+          </div>
         </div>
-        <div class="hw-grid">
-          <div class="hw-tile">
-            <div class="label">Graphics / Local AI</div>
-            <div id="hwGpu" class="val">Detecting GPU…</div>
+
+        <div class="stat-grid">
+          <div class="stat-tile clickable" onclick="window.__ehSwitchTab('brain')">
+            <div class="stat-label">Active AI Brain</div>
+            <div id="statBrain" class="stat-val">Antigravity • gemini-helium</div>
           </div>
-          <div class="hw-tile">
-            <div class="label">Active Microphone</div>
-            <div id="hwMic" class="val">System Default Mic</div>
+          <div class="stat-tile clickable" onclick="window.__ehSwitchTab('voice')">
+            <div class="stat-label">Voice &amp; Microphone</div>
+            <div id="statVoice" class="stat-val">Checking…</div>
           </div>
-          <div class="hw-tile">
-            <div class="label">Voice Engine</div>
-            <div id="hwVoice" class="val">Checking…</div>
+          <div class="stat-tile">
+            <div class="stat-label">Local Hardware</div>
+            <div id="hwGpu" class="stat-val">Detecting GPU…</div>
           </div>
         </div>
       </div>
 
       <div class="card">
-        <div class="card-title">
-          <h2>1-Click Model Setup</h2>
-          <span class="muted">No terminal or manual downloads needed</span>
+        <div class="card-head">
+          <h2>Local Voice &amp; Model Packs</h2>
+          <span class="muted">1-click install — runs offline on your machine</span>
         </div>
         <div id="packList"></div>
 
         <div id="dlBox" class="progress-box">
           <div class="progress-top">
             <div>
-              <strong id="dlStage">Downloading…</strong>
+              <strong id="dlStage" style="color:var(--corona);">Downloading…</strong>
               <span id="dlStats" class="muted" style="margin-left:8px;"></span>
             </div>
-            <button id="cancelDlBtn" class="btn danger" style="padding:5px 11px;">Cancel</button>
+            <button id="cancelDlBtn" class="btn danger sm">Cancel</button>
           </div>
           <div class="progress-bar-bg">
             <div id="dlFill" class="progress-bar-fill"></div>
           </div>
-          <div id="dlErr" style="color:#fca5a5;font-size:12px;margin-top:6px;"></div>
+          <div id="dlErr" style="color:var(--crimson);font-size:12px;margin-top:6px;"></div>
         </div>
       </div>
 
       <div class="card">
-        <div class="card-title">
-          <h2>Detected Local Models &amp; ACP Frontier Agents</h2>
-          <span class="muted">Use Nanbeige, SGLang/vLLM/Ollama, or Antigravity (Gemini Helium)</span>
+        <div class="shortcut-strip">
+          <div class="shortcut-item">
+            <span><span class="kbd">Ctrl</span> + <span class="kbd">Shift</span> + <span class="kbd">Space</span></span>
+            <span>Open &amp; type in Command Bar</span>
+          </div>
+          <div class="shortcut-item">
+            <span><span class="kbd">Alt</span> + <span class="kbd">Shift</span> + <span class="kbd">Space</span></span>
+            <span>Toggle Microphone</span>
+          </div>
+          <div class="shortcut-item">
+            <span><span class="kbd">Esc</span> × 2</span>
+            <span>Instant Emergency Stop</span>
+          </div>
+        </div>
+      </div>
+    </div>
+
+    <!-- TAB 2: AI BRAIN -->
+    <div id="pane-brain" class="pane">
+      <div class="card">
+        <div class="card-head">
+          <h2>Choose Your Primary AI Brain</h2>
+          <span class="muted">Fast local voice reflexes always run first (&lt;150 ms)</span>
+        </div>
+
+        <div class="brain-grid">
+          <button type="button" class="brain-card selected" data-brain="acp">
+            <div class="brain-card-top">
+              <span class="brain-card-title">Antigravity ACP</span>
+              <span class="badge gold">Recommended</span>
+            </div>
+            <div class="brain-card-desc">
+              Gemini Helium &amp; frontier models via <code>agy acp</code> with native screenshots &amp; desktop tools.
+            </div>
+          </button>
+
+          <button type="button" class="brain-card" data-brain="local">
+            <div class="brain-card-top">
+              <span class="brain-card-title">Local GPU Model</span>
+              <span class="badge">Offline</span>
+            </div>
+            <div class="brain-card-desc">
+              Run Nanbeige4.3-3B-FP8, Ternary Bonsai, SGLang, vLLM, or Ollama directly on your GPU.
+            </div>
+          </button>
+
+          <button type="button" class="brain-card" data-brain="tier3_api">
+            <div class="brain-card-top">
+              <span class="brain-card-title">Cloud API</span>
+              <span class="badge">API Key</span>
+            </div>
+            <div class="brain-card-desc">
+              Connect any OpenAI-compatible API endpoint (OpenAI, OpenRouter, or remote server).
+            </div>
+          </button>
+        </div>
+
+        <!-- PANEL A: ANTIGRAVITY / ACP -->
+        <div id="brain-panel-acp" class="brain-panel active">
+          <div class="card-head" style="margin-top:4px;">
+            <div>
+              <h2 style="font-size:13.5px;">Antigravity &amp; ACP Frontier Agent</h2>
+              <div class="muted">Uses your Antigravity account for fast, multimodal desktop control.</div>
+            </div>
+            <div style="display:flex;align-items:center;gap:8px;">
+              <span id="agyDetectBadge" class="badge">Checking agy…</span>
+              <button id="acpLoginBtn" type="button" class="btn gold sm">Sign In to Antigravity</button>
+            </div>
+          </div>
+
+          <div class="field" style="margin-bottom:12px;">
+            <label>Model</label>
+            <div class="chip-row" id="acpModelChips">
+              <button type="button" class="choice-chip" data-model="gemini-helium">Gemini Helium (Fastest)</button>
+              <button type="button" class="choice-chip" data-model="gemini-4-neon">Gemini 4 Neon</button>
+              <button type="button" class="choice-chip" data-model="gemini-4-carbon">Gemini 4 Carbon</button>
+            </div>
+            <input id="cfgAcpModel" type="text" placeholder="gemini-helium" />
+          </div>
+
+          <div class="field" style="margin-bottom:14px;">
+            <label>Speed &amp; Reasoning Depth</label>
+            <div class="segmented" id="acpThoughtSeg">
+              <button type="button" class="seg-btn" data-val="low">Fast (Low)</button>
+              <button type="button" class="seg-btn" data-val="medium">Balanced</button>
+              <button type="button" class="seg-btn" data-val="high">Deep (High)</button>
+              <button type="button" class="seg-btn" data-val="">Agent Default</button>
+            </div>
+          </div>
+
+          <div class="toggle-row">
+            <div>
+              <div class="toggle-title">Share Redacted Desktop Screenshots</div>
+              <div class="toggle-desc">Lets Gemini Helium see visual layouts, canvas apps, and buttons directly (password fields are masked).</div>
+            </div>
+            <label class="switch">
+              <input id="cfgAcpShots" type="checkbox" checked />
+              <span class="switch-slider"></span>
+            </label>
+          </div>
+
+          <details class="advanced">
+            <summary>Advanced ACP Options (Claude Code, Codex, custom paths)</summary>
+            <div class="form-grid">
+              <div class="field">
+                <label for="cfgAcpPreset">ACP Provider Preset</label>
+                <select id="cfgAcpPreset">
+                  <option value="antigravity">Antigravity (agy acp)</option>
+                  <option value="claude">Claude Code (claude-agent-acp)</option>
+                  <option value="codex">Codex (codex-acp)</option>
+                  <option value="custom">Custom ACP Binary</option>
+                </select>
+              </div>
+              <div class="field">
+                <label for="cfgAcpCmd">Custom ACP Binary (blank = auto)</label>
+                <input id="cfgAcpCmd" type="text" placeholder="agy" />
+              </div>
+              <div class="field full">
+                <label for="cfgAcpDataDir">Antigravity State Directory (blank = isolated Event Horizon profile)</label>
+                <input id="cfgAcpDataDir" type="text" placeholder="~/.config/event-horizon/antigravity-acp" />
+              </div>
+            </div>
+          </details>
+        </div>
+
+        <!-- PANEL B: LOCAL GPU MODEL -->
+        <div id="brain-panel-local" class="brain-panel">
+          <div class="card-head" style="margin-top:4px;">
+            <div>
+              <h2 style="font-size:13.5px;">Local GPU / Self-Hosted Model</h2>
+              <div class="muted">Pick a quick preset or connect any local OpenAI-compatible server.</div>
+            </div>
+          </div>
+
+          <div class="chip-row">
+            <button type="button" id="presetNanbeigeBtn" class="choice-chip">Nanbeige4.3-3B-FP8 (SGLang)</button>
+            <button type="button" id="presetBonsaiBtn" class="choice-chip">Ternary Bonsai 2.5 (GGUF)</button>
+            <button type="button" id="presetOllamaBtn" class="choice-chip">Ollama (11434)</button>
+          </div>
+
+          <div class="form-grid" style="margin-bottom:12px;">
+            <div class="field">
+              <label for="cfgT2Engine">Local Engine</label>
+              <select id="cfgT2Engine">
+                <option value="auto">Auto-Detect</option>
+                <option value="managed_command">Managed Local Command (e.g. serve-nanbeige)</option>
+                <option value="openai_compat">Running Server (SGLang / vLLM / Ollama)</option>
+                <option value="llama_server">Managed llama-server (GGUF / Bonsai)</option>
+              </select>
+            </div>
+            <div class="field">
+              <label for="cfgT2Model">Model Name (blank = auto from /v1/models)</label>
+              <input id="cfgT2Model" type="text" placeholder="Nanbeige4.3-3B-FP8" />
+            </div>
+            <div class="field">
+              <label for="cfgT2Url">Server URL</label>
+              <input id="cfgT2Url" type="text" placeholder="http://127.0.0.1:8000/v1" />
+            </div>
+            <div class="field">
+              <label for="cfgT2Bin">Launcher Command / Binary (optional)</label>
+              <input id="cfgT2Bin" type="text" placeholder="serve-nanbeige or llama-server" />
+            </div>
+          </div>
+
+          <div class="toggle-row">
+            <div>
+              <div class="toggle-title">Model Supports Vision Screenshots</div>
+              <div class="toggle-desc">Enable for multimodal GGUF/VLM models; keep off for fast text-only models like Nanbeige4.3-3B.</div>
+            </div>
+            <label class="switch">
+              <input id="cfgT2Vision" type="checkbox" />
+              <span class="switch-slider"></span>
+            </label>
+          </div>
+        </div>
+
+        <!-- PANEL C: CLOUD API -->
+        <div id="brain-panel-tier3_api" class="brain-panel">
+          <div class="card-head" style="margin-top:4px;">
+            <div>
+              <h2 style="font-size:13.5px;">OpenAI-Compatible Cloud API</h2>
+              <div class="muted">Great for lightweight laptops or connecting OpenRouter / OpenAI directly.</div>
+            </div>
+          </div>
+
+          <div class="form-grid" style="margin-bottom:12px;">
+            <div class="field">
+              <label for="cfgT3Url">API Base URL</label>
+              <input id="cfgT3Url" type="text" placeholder="https://api.openai.com/v1" />
+            </div>
+            <div class="field">
+              <label for="cfgT3Model">Model Name</label>
+              <input id="cfgT3Model" type="text" placeholder="gpt-4.1-mini" />
+            </div>
+            <div class="field full">
+              <label for="cfgT3KeyEnv">API Key Environment Variable</label>
+              <input id="cfgT3KeyEnv" type="text" placeholder="OPENAI_API_KEY" />
+            </div>
+          </div>
+
+          <div class="toggle-row">
+            <div>
+              <div class="toggle-title">Allow Redacted Screenshots to Cloud API</div>
+              <div class="toggle-desc">Opt-in required before sending masked desktop screenshots outside your machine.</div>
+            </div>
+            <label class="switch">
+              <input id="cfgT3Shots" type="checkbox" />
+              <span class="switch-slider"></span>
+            </label>
+          </div>
+        </div>
+      </div>
+
+      <div class="card">
+        <div class="card-head">
+          <h2>Detected Runtimes on This Machine</h2>
+          <span class="muted">Click “Use” to configure immediately</span>
         </div>
         <div id="runtimeList"><div class="muted">Scanning local runtimes…</div></div>
       </div>
+    </div>
 
+    <!-- TAB 3: VOICE & FEEL -->
+    <div id="pane-voice" class="pane">
       <div class="card">
-        <div class="card-title">
-          <h2>Test Your Microphone</h2>
+        <div class="card-head">
+          <h2>Microphone &amp; Live Speech Check</h2>
           <span id="micTestBadge" class="badge">Mic Off</span>
         </div>
         <div class="mic-row">
-          <select id="setupMicSelect" style="flex:1;"></select>
-          <button id="testMicBtn" class="btn emerald">Start Mic Test</button>
+          <select id="cfgMic" style="flex:1;"></select>
+          <button id="testMicBtn" type="button" class="btn gold">Test Mic</button>
         </div>
         <div class="meter-bg"><div id="micMeter" class="meter-fill"></div></div>
         <div id="micPreview" class="live-preview-box">
-          <span class="muted">Click “Start Mic Test” and say something like “scroll down” or “open settings”.</span>
+          <span class="muted">Click “Test Mic” and say “open Firefox” or “scroll down” to verify live speech recognition.</span>
         </div>
       </div>
-    </div>
 
-    <!-- TAB 2: VOICE & SETTINGS -->
-    <div id="pane-settings" class="pane">
       <div class="card">
-        <div class="card-title"><h2>Voice &amp; Feel</h2></div>
-        <div class="form-grid" style="margin-bottom:10px;">
+        <div class="card-head">
+          <h2>Speech Timing &amp; Proper-Noun Vocabulary</h2>
+          <span class="badge gold">Auto-Biased for Installed Apps</span>
+        </div>
+
+        <div class="form-grid" style="margin-bottom:14px;">
           <div class="field">
-            <label for="cfgMic">Microphone Device</label>
-            <select id="cfgMic"></select>
-          </div>
-          <div class="field">
-            <label for="cfgVisionMode">Visual Screen Understanding</label>
-            <select id="cfgVisionMode">
-              <option value="auto">Auto (DOM first, screenshots for games/canvas)</option>
-              <option value="clean">Always Clean Screenshots</option>
-              <option value="off">DOM Only (No Screenshots)</option>
-            </select>
-          </div>
-          <div class="field">
-            <label>End-of-Speech Pause: <strong id="lblEndpoint">750 ms</strong></label>
+            <label>
+              <span>Pause Before Sending Speech</span>
+              <strong id="lblEndpoint">750 ms</strong>
+            </label>
             <input id="cfgEndpoint" type="range" min="200" max="2000" step="50" value="750" />
+            <div class="range-ends">
+              <span>Snappy (200 ms)</span>
+              <span>Patient (2000 ms)</span>
+            </div>
           </div>
+
           <div class="field">
-            <label>Mic Noise Threshold: <strong id="lblRms">0.012</strong></label>
+            <label>
+              <span>Background Noise Threshold</span>
+              <strong id="lblRms">0.012</strong>
+            </label>
             <input id="cfgRms" type="range" min="0.004" max="0.035" step="0.001" value="0.012" />
+            <div class="range-ends">
+              <span>Quiet Room</span>
+              <span>Noisy Room</span>
+            </div>
           </div>
-        </div>
 
-        <div class="field-row">
-          <div>
-            <strong>Floating Agent Cursor</strong>
-            <div class="muted">Show the Skydive-style floating pointer gliding to targets while acting</div>
-          </div>
-          <input id="cfgOverlay" type="checkbox" checked />
-        </div>
-        <div class="field-row">
-          <div>
-            <strong>Preview-Only Mode (Dry-Run)</strong>
-            <div class="muted">Simulate commands on screen without clicking or typing into apps</div>
-          </div>
-          <input id="cfgDryRun" type="checkbox" />
-        </div>
-        <div class="field-row">
-          <div>
-            <strong>Auto-Escalate Complex Voice Commands</strong>
-            <div class="muted">Hand multi-step spoken goals (“open settings and enable dark mode”) straight to Tier 2 AI</div>
-          </div>
-          <input id="cfgAutoEsc" type="checkbox" checked />
-        </div>
-      </div>
-
-      <div class="card">
-        <div class="card-title">
-          <h2>AI Brain &amp; Multi-Model Configuration</h2>
-          <span class="badge info">Local GGUF • SGLang / Nanbeige • ACP (AGY / Gemini Helium)</span>
-        </div>
-        <div class="form-grid" style="margin-bottom:12px;">
-          <div class="field">
-            <label for="cfgPrimaryBrain">Primary Brain (after Tier 0/1 local reflexes)</label>
-            <select id="cfgPrimaryBrain">
-              <option value="local">Local Tier 2 Model (Bonsai / Nanbeige / vLLM / Ollama)</option>
-              <option value="acp">Frontier ACP Agent (Antigravity Gemini Helium / Claude / Codex)</option>
-              <option value="tier3_api">Cloud / External OpenAI-Compatible API (Tier 3)</option>
-            </select>
-          </div>
-          <div class="field">
-            <label for="cfgT2Engine">Local Tier 2 Engine</label>
-            <select id="cfgT2Engine">
-              <option value="auto">Auto-Detect</option>
-              <option value="llama_server">Managed llama-server (Any GGUF / Bonsai)</option>
-              <option value="openai_compat">OpenAI-Compatible Server (SGLang / vLLM / Ollama)</option>
-              <option value="managed_command">Managed Local Command (e.g. serve-nanbeige)</option>
-            </select>
-          </div>
-          <div class="field">
-            <label for="cfgT2Url">Local Server URL (for SGLang / vLLM / Ollama)</label>
-            <input id="cfgT2Url" type="text" placeholder="http://127.0.0.1:8000/v1" />
-          </div>
-          <div class="field">
-            <label for="cfgT2Model">Local Model Name (optional; auto-discovered from /v1/models)</label>
-            <input id="cfgT2Model" type="text" placeholder="Nanbeige4.3-3B-FP8" />
-          </div>
-          <div class="field">
-            <label for="cfgT2Bin">Managed Server Command / Binary (optional)</label>
-            <input id="cfgT2Bin" type="text" placeholder="serve-nanbeige or llama-server" />
-          </div>
-          <div class="field" style="justify-content:center;">
-            <label style="display:flex;align-items:center;gap:8px;cursor:pointer;margin-top:14px;">
-              <input id="cfgT2Vision" type="checkbox" />
-              <span>Local Tier 2 model supports image vision input</span>
-            </label>
-          </div>
-        </div>
-        <div style="display:flex;gap:8px;flex-wrap:wrap;">
-          <button id="presetNanbeigeBtn" class="btn">Preset: Nanbeige4.3-3B-FP8 (SGLang)</button>
-          <button id="presetBonsaiBtn" class="btn">Preset: Ternary Bonsai 2.5 (GGUF)</button>
-          <button id="presetAgyHeliumBtn" class="btn primary">Preset: Antigravity ACP + Gemini Helium</button>
-        </div>
-      </div>
-
-      <div class="card">
-        <div class="card-title">
-          <h2>ACP Frontier Agent (Antigravity / Claude / Codex)</h2>
-          <span class="badge ok">Fast &amp; Smart PC Control via MCP + Vision</span>
-        </div>
-        <div class="field-row" style="padding-top:0;">
-          <div>
-            <strong>Enable ACP Agent</strong>
-            <div class="muted">Attaches Event Horizon’s safety-gated MCP desktop tools directly to the ACP agent</div>
-          </div>
-          <input id="cfgAcpEnabled" type="checkbox" />
-        </div>
-        <div class="form-grid" style="margin-top:10px;">
-          <div class="field">
-            <label for="cfgAcpPreset">ACP Agent Preset</label>
-            <select id="cfgAcpPreset">
-              <option value="antigravity">Antigravity (`agy acp` — Gemini Helium / Neon / Carbon)</option>
-              <option value="claude">Claude Code (`claude-agent-acp`)</option>
-              <option value="codex">Codex (`codex-acp`)</option>
-              <option value="custom">Custom ACP Command</option>
-            </select>
-          </div>
-          <div class="field">
-            <label for="cfgAcpModel">ACP Model Slug</label>
-            <input id="cfgAcpModel" type="text" placeholder="gemini-helium" />
-          </div>
-          <div class="field">
-            <label for="cfgAcpThought">Thinking / Thought Level</label>
-            <select id="cfgAcpThought">
-              <option value="">Agent Default</option>
-              <option value="low">Low (Fastest PC Control)</option>
-              <option value="medium">Medium (Balanced)</option>
-              <option value="high">High (Complex Planning)</option>
-              <option value="xhigh">Extra (Max Reasoning)</option>
-            </select>
-          </div>
-          <div class="field">
-            <label for="cfgAcpDataDir">Antigravity Data Dir (optional)</label>
-            <input id="cfgAcpDataDir" type="text" placeholder="~/.config/event-horizon/antigravity-acp" />
-          </div>
-          <div class="field">
-            <label for="cfgAcpCmd">Custom ACP Binary (optional; blank = auto-detect)</label>
-            <input id="cfgAcpCmd" type="text" placeholder="agy" />
-          </div>
-          <div class="field" style="justify-content:center;">
-            <label style="display:flex;align-items:center;gap:8px;cursor:pointer;margin-top:14px;">
-              <input id="cfgAcpShots" type="checkbox" checked />
-              <span>Allow sending redacted desktop screenshots to ACP agent</span>
-            </label>
+          <div class="field full">
+            <label for="cfgCustomVocab">Custom Vocabulary (Proper Nouns, Apps &amp; Project Names)</label>
+            <input
+              id="cfgCustomVocab"
+              type="text"
+              placeholder="e.g. Firefox, T3 Code, Obsidian, Nanbeige, Kubernetes"
+            />
+            <div class="field-hint">
+              Comma-separated words given top priority in Whistle speech recognition. Installed desktop apps and common names
+              (Firefox, Chrome, VS Code, YouTube, GitHub, Discord, Spotify, Gemini Helium) are already biased and auto-corrected automatically.
+            </div>
           </div>
         </div>
       </div>
 
       <div class="card">
-        <div class="card-title">
-          <h2>Optional Cloud AI Fallback</h2>
-          <span class="badge info">Great for laptops without 8 GB+ GPU</span>
+        <div class="card-head">
+          <h2>Desktop Behavior &amp; Safety</h2>
+          <button id="voiceDemoBtn" type="button" class="btn sm">Preview Cursor</button>
         </div>
-        <div class="field-row" style="padding-top:0;">
+
+        <div class="toggle-row">
           <div>
-            <strong>Enable OpenAI-Compatible API Fallback</strong>
-            <div class="muted">Works with OpenAI, OpenRouter, vLLM, or local Ollama</div>
+            <div class="toggle-title">Always-On Event Horizon Cursor</div>
+            <div class="toggle-desc">Keep the glowing singularity pointer floating gently on screen whenever Event Horizon is open.</div>
           </div>
-          <input id="cfgT3Enabled" type="checkbox" />
+          <label class="switch">
+            <input id="cfgOverlay" type="checkbox" checked />
+            <span class="switch-slider"></span>
+          </label>
         </div>
-        <div class="form-grid" style="margin-top:10px;">
-          <div class="field">
-            <label for="cfgT3Url">API Base URL</label>
-            <input id="cfgT3Url" type="text" placeholder="https://api.openai.com/v1" />
-          </div>
-          <div class="field">
-            <label for="cfgT3Model">Model Name</label>
-            <input id="cfgT3Model" type="text" placeholder="gpt-4.1-mini" />
-          </div>
-          <div class="field">
-            <label for="cfgT3KeyEnv">API Key Environment Variable</label>
-            <input id="cfgT3KeyEnv" type="text" placeholder="OPENAI_API_KEY" />
-          </div>
-          <div class="field" style="justify-content:center;">
-            <label style="display:flex;align-items:center;gap:8px;cursor:pointer;margin-top:14px;">
-              <input id="cfgT3Shots" type="checkbox" />
-              <span>Allow sending redacted screenshots to cloud API</span>
-            </label>
-          </div>
-        </div>
-      </div>
 
-      <div class="card">
-        <div class="card-title"><h2>Global Shortcuts</h2></div>
-        <div class="field-row">
-          <span>Focus or show the Floating Command Bar</span>
-          <span><span class="kbd">Ctrl</span> + <span class="kbd">Shift</span> + <span class="kbd">Space</span></span>
+        <div class="toggle-row">
+          <div>
+            <div class="toggle-title">Auto-Escalate Multi-Step Voice Commands</div>
+            <div class="toggle-desc">Automatically send complex spoken goals (“open Firefox and search for Rust docs”) to your AI Brain.</div>
+          </div>
+          <label class="switch">
+            <input id="cfgAutoEsc" type="checkbox" checked />
+            <span class="switch-slider"></span>
+          </label>
         </div>
-        <div class="field-row">
-          <span>Toggle Microphone Listening on/off</span>
-          <span><span class="kbd">Alt</span> + <span class="kbd">Shift</span> + <span class="kbd">Space</span></span>
-        </div>
-        <div class="field-row">
-          <span>Instant Emergency Stop (halts AI &amp; releases all keys)</span>
-          <span><span class="kbd">Esc</span> × 2</span>
-        </div>
-      </div>
 
-      <div style="display:flex;justify-content:flex-end;gap:10px;">
-        <button id="saveCfgBtn" class="btn primary">Save &amp; Apply Settings</button>
+        <div class="toggle-row">
+          <div>
+            <div class="toggle-title">Preview-Only Mode (Dry Run)</div>
+            <div class="toggle-desc">Move the cursor and preview actions without clicking or typing into your apps.</div>
+          </div>
+          <label class="switch">
+            <input id="cfgDryRun" type="checkbox" />
+            <span class="switch-slider"></span>
+          </label>
+        </div>
+
+        <div class="field" style="margin-top:14px;">
+          <label for="cfgVisionMode">Screen Understanding Mode</label>
+          <select id="cfgVisionMode">
+            <option value="auto">Auto (Accessibility tree first, silent screenshots when needed)</option>
+            <option value="clean">Always Include Clean Screenshots</option>
+            <option value="off">Accessibility Tree Only (No Screenshots)</option>
+          </select>
+        </div>
       </div>
     </div>
 
-    <!-- TAB 3: ACTIVITY -->
+    <!-- TAB 4: ACTIVITY -->
     <div id="pane-activity" class="pane">
       <div class="card">
-        <div class="card-title">
+        <div class="card-head">
           <h2>Recent Voice &amp; Text Commands</h2>
-          <div style="display:flex;gap:8px;">
-            <button id="restartBtn" class="btn">Restart Runtime</button>
-            <button id="abortBtn" class="btn danger">Emergency Stop</button>
+          <div style="display:flex;gap:8px;flex-wrap:wrap;">
+            <button id="actDemoBtn" type="button" class="btn sm">Preview Cursor</button>
+            <button id="restartBtn" type="button" class="btn sm">Restart Runtime</button>
+            <button id="abortBtn" type="button" class="btn danger sm">Emergency Stop</button>
           </div>
         </div>
         <div id="activityList">
@@ -664,9 +1231,13 @@
   </div>
 
   <div class="footer">
-    <div id="toast">Ready</div>
-    <div style="display:flex;gap:10px;">
-      <button id="launchPillBtn" class="btn emerald">Start Listening &amp; Open Command Bar</button>
+    <div class="footer-status">
+      <span id="dirtyDot" class="dirty-dot"></span>
+      <div id="toast">Ready</div>
+    </div>
+    <div class="footer-actions">
+      <button id="saveCfgBtn" type="button" class="btn">Save &amp; Apply</button>
+      <button id="launchPillBtn" type="button" class="btn gold">Open Command Bar</button>
     </div>
   </div>
 </div>
@@ -676,6 +1247,19 @@
   let lastState = {};
   let lastConfig = null;
   let devices = [];
+  let selectedBrain = "acp";
+  let selectedThought = "low";
+  let isDirty = false;
+  let needsRestart = false;
+
+  const TAB_ALIASES = {
+    setup: "overview",
+    overview: "overview",
+    brain: "brain",
+    settings: "voice",
+    voice: "voice",
+    activity: "activity"
+  };
 
   function post(obj) {
     if (window.ipc && window.ipc.postMessage) {
@@ -693,38 +1277,179 @@
   function showToast(msg, isErr) {
     const t = document.getElementById("toast");
     t.textContent = msg;
-    t.style.color = isErr ? "#fca5a5" : "#6ee7b7";
+    t.style.color = isErr ? "#fca5a5" : "#fde68a";
   }
 
-  // Tab switching
+  function markDirty(restartRequired) {
+    isDirty = true;
+    if (restartRequired) needsRestart = true;
+    document.getElementById("dirtyDot").classList.add("visible");
+    const saveBtn = document.getElementById("saveCfgBtn");
+    saveBtn.className = "btn gold";
+    saveBtn.textContent = needsRestart ? "Save & Reload Brain" : "Save & Apply";
+    showToast(needsRestart ? "Unsaved brain changes — click Save & Reload Brain" : "Unsaved changes — click Save & Apply");
+  }
+
+  function clearDirty() {
+    isDirty = false;
+    needsRestart = false;
+    document.getElementById("dirtyDot").classList.remove("visible");
+    const saveBtn = document.getElementById("saveCfgBtn");
+    saveBtn.className = "btn";
+    saveBtn.textContent = "Save & Apply";
+  }
+
+  // Tab switching with aliases for tray & pill buttons
+  function switchTab(rawName) {
+    const name = TAB_ALIASES[rawName] || "overview";
+    document.querySelectorAll(".tab").forEach((b) => b.classList.toggle("active", b.dataset.tab === name));
+    document.querySelectorAll(".pane").forEach((p) => p.classList.toggle("active", p.id === "pane-" + name));
+    if ((name === "brain" || name === "voice") && !lastConfig) {
+      post({ cmd: "load_config" });
+    }
+  }
   document.querySelectorAll(".tab").forEach((btn) => {
     btn.addEventListener("click", () => switchTab(btn.dataset.tab));
   });
-
-  function switchTab(name) {
-    document.querySelectorAll(".tab").forEach((b) => b.classList.toggle("active", b.dataset.tab === name));
-    document.querySelectorAll(".pane").forEach((p) => p.classList.toggle("active", p.id === "pane-" + name));
-    if (name === "settings") post({ cmd: "load_config" });
-  }
   window.__ehSwitchTab = switchTab;
+
+  // Brain 3-card selector
+  function selectBrain(brain, userInitiated) {
+    selectedBrain = brain || "acp";
+    document.querySelectorAll(".brain-card").forEach((c) => {
+      c.classList.toggle("selected", c.dataset.brain === selectedBrain);
+    });
+    document.querySelectorAll(".brain-panel").forEach((p) => {
+      p.classList.toggle("active", p.id === "brain-panel-" + selectedBrain);
+    });
+    if (userInitiated) markDirty(true);
+  }
+  document.querySelectorAll(".brain-card").forEach((card) => {
+    card.addEventListener("click", () => selectBrain(card.dataset.brain, true));
+  });
+
+  // ACP model quick chips
+  function syncModelChips() {
+    const val = document.getElementById("cfgAcpModel").value.trim().toLowerCase();
+    document.querySelectorAll("#acpModelChips .choice-chip").forEach((chip) => {
+      chip.classList.toggle("active", chip.dataset.model === val);
+    });
+  }
+  document.querySelectorAll("#acpModelChips .choice-chip").forEach((chip) => {
+    chip.addEventListener("click", () => {
+      document.getElementById("cfgAcpModel").value = chip.dataset.model;
+      syncModelChips();
+      markDirty(true);
+    });
+  });
+  document.getElementById("cfgAcpModel").addEventListener("input", () => {
+    syncModelChips();
+    markDirty(true);
+  });
+
+  // ACP thought level segmented control
+  function selectThought(val, userInitiated) {
+    selectedThought = val || "";
+    document.querySelectorAll("#acpThoughtSeg .seg-btn").forEach((b) => {
+      b.classList.toggle("active", b.dataset.val === selectedThought);
+    });
+    if (userInitiated) markDirty(true);
+  }
+  document.querySelectorAll("#acpThoughtSeg .seg-btn").forEach((btn) => {
+    btn.addEventListener("click", () => selectThought(btn.dataset.val, true));
+  });
 
   // Sliders
   const cfgEndpoint = document.getElementById("cfgEndpoint");
   const cfgRms = document.getElementById("cfgRms");
   cfgEndpoint.addEventListener("input", () => {
     document.getElementById("lblEndpoint").textContent = cfgEndpoint.value + " ms";
+    markDirty(false);
   });
   cfgRms.addEventListener("input", () => {
     document.getElementById("lblRms").textContent = Number(cfgRms.value).toFixed(3);
+    markDirty(false);
   });
 
-  document.getElementById("testMicBtn").addEventListener("click", () => {
-    const dev = document.getElementById("setupMicSelect").value || null;
-    if (lastState.listening) {
-      post({ cmd: "stop_mic" });
-    } else {
-      post({ cmd: "start_mic", device: dev });
+  // Track dirty changes on all other inputs
+  [
+    ["cfgMic", false],
+    ["cfgCustomVocab", false],
+    ["cfgOverlay", false],
+    ["cfgAutoEsc", false],
+    ["cfgDryRun", false],
+    ["cfgVisionMode", false],
+    ["cfgAcpShots", true],
+    ["cfgAcpPreset", true],
+    ["cfgAcpCmd", true],
+    ["cfgAcpDataDir", true],
+    ["cfgT2Engine", true],
+    ["cfgT2Model", true],
+    ["cfgT2Url", true],
+    ["cfgT2Bin", true],
+    ["cfgT2Vision", true],
+    ["cfgT3Url", true],
+    ["cfgT3Model", true],
+    ["cfgT3KeyEnv", true],
+    ["cfgT3Shots", true]
+  ].forEach(([id, restartReq]) => {
+    const el = document.getElementById(id);
+    if (!el) return;
+    el.addEventListener("change", () => markDirty(restartReq));
+    if (el.tagName === "INPUT" && el.type === "text") {
+      el.addEventListener("input", () => markDirty(restartReq));
     }
+  });
+
+  // Local GPU quick presets
+  document.getElementById("presetNanbeigeBtn").addEventListener("click", () => {
+    selectBrain("local", false);
+    document.getElementById("cfgT2Engine").value = "managed_command";
+    document.getElementById("cfgT2Url").value = "http://127.0.0.1:8000/v1";
+    document.getElementById("cfgT2Model").value = "Nanbeige4.3-3B-FP8";
+    document.getElementById("cfgT2Bin").value = "serve-nanbeige";
+    document.getElementById("cfgT2Vision").checked = false;
+    markDirty(true);
+    showToast("Loaded Nanbeige4.3-3B-FP8 (SGLang) — click Save & Reload Brain.");
+  });
+
+  document.getElementById("presetBonsaiBtn").addEventListener("click", () => {
+    selectBrain("local", false);
+    document.getElementById("cfgT2Engine").value = "llama_server";
+    document.getElementById("cfgT2Url").value = "";
+    document.getElementById("cfgT2Model").value = "";
+    document.getElementById("cfgT2Bin").value = "";
+    document.getElementById("cfgT2Vision").checked = true;
+    markDirty(true);
+    showToast("Loaded Ternary Bonsai 2.5 GGUF — click Save & Reload Brain.");
+  });
+
+  document.getElementById("presetOllamaBtn").addEventListener("click", () => {
+    selectBrain("local", false);
+    document.getElementById("cfgT2Engine").value = "openai_compat";
+    document.getElementById("cfgT2Url").value = "http://127.0.0.1:11434/v1";
+    document.getElementById("cfgT2Model").value = "";
+    document.getElementById("cfgT2Bin").value = "";
+    document.getElementById("cfgT2Vision").checked = false;
+    markDirty(true);
+    showToast("Loaded Ollama endpoint — click Save & Reload Brain.");
+  });
+
+  // Actions
+  function toggleMic() {
+    const dev = document.getElementById("cfgMic").value || null;
+    if (lastState.listening) post({ cmd: "stop_mic" });
+    else post({ cmd: "start_mic", device: dev });
+  }
+  document.getElementById("heroMicBtn").addEventListener("click", toggleMic);
+  document.getElementById("testMicBtn").addEventListener("click", toggleMic);
+
+  ["heroDemoBtn", "voiceDemoBtn", "actDemoBtn"].forEach((id) => {
+    document.getElementById(id).addEventListener("click", () => post({ cmd: "demo_cursor" }));
+  });
+
+  document.getElementById("acpLoginBtn").addEventListener("click", () => {
+    post({ cmd: "acp_login" });
   });
 
   document.getElementById("cancelDlBtn").addEventListener("click", () => {
@@ -732,12 +1457,12 @@
   });
 
   document.getElementById("launchPillBtn").addEventListener("click", () => {
-    const dev = document.getElementById("setupMicSelect").value || null;
+    const dev = document.getElementById("cfgMic").value || null;
     post({ cmd: "finish_setup", device: dev });
   });
 
   document.getElementById("restartBtn").addEventListener("click", () => {
-    showToast("Restarting background Event Horizon daemon…");
+    showToast("Restarting Event Horizon runtime…");
     post({ cmd: "restart_daemon" });
   });
 
@@ -746,103 +1471,115 @@
     showToast("Emergency Stop triggered — all inputs released.", true);
   });
 
-  document.getElementById("presetNanbeigeBtn").addEventListener("click", () => {
-    document.getElementById("cfgPrimaryBrain").value = "local";
-    document.getElementById("cfgT2Engine").value = "managed_command";
-    document.getElementById("cfgT2Url").value = "http://127.0.0.1:8000/v1";
-    document.getElementById("cfgT2Model").value = "Nanbeige4.3-3B-FP8";
-    document.getElementById("cfgT2Bin").value = "serve-nanbeige";
-    document.getElementById("cfgT2Vision").checked = false;
-    showToast("Loaded Nanbeige4.3-3B-FP8 preset — click Save & Apply Settings.");
-  });
-
-  document.getElementById("presetBonsaiBtn").addEventListener("click", () => {
-    document.getElementById("cfgPrimaryBrain").value = "local";
-    document.getElementById("cfgT2Engine").value = "llama_server";
-    document.getElementById("cfgT2Url").value = "";
-    document.getElementById("cfgT2Model").value = "";
-    document.getElementById("cfgT2Bin").value = "";
-    document.getElementById("cfgT2Vision").checked = true;
-    showToast("Loaded Ternary Bonsai 2.5 GGUF preset — click Save & Apply Settings.");
-  });
-
-  document.getElementById("presetAgyHeliumBtn").addEventListener("click", () => {
-    document.getElementById("cfgPrimaryBrain").value = "acp";
-    document.getElementById("cfgAcpEnabled").checked = true;
-    document.getElementById("cfgAcpPreset").value = "antigravity";
-    document.getElementById("cfgAcpModel").value = "gemini-helium";
-    document.getElementById("cfgAcpThought").value = "low";
-    document.getElementById("cfgAcpShots").checked = true;
-    showToast("Loaded Antigravity ACP + Gemini Helium (fast) preset — click Save & Apply Settings.");
-  });
-
+  // Save configuration
   document.getElementById("saveCfgBtn").addEventListener("click", () => {
-    if (!lastConfig) return;
+    if (!lastConfig) {
+      post({ cmd: "load_config" });
+      showToast("Loading configuration… click Save again in a moment.");
+      return;
+    }
     const cfg = JSON.parse(JSON.stringify(lastConfig));
-    cfg.primary_brain = document.getElementById("cfgPrimaryBrain").value || "local";
+    cfg.primary_brain = selectedBrain || "acp";
+
     const micVal = document.getElementById("cfgMic").value;
     cfg.voice.input_device = micVal ? micVal : null;
     cfg.voice.vad_min_rms = parseFloat(cfgRms.value);
+    cfg.voice.custom_vocabulary = document
+      .getElementById("cfgCustomVocab")
+      .value.split(/[\n,;]+/)
+      .map((s) => s.trim())
+      .filter((s) => s.length > 0);
+
     cfg.feel.vad_endpoint_ms = parseInt(cfgEndpoint.value, 10);
     cfg.overlay.enabled = document.getElementById("cfgOverlay").checked;
     cfg.safety.dry_run = document.getElementById("cfgDryRun").checked;
     cfg.tier2.vision_mode = document.getElementById("cfgVisionMode").value;
     cfg.tier2.auto_escalate_voice = document.getElementById("cfgAutoEsc").checked;
+
     cfg.tier2.engine = document.getElementById("cfgT2Engine").value || "auto";
-    const t2Url = document.getElementById("cfgT2Url").value.trim();
-    cfg.tier2.external_base_url = t2Url || null;
-    const t2Model = document.getElementById("cfgT2Model").value.trim();
-    cfg.tier2.model = t2Model || null;
-    const t2Bin = document.getElementById("cfgT2Bin").value.trim();
-    cfg.tier2.server_bin = t2Bin || null;
+    cfg.tier2.external_base_url = document.getElementById("cfgT2Url").value.trim() || null;
+    cfg.tier2.model = document.getElementById("cfgT2Model").value.trim() || null;
+    cfg.tier2.server_bin = document.getElementById("cfgT2Bin").value.trim() || null;
     cfg.tier2.supports_vision = document.getElementById("cfgT2Vision").checked;
-    cfg.acp.enabled = document.getElementById("cfgAcpEnabled").checked;
+
+    cfg.acp.enabled = selectedBrain === "acp" ? true : !!cfg.acp.enabled;
     cfg.acp.preset = document.getElementById("cfgAcpPreset").value || "antigravity";
     cfg.acp.name = cfg.acp.preset;
-    const acpModel = document.getElementById("cfgAcpModel").value.trim();
-    cfg.acp.model = acpModel || null;
-    const acpThought = document.getElementById("cfgAcpThought").value.trim();
-    cfg.acp.thought_level = acpThought || null;
-    const acpDataDir = document.getElementById("cfgAcpDataDir").value.trim();
-    cfg.acp.app_data_dir = acpDataDir || null;
+    cfg.acp.model = document.getElementById("cfgAcpModel").value.trim() || null;
+    cfg.acp.thought_level = selectedThought || null;
+    cfg.acp.app_data_dir = document.getElementById("cfgAcpDataDir").value.trim() || null;
     cfg.acp.command = document.getElementById("cfgAcpCmd").value.trim();
     cfg.acp.allow_screenshots = document.getElementById("cfgAcpShots").checked;
-    cfg.tier3.enabled = document.getElementById("cfgT3Enabled").checked;
+
+    cfg.tier3.enabled = selectedBrain === "tier3_api" ? true : !!cfg.tier3.enabled;
     cfg.tier3.base_url = document.getElementById("cfgT3Url").value.trim() || cfg.tier3.base_url;
     cfg.tier3.model = document.getElementById("cfgT3Model").value.trim() || cfg.tier3.model;
     cfg.tier3.api_key_env = document.getElementById("cfgT3KeyEnv").value.trim() || cfg.tier3.api_key_env;
-    const allowShots = document.getElementById("cfgT3Shots").checked;
-    cfg.tier3.allow_screenshots = allowShots;
-    cfg.privacy.allow_cloud_screenshots = allowShots;
-    post({ cmd: "save_config", config: cfg, restart: true });
+    const allowCloudShots = document.getElementById("cfgT3Shots").checked;
+    cfg.tier3.allow_screenshots = allowCloudShots;
+    cfg.privacy.allow_cloud_screenshots = allowCloudShots;
+
+    const restart = needsRestart;
+    clearDirty();
+    showToast(restart ? "Saving & reloading AI Brain…" : "Applying settings live…");
+    post({ cmd: "save_config", config: cfg, restart });
   });
 
-  function populateMicSelects(selected) {
-    ["setupMicSelect", "cfgMic"].forEach((id) => {
-      const sel = document.getElementById(id);
-      const prev = selected !== undefined ? selected : sel.value;
-      sel.innerHTML = `<option value="">System Default Microphone</option>`;
-      devices.forEach((d) => {
-        const opt = document.createElement("option");
-        opt.value = d;
-        opt.textContent = d;
-        sel.appendChild(opt);
-      });
-      if (prev) sel.value = prev;
+  function populateMicSelect(selected) {
+    const sel = document.getElementById("cfgMic");
+    const prev = selected !== undefined ? selected : sel.value;
+    sel.innerHTML = `<option value="">System Default Microphone</option>`;
+    devices.forEach((d) => {
+      const opt = document.createElement("option");
+      opt.value = d;
+      opt.textContent = d;
+      sel.appendChild(opt);
     });
+    if (prev) sel.value = prev;
   }
 
   window.__ehBootstrap = function(info) {
     devices = info.micDevices || [];
-    populateMicSelects(info.selectedMic || "");
+    populateMicSelect(info.selectedMic || "");
     const gpuEl = document.getElementById("hwGpu");
     if (info.gpuName) {
       const gb = (info.vramTotalMb / 1024).toFixed(1);
       gpuEl.textContent = `${info.gpuName} (${gb} GB)`;
     } else {
-      gpuEl.textContent = "CPU Mode (Cloud API optional)";
+      gpuEl.textContent = "CPU Mode";
     }
     renderInventory(info.inventory);
+  };
+
+  window.__ehUseRuntime = function(runtimeId) {
+    if (runtimeId === "antigravity") {
+      selectBrain("acp", false);
+      document.getElementById("cfgAcpPreset").value = "antigravity";
+      document.getElementById("cfgAcpModel").value = "gemini-helium";
+      syncModelChips();
+      selectThought("low", false);
+      document.getElementById("cfgAcpShots").checked = true;
+      markDirty(true);
+      showToast("Selected Antigravity • Gemini Helium — click Save & Reload Brain.");
+    } else if (runtimeId === "claude") {
+      selectBrain("acp", false);
+      document.getElementById("cfgAcpPreset").value = "claude";
+      document.getElementById("cfgAcpModel").value = "";
+      syncModelChips();
+      markDirty(true);
+      showToast("Selected Claude Code ACP — click Save & Reload Brain.");
+    } else if (runtimeId === "codex") {
+      selectBrain("acp", false);
+      document.getElementById("cfgAcpPreset").value = "codex";
+      document.getElementById("cfgAcpModel").value = "";
+      syncModelChips();
+      markDirty(true);
+      showToast("Selected Codex ACP — click Save & Reload Brain.");
+    } else if (runtimeId === "nanbeige") {
+      document.getElementById("presetNanbeigeBtn").click();
+    } else if (runtimeId === "ollama") {
+      document.getElementById("presetOllamaBtn").click();
+    }
   };
 
   function renderInventory(inv) {
@@ -851,15 +1588,15 @@
     list.innerHTML = inv.packs.map((p) => {
       const action = p.installed
         ? `<span class="badge ok">Installed ✓</span>`
-        : `<button class="btn primary" onclick="window.__ehInstall('${p.id}')">Install</button>`;
+        : `<button type="button" class="btn gold sm" onclick="window.__ehInstall('${p.id}')">Install</button>`;
       return `
-        <div class="pack">
-          <div class="pack-info">
-            <div class="pack-head">
-              <span class="pack-name">${escapeHtml(p.name)}</span>
-              <span class="pack-size">${escapeHtml(p.sizeLabel)}</span>
+        <div class="list-row">
+          <div class="row-info">
+            <div class="row-head">
+              <span class="row-title">${escapeHtml(p.name)}</span>
+              <span class="row-meta">${escapeHtml(p.sizeLabel)}</span>
             </div>
-            <div class="pack-desc">${escapeHtml(p.detail)}</div>
+            <div class="row-desc">${escapeHtml(p.detail)}</div>
           </div>
           <div>${action}</div>
         </div>
@@ -868,19 +1605,29 @@
 
     const rtEl = document.getElementById("runtimeList");
     if (rtEl && Array.isArray(inv.detectedRuntimes)) {
+      const agy = inv.detectedRuntimes.find((r) => r.id === "antigravity");
+      const agyBadge = document.getElementById("agyDetectBadge");
+      if (agy && agyBadge) {
+        agyBadge.className = agy.available ? "badge ok" : "badge warn";
+        agyBadge.textContent = agy.available ? "agy Ready ✓" : "agy Not Found";
+      }
+
       rtEl.innerHTML = inv.detectedRuntimes.map((r) => {
-        const badge = r.available
-          ? `<span class="badge ok">Detected ✓</span>`
-          : `<span class="badge">Not Found</span>`;
+        const right = r.available
+          ? `<div style="display:flex;align-items:center;gap:8px;">
+               <span class="badge ok">Ready</span>
+               <button type="button" class="btn sm" onclick="window.__ehUseRuntime('${escapeHtml(r.id)}')">Use</button>
+             </div>`
+          : `<span class="badge">Not Installed</span>`;
         return `
-          <div class="pack">
-            <div class="pack-info">
-              <div class="pack-head">
-                <span class="pack-name">${escapeHtml(r.label)}</span>
+          <div class="list-row">
+            <div class="row-info">
+              <div class="row-head">
+                <span class="row-title">${escapeHtml(r.label)}</span>
               </div>
-              <div class="pack-desc">${escapeHtml(r.detail)}</div>
+              <div class="row-desc">${escapeHtml(r.detail)}</div>
             </div>
-            <div>${badge}</div>
+            <div>${right}</div>
           </div>
         `;
       }).join("");
@@ -903,7 +1650,7 @@
       : (dl.active ? `${dl.downloadedMb.toFixed(1)} MB` : "");
     document.getElementById("dlStats").textContent = stats;
     document.getElementById("dlErr").textContent = dl.error || "";
-    document.getElementById("cancelDlBtn").style.display = dl.active ? "inline-block" : "none";
+    document.getElementById("cancelDlBtn").style.display = dl.active ? "inline-flex" : "none";
     if (dl.done) showToast("Model pack installed! Background runtime refreshed.");
     if (dl.error) showToast("Download stopped: " + dl.error, true);
   };
@@ -915,7 +1662,8 @@
   window.__ehConfigLoaded = function(cfg) {
     if (!cfg) return;
     lastConfig = cfg;
-    populateMicSelects((cfg.voice && cfg.voice.input_device) || "");
+    populateMicSelect((cfg.voice && cfg.voice.input_device) || "");
+
     if (cfg.feel && cfg.feel.vad_endpoint_ms) {
       cfgEndpoint.value = cfg.feel.vad_endpoint_ms;
       document.getElementById("lblEndpoint").textContent = cfg.feel.vad_endpoint_ms + " ms";
@@ -924,28 +1672,35 @@
       cfgRms.value = cfg.voice.vad_min_rms;
       document.getElementById("lblRms").textContent = Number(cfg.voice.vad_min_rms).toFixed(3);
     }
-    document.getElementById("cfgPrimaryBrain").value = cfg.primary_brain || "local";
+    const vocab = (cfg.voice && Array.isArray(cfg.voice.custom_vocabulary)) ? cfg.voice.custom_vocabulary : [];
+    document.getElementById("cfgCustomVocab").value = vocab.join(", ");
+
+    selectBrain(cfg.primary_brain || "acp", false);
     document.getElementById("cfgOverlay").checked = !!(cfg.overlay && cfg.overlay.enabled);
     document.getElementById("cfgDryRun").checked = !!(cfg.safety && cfg.safety.dry_run);
     document.getElementById("cfgVisionMode").value = (cfg.tier2 && cfg.tier2.vision_mode) || "auto";
     document.getElementById("cfgAutoEsc").checked = !!(cfg.tier2 && cfg.tier2.auto_escalate_voice);
+
     document.getElementById("cfgT2Engine").value = (cfg.tier2 && cfg.tier2.engine) || "auto";
     document.getElementById("cfgT2Url").value = (cfg.tier2 && cfg.tier2.external_base_url) || "";
     document.getElementById("cfgT2Model").value = (cfg.tier2 && cfg.tier2.model) || "";
     document.getElementById("cfgT2Bin").value = (cfg.tier2 && cfg.tier2.server_bin) || "";
     document.getElementById("cfgT2Vision").checked = !!(cfg.tier2 && cfg.tier2.supports_vision);
-    document.getElementById("cfgAcpEnabled").checked = !!(cfg.acp && cfg.acp.enabled);
+
     document.getElementById("cfgAcpPreset").value = (cfg.acp && cfg.acp.preset) || "antigravity";
     document.getElementById("cfgAcpModel").value = (cfg.acp && cfg.acp.model) || "gemini-helium";
-    document.getElementById("cfgAcpThought").value = (cfg.acp && cfg.acp.thought_level) || "";
+    syncModelChips();
+    selectThought((cfg.acp && cfg.acp.thought_level) || "", false);
     document.getElementById("cfgAcpDataDir").value = (cfg.acp && cfg.acp.app_data_dir) || "";
     document.getElementById("cfgAcpCmd").value = (cfg.acp && cfg.acp.command) || "";
     document.getElementById("cfgAcpShots").checked = !!(cfg.acp && cfg.acp.allow_screenshots);
-    document.getElementById("cfgT3Enabled").checked = !!(cfg.tier3 && cfg.tier3.enabled);
+
     document.getElementById("cfgT3Url").value = (cfg.tier3 && cfg.tier3.base_url) || "";
     document.getElementById("cfgT3Model").value = (cfg.tier3 && cfg.tier3.model) || "";
     document.getElementById("cfgT3KeyEnv").value = (cfg.tier3 && cfg.tier3.api_key_env) || "OPENAI_API_KEY";
     document.getElementById("cfgT3Shots").checked = !!(cfg.tier3 && cfg.tier3.allow_screenshots);
+
+    clearDirty();
   };
 
   window.__ehToast = function(msg, isErr) {
@@ -956,30 +1711,72 @@
     if (!st) return;
     lastState = st;
 
+    const mood = st.uiMood || (st.listening ? "listening" : "idle");
+    const heroSing = document.getElementById("heroSingularity");
+    const headSing = document.getElementById("headerSingularity");
+    [heroSing, headSing].forEach((el) => {
+      if (!el) return;
+      el.classList.toggle("thinking", mood === "thinking");
+      el.classList.toggle("speaking", mood === "speaking");
+      el.classList.toggle("acting", mood === "acting");
+    });
+
     const db = document.getElementById("daemonBadge");
+    const heroTitle = document.getElementById("heroTitle");
+    const heroSub = document.getElementById("heroSub");
     if (st.daemonOnline) {
-      db.className = "badge ok";
-      db.textContent = st.dryRun ? "Connected • Preview Only" : "Connected • Live Control";
+      db.className = st.dryRun ? "badge warn" : "badge ok";
+      db.textContent = st.dryRun ? "Preview Only" : "Live Control";
+      heroTitle.textContent = st.listening
+        ? (st.speaking ? "Hearing Your Voice…" : "Singularity Listening")
+        : "Event Horizon Ready";
+      heroSub.textContent = st.lastActionSummary
+        ? st.lastActionSummary
+        : (st.listening
+          ? "Speak naturally — installed app names & proper nouns are actively biased."
+          : "Click Start Listening or press Alt+Shift+Space to speak a command.");
     } else {
       db.className = "badge warn";
-      db.textContent = "Starting Runtime…";
+      db.textContent = "Starting…";
+      heroTitle.textContent = "Igniting Event Horizon…";
+      heroSub.textContent = "Starting local voice engine and floating singularity overlay.";
     }
 
-    document.getElementById("hwMic").textContent = st.micDevice || "System Default Mic";
-    document.getElementById("hwVoice").textContent = st.whistleLoaded
-      ? (st.needleLoaded ? "Whistle + Needle 3 Ready" : "Whistle Ready")
-      : "Voice Pack Not Installed";
+    // Active Brain tile
+    const brainEl = document.getElementById("statBrain");
+    if (st.primaryBrain === "acp") {
+      brainEl.textContent = `Antigravity • ${st.acpModel || "gemini-helium"}`;
+    } else if (st.primaryBrain === "tier3_api") {
+      brainEl.textContent = "Cloud API (Tier 3)";
+    } else {
+      brainEl.textContent = st.tier2Model ? `Local • ${st.tier2Model}` : "Local GPU Brain";
+    }
 
+    // Voice tile
+    const voiceEl = document.getElementById("statVoice");
+    if (st.whistleLoaded) {
+      const mic = st.micDevice ? ` • ${st.micDevice}` : "";
+      voiceEl.textContent = (st.needleLoaded ? "Whistle + Needle 3" : "Whistle") + mic;
+    } else {
+      voiceEl.textContent = "Install Voice Pack below";
+    }
+
+    // Mic buttons & badges
+    const heroMicBtn = document.getElementById("heroMicBtn");
     const testBtn = document.getElementById("testMicBtn");
     const testBadge = document.getElementById("micTestBadge");
     if (st.listening) {
-      testBtn.textContent = "Stop Mic Test";
+      heroMicBtn.textContent = "Stop Listening";
+      heroMicBtn.className = "btn danger";
+      testBtn.textContent = "Stop Test";
       testBtn.className = "btn danger";
-      testBadge.className = st.speaking ? "badge info" : "badge ok";
+      testBadge.className = st.speaking ? "badge gold" : "badge ok";
       testBadge.textContent = st.speaking ? "Speaking…" : "Listening";
     } else {
-      testBtn.textContent = "Start Mic Test";
-      testBtn.className = "btn emerald";
+      heroMicBtn.textContent = "Start Listening";
+      heroMicBtn.className = "btn gold";
+      testBtn.textContent = "Test Mic";
+      testBtn.className = "btn gold";
       testBadge.className = "badge";
       testBadge.textContent = "Mic Off";
     }
@@ -988,9 +1785,9 @@
     const preview = document.getElementById("micPreview");
     const txt = [st.liveTranscript, st.livePending].filter(Boolean).join(" ").trim();
     if (txt) {
-      preview.innerHTML = `<span>${escapeHtml(st.liveTranscript || "")} <em style="color:#7dd3fc">${escapeHtml(st.livePending || "")}</em></span>`;
+      preview.innerHTML = `<span>${escapeHtml(st.liveTranscript || "")} <em style="color:#fde68a">${escapeHtml(st.livePending || "")}</em></span>`;
     } else if (st.listening) {
-      preview.innerHTML = `<span class="muted">Listening… speak a phrase to see live streaming text here.</span>`;
+      preview.innerHTML = `<span class="muted">Listening… say “open Firefox” or “scroll down” to see live recognition.</span>`;
     }
 
     if (Array.isArray(st.recentActivity)) {
@@ -1000,7 +1797,7 @@
       } else {
         actEl.innerHTML = st.recentActivity.map((a) => {
           const tierBadge = a.tier !== null && a.tier !== undefined
-            ? `<span class="badge info">T${a.tier}${a.routeMs ? " • " + Math.round(a.routeMs) + "ms" : ""}</span>`
+            ? `<span class="badge violet">T${a.tier}${a.routeMs ? " • " + Math.round(a.routeMs) + "ms" : ""}</span>`
             : `<span class="badge">${escapeHtml(a.source)}</span>`;
           return `
             <div class="act-item">
@@ -1016,7 +1813,6 @@
     }
   };
 
-  // Initial bootstrap request
   setTimeout(() => post({ cmd: "bootstrap_hub" }), 80);
 })();
 </script>

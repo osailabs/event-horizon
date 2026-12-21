@@ -903,9 +903,10 @@ async fn main() {
         match eh_tier3::acp::resolve_antigravity_login_command(&cfg) {
             Ok((bin, args)) => {
                 println!("Running Antigravity ACP login: {bin} {}", args.join(" "));
-                let status = std::process::Command::new(&bin)
-                    .args(&args)
-                    .status();
+                let mut cmd = std::process::Command::new(&bin);
+                cmd.args(&args);
+                eh_tier3::acp::sanitize_antigravity_env(&mut cmd, &cfg.env);
+                let status = cmd.status();
                 match status {
                     Ok(s) if s.success() => println!("Antigravity ACP login completed."),
                     Ok(s) => {
@@ -991,6 +992,7 @@ async fn main() {
                 confidence: 1.0,
                 confirmed: *confirm,
                 allow_live: *live,
+                from_agent: false,
             })
             .unwrap(),
         ),
@@ -1014,6 +1016,7 @@ async fn main() {
                 confidence: 1.0,
                 confirmed: *confirm,
                 allow_live: *live,
+                from_agent: false,
             })
             .unwrap(),
         ),
@@ -1037,6 +1040,7 @@ async fn main() {
                 confidence: 1.0,
                 confirmed: *confirm,
                 allow_live: *live,
+                from_agent: false,
             })
             .unwrap(),
         ),
@@ -1048,6 +1052,7 @@ async fn main() {
                 confidence: 1.0,
                 confirmed: false,
                 allow_live: *live,
+                from_agent: false,
             })
             .unwrap(),
         ),
@@ -1070,6 +1075,7 @@ async fn main() {
                 confidence: 1.0,
                 confirmed: false,
                 allow_live: *live,
+                from_agent: false,
             })
             .unwrap(),
         ),
@@ -1085,6 +1091,7 @@ async fn main() {
                 confidence: 1.0,
                 confirmed: *confirm,
                 allow_live: *live,
+                from_agent: false,
             })
             .unwrap(),
         ),
@@ -1100,6 +1107,7 @@ async fn main() {
                 confidence: 1.0,
                 confirmed: *confirm,
                 allow_live: *live,
+                from_agent: false,
             })
             .unwrap(),
         ),

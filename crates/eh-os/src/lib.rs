@@ -198,6 +198,17 @@ pub trait OsBackend: Send {
     fn list_windows(&self) -> Vec<WindowInfo> {
         Vec::new()
     }
+
+    /// Return human-readable installed desktop app names for Whistle ASR vocabulary biasing.
+    fn installed_app_names(&self) -> Vec<String> {
+        Vec::new()
+    }
+
+    /// Resolve a visible screen point (e.g. GNOME Shell dock button or window center) for
+    /// focusing a window by query so the agent cursor can swoop visually to it as it focuses.
+    fn resolve_focus_target(&self, _query: &str) -> Option<(i32, i32)> {
+        None
+    }
 }
 
 /// Create the default native `OsBackend` for the current platform.

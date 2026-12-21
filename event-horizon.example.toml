@@ -2,10 +2,10 @@
 # Copy to `event-horizon.toml` (auto-loaded by `ehd`).
 
 # Primary planning brain used after Tier 0/1 local reflexes & voice routing:
+# - "acp"       : Direct ACP frontier agent (default: Antigravity `agy acp` with Gemini Helium!)
 # - "local"     : Tier 2 local LLM (Ternary Bonsai 2.5, Nanbeige4.3-3B-FP8 via SGLang, vLLM, Ollama, or any GGUF)
 # - "tier3_api" : Direct OpenAI-compatible external API ([tier3])
-# - "acp"       : Direct ACP frontier agent ([acp] — e.g. Antigravity `agy acp` with Gemini Helium!)
-primary_brain = "local"
+primary_brain = "acp"
 
 [safety]
 # Live control by default (no dry-run or permission popups). Set true to preview actions on HUD only.
@@ -37,7 +37,7 @@ post_action_settle_ms = 100
 vad_endpoint_ms = 750
 barge_in_enabled = true
 t0_embed_threshold = 0.84
-t1_confidence_threshold = 0.55
+t1_confidence_threshold = 0.78
 t2_confidence_threshold = 0.65
 nudge_step_px = 48
 scroll_step_lines = 3
@@ -56,8 +56,11 @@ badge_scale = 2
 cactus_dir = "models/cactus"
 threads = 4
 language = "en"
-dynamic_bias_max_terms = 96
+dynamic_bias_max_terms = 160
 vad_min_rms = 0.012
+# Optional user-defined proper nouns, app names, or project jargon always prioritized in Whistle ASR biasing
+# (Installed desktop apps and popular names like Firefox, VS Code, GitHub, YouTube are already included automatically)
+custom_vocabulary = []
 
 [jepa]
 # Tier 1.5 SIAN / EH-JEPA CPU-only screen perception (0 MB VRAM, exact 16x9 dirty-tile cache).
@@ -136,10 +139,10 @@ max_tokens = 1024
 # Frontier model access via Agent Client Protocol (ACP) stdio agents!
 # Built-in presets: "antigravity" (`agy acp`), "claude" (`claude-agent-acp`), "codex" (`codex-acp`), "custom".
 #
-# Quickstart for Antigravity + Gemini Helium (fast & smart PC control, just like T3 Code):
+# Quickstart for Antigravity + Gemini Helium (fast & smart PC control, enabled by default):
 #   1. Run `eh-cli acp login` once to authenticate with Google / Gemini API key
-#   2. Set `primary_brain = "acp"` above, and uncomment the Antigravity settings below!
-enabled = false
+#      (or set `app_data_dir = "antigravity-cli"` if you already ran `agy login`)
+enabled = true
 name = "antigravity"
 preset = "antigravity"
 # Leave `command` empty to auto-discover `agy` in PATH / ~/.local/bin/agy

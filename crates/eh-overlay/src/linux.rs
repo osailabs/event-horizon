@@ -21,7 +21,8 @@ use crate::{OverlaySharedState, OverlaySink};
 
 struct RenderCache {
     canvas: Option<HudCanvas>,
-    viewport: Rect,
+    mon: Rect,
+    last_dirty: Option<Rect>,
     shown: bool,
 }
 
@@ -56,6 +57,12 @@ impl LinuxHudOverlay {
         let handle = thread::Builder::new()
             .name("eh-overlay-linux".into())
             .spawn(move || {
+                // On GNOME/KDE Wayland with XWayland (`DISPLAY` set), prefer X11 for the GTK
+                // Popup overlay so override-redirect positioning (`move_`), always-on-top, and
+                // click-through input passthrough work smoothly at 60 FPS across the full screen.
+                if std::env::var_os("GDK_BACKEND").is_none() && std::env::var_os("DISPLAY").is_some() {
+                    std::env::set_var("GDK_BACKEND", "x11");
+                }
                 if let Err(e) = gtk::init() {
                     let _ = init_tx.send(Err(format!("gtk::init failed: {e}")));
                     return;
@@ -84,16 +91,19 @@ impl LinuxHudOverlay {
 
                 let cache = Rc::new(RefCell::new(RenderCache {
                     canvas: None,
-                    viewport: Rect {
+                    mon: Rect {
                         x: 0,
                         y: 0,
-                        w: 1,
-                        h: 1,
+                        w: 0,
+                        h: 0,
                     },
+                    last_dirty: None,
                     shown: false,
                 }));
 
-                // Paint premultiplied BGRA8 HudCanvas directly into Cairo surface
+                // Paint the compact premultiplied BGRA8 HudCanvas directly at its monitor-relative
+                // offset inside the stationary full-screen transparent overlay window.
+                // Keeping the GTK/XWayland window stationary eliminates async move/resize clipping!
                 let cache_draw = Rc::clone(&cache);
                 area.connect_draw(move |_, cr| {
                     cr.set_operator(cairo::Operator::Source);
@@ -113,9 +123,12 @@ impl LinuxHudOverlay {
                                 h,
                                 w * 4,
                             ) {
+                                let ox = (canvas.origin_x - guard.mon.x) as f64;
+                                let oy = (canvas.origin_y - guard.mon.y) as f64;
                                 cr.set_operator(cairo::Operator::Over);
-                                let _ = cr.set_source_surface(&surf, 0.0, 0.0);
-                                let _ = cr.paint();
+                                let _ = cr.set_source_surface(&surf, ox, oy);
+                                cr.rectangle(ox, oy, w as f64, h as f64);
+                                let _ = cr.fill();
                             }
                         }
                     }
@@ -130,6 +143,23 @@ impl LinuxHudOverlay {
                         gdk_win.set_pass_through(true);
                     }
                 });
+
+                // Keep the floaty rounded-arrowhead cursor continuously alive on screen while EH is open!
+                let init_mon = primary_monitor_rect(&win);
+                let start_anchor = (
+                    init_mon.x as f32 + init_mon.w as f32 * 0.72,
+                    init_mon.y as f32 + (init_mon.h as f32 * 0.72).max(160.0),
+                );
+                if let Ok(mut st) = shared_bg.lock() {
+                    st.cursor.set_monitor_bounds(
+                        init_mon.x as f32,
+                        init_mon.y as f32,
+                        init_mon.w as f32,
+                        init_mon.h as f32,
+                    );
+                    st.cursor.enable_persistent(start_anchor);
+                }
+                dirty_bg.store(true, Ordering::Release);
 
                 let _ = init_tx.send(Ok(()));
 
@@ -180,6 +210,7 @@ impl LinuxHudOverlay {
                             rc.shown = false;
                         }
                         rc.canvas = None;
+                        rc.last_dirty = None;
                         return glib::ControlFlow::Continue;
                     };
 
@@ -211,23 +242,50 @@ impl LinuxHudOverlay {
                     }
 
                     let drawn = rc.canvas.as_mut().unwrap().render_scene(&input);
-                    let moved_or_resized = rc.viewport != viewport;
-                    rc.viewport = viewport;
 
-                    if moved_or_resized {
-                        win_tick.resize(viewport.w, viewport.h);
-                        win_tick.move_(viewport.x, viewport.y);
+                    // Size & position the transparent overlay window ONCE to the full monitor so
+                    // it never moves or resizes mid-flight (eliminates XWayland clipping/flicker!).
+                    let mon_changed = rc.mon != mon;
+                    rc.mon = mon;
+                    if mon_changed {
+                        win_tick.set_default_size(mon.w, mon.h);
+                        win_tick.resize(mon.w, mon.h);
+                        win_tick.move_(mon.x, mon.y);
                     }
                     if !rc.shown {
                         win_tick.show_all();
+                        win_tick.move_(mon.x, mon.y);
                         if let Some(gdk_win) = win_tick.window() {
                             let empty = cairo::Region::create();
                             gdk_win.input_shape_combine_region(&empty, 0, 0);
                             gdk_win.set_pass_through(true);
                         }
                         rc.shown = true;
+                        area_tick.queue_draw();
+                    } else {
+                        // Invalidate only the union of previous and current cursor regions
+                        let cur_local = Rect {
+                            x: viewport.x - mon.x,
+                            y: viewport.y - mon.y,
+                            w: viewport.w,
+                            h: viewport.h,
+                        };
+                        let dirty = match rc.last_dirty {
+                            Some(prev) => union_rect(prev, cur_local),
+                            None => cur_local,
+                        };
+                        let dx = (dirty.x - 4).max(0);
+                        let dy = (dirty.y - 4).max(0);
+                        let dw = (dirty.w + 8).min(mon.w - dx).max(1);
+                        let dh = (dirty.h + 8).min(mon.h - dy).max(1);
+                        area_tick.queue_draw_area(dx, dy, dw, dh);
                     }
-                    area_tick.queue_draw();
+                    rc.last_dirty = Some(Rect {
+                        x: viewport.x - mon.x,
+                        y: viewport.y - mon.y,
+                        w: viewport.w,
+                        h: viewport.h,
+                    });
 
                     if let Ok(mut st) = shared_tick.lock() {
                         st.visible = true;
@@ -307,5 +365,18 @@ fn quantize_viewport(bounds: Rect, mon: Rect) -> Rect {
         y: qy,
         w: qw,
         h: qh,
+    }
+}
+
+fn union_rect(a: Rect, b: Rect) -> Rect {
+    let x0 = a.x.min(b.x);
+    let y0 = a.y.min(b.y);
+    let x1 = (a.x + a.w).max(b.x + b.w);
+    let y1 = (a.y + a.h).max(b.y + b.h);
+    Rect {
+        x: x0,
+        y: y0,
+        w: (x1 - x0).max(1),
+        h: (y1 - y0).max(1),
     }
 }

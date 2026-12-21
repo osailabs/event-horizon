@@ -454,6 +454,25 @@ impl Win32HudOverlay {
 
                 let _ = init_tx.send(Ok((hwnd.0 as usize, excluded)));
 
+                // Keep the floaty rounded-arrowhead cursor continuously visible on screen while EH is open
+                if let Ok(mut st) = shared_for_thread.lock() {
+                    let mon = target_monitor_rect(None);
+                    let start_anchor = (
+                        mon.x as f32 + mon.w as f32 * 0.72,
+                        mon.y as f32 + (mon.h as f32 * 0.72).max(160.0),
+                    );
+                    st.cursor.set_monitor_bounds(
+                        mon.x as f32,
+                        mon.y as f32,
+                        mon.w as f32,
+                        mon.h as f32,
+                    );
+                    st.cursor.enable_persistent(start_anchor);
+                }
+                unsafe {
+                    let _ = PostMessageW(hwnd, WM_APP_REFRESH, WPARAM(0), LPARAM(0));
+                }
+
                 let mut msg = MSG::default();
                 while GetMessageW(&mut msg, None, 0, 0).as_bool() {
                     let _ = TranslateMessage(&msg);

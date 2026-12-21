@@ -207,9 +207,9 @@ fn main() {
     // Window 2: First-Run Setup Wizard & Settings Hub
     // -------------------------------------------------------------------------
     let hub_window = WindowBuilder::new()
-        .with_title("Event Horizon — Setup & Settings")
-        .with_inner_size(LogicalSize::new(880.0, 660.0))
-        .with_min_inner_size(LogicalSize::new(720.0, 520.0))
+        .with_title("Event Horizon — Control Center")
+        .with_inner_size(LogicalSize::new(920.0, 680.0))
+        .with_min_inner_size(LogicalSize::new(760.0, 540.0))
         .with_visible(first_run_needs_setup)
         .build(&event_loop)
         .expect("failed creating setup/settings hub window");
@@ -245,14 +245,16 @@ fn main() {
     let menu = Menu::new();
     let item_bar = MenuItem::new("Show / Focus Command Bar (Ctrl+Shift+Space)", true, None);
     let item_mic = MenuItem::new("Toggle Microphone (Alt+Shift+Space)", true, None);
-    let item_setup = MenuItem::new("Setup & Models...", true, None);
-    let item_settings = MenuItem::new("Voice & Settings...", true, None);
+    let item_setup = MenuItem::new("Control Center...", true, None);
+    let item_brain = MenuItem::new("AI Brain & Models...", true, None);
+    let item_settings = MenuItem::new("Voice & Feel...", true, None);
     let item_abort = MenuItem::new("Emergency Stop (Esc x2)", true, None);
     let item_quit = MenuItem::new("Quit Event Horizon", true, None);
     let _ = menu.append(&item_bar);
     let _ = menu.append(&item_mic);
     let _ = menu.append(&PredefinedMenuItem::separator());
     let _ = menu.append(&item_setup);
+    let _ = menu.append(&item_brain);
     let _ = menu.append(&item_settings);
     let _ = menu.append(&PredefinedMenuItem::separator());
     let _ = menu.append(&item_abort);
@@ -261,13 +263,14 @@ fn main() {
     let id_bar = item_bar.id().clone();
     let id_mic = item_mic.id().clone();
     let id_setup = item_setup.id().clone();
+    let id_brain = item_brain.id().clone();
     let id_settings = item_settings.id().clone();
     let id_abort = item_abort.id().clone();
     let id_quit = item_quit.id().clone();
 
     let _tray_icon = make_tray_icon().and_then(|icon| {
         TrayIconBuilder::new()
-            .with_tooltip("Event Horizon — Local Voice & Desktop Control")
+            .with_tooltip("Event Horizon — Voice & Autonomous Desktop Control")
             .with_menu(Box::new(menu))
             .with_icon(icon)
             .build()
@@ -286,9 +289,11 @@ fn main() {
                     } else if ev.id == id_mic {
                         let _ = proxy_menu.send_event(UserEvent::TrayToggleMic);
                     } else if ev.id == id_setup {
-                        let _ = proxy_menu.send_event(UserEvent::TrayOpenHub("setup"));
+                        let _ = proxy_menu.send_event(UserEvent::TrayOpenHub("overview"));
+                    } else if ev.id == id_brain {
+                        let _ = proxy_menu.send_event(UserEvent::TrayOpenHub("brain"));
                     } else if ev.id == id_settings {
-                        let _ = proxy_menu.send_event(UserEvent::TrayOpenHub("settings"));
+                        let _ = proxy_menu.send_event(UserEvent::TrayOpenHub("voice"));
                     } else if ev.id == id_abort {
                         let _ = proxy_menu.send_event(UserEvent::TrayAbort);
                     } else if ev.id == id_quit {
@@ -790,6 +795,35 @@ fn main() {
                                 }
                             });
                         }
+                        "demo_cursor" => {
+                            let d = Arc::clone(&daemon);
+                            let px = proxy.clone();
+                            std::thread::spawn(move || {
+                                if let Err(e) = d.call(methods::OVERLAY_DEMO, json!({})) {
+                                    let _ = px.send_event(UserEvent::Toast(
+                                        format!("Cursor preview failed: {e}"),
+                                        true,
+                                    ));
+                                } else {
+                                    let _ = px.send_event(UserEvent::Toast(
+                                        "Playing Event Horizon floating cursor preview…".into(),
+                                        false,
+                                    ));
+                                }
+                            });
+                        }
+                        "acp_login" => {
+                            let wd = work_dir.clone();
+                            let px = proxy.clone();
+                            std::thread::spawn(move || match launch_acp_login_terminal(&wd) {
+                                Ok(msg) => {
+                                    let _ = px.send_event(UserEvent::Toast(msg, false));
+                                }
+                                Err(e) => {
+                                    let _ = px.send_event(UserEvent::Toast(e, true));
+                                }
+                            });
+                        }
                         "abort" => {
                             let d = Arc::clone(&daemon);
                             std::thread::spawn(move || {
@@ -864,7 +898,7 @@ fn position_pill_bottom_center(pill_window: &tao::window::Window) {
     }
 }
 
-/// Generate a crisp 32x32 procedural RGBA Event Horizon orbital ring icon for the System Tray.
+/// Generate a crisp 32x32 procedural Event Horizon black-hole singularity & photon-ring tray icon.
 fn make_tray_icon() -> Option<Icon> {
     let size = 32u32;
     let mut rgba = vec![0u8; (size * size * 4) as usize];
@@ -874,24 +908,103 @@ fn make_tray_icon() -> Option<Icon> {
             let dx = x as f32 - c;
             let dy = y as f32 - c;
             let d = (dx * dx + dy * dy).sqrt();
+            // Subtle tilted accretion-disk plane highlight (ellipse across horizontal axis)
+            let disk_d = ((dx * 0.88).powi(2) + (dy * 2.65).powi(2)).sqrt();
             let idx = ((y * size + x) * 4) as usize;
-            if d <= 14.5 {
-                // Dark obsidian disc with glowing cyan-indigo horizon ring
-                let edge_a = ((14.5 - d) * 2.0).clamp(0.0, 1.0);
-                let ring = (1.0 - ((d - 9.2).abs() / 2.2)).clamp(0.0, 1.0);
-                let core = (1.0 - (d / 4.2)).clamp(0.0, 1.0);
-                let r = (12.0 + ring * 70.0 + core * 56.0).min(255.0) as u8;
-                let g = (18.0 + ring * 180.0 + core * 200.0).min(255.0) as u8;
-                let b = (34.0 + ring * 221.0 + core * 221.0).min(255.0) as u8;
-                let a = (edge_a * 255.0) as u8;
+            if d <= 15.0 {
+                let outer_a = ((15.0 - d) * 1.4).clamp(0.0, 1.0);
+                // Pitch-black singularity void in the center (r < 6.2), blazing photon ring at r ~ 8.4
+                let photon_ring = (1.0 - ((d - 8.4).abs() / 2.2)).clamp(0.0, 1.0).powf(1.4);
+                let disk_glow = if d > 6.5 {
+                    (1.0 - ((disk_d - 11.2).abs() / 3.4)).clamp(0.0, 1.0) * 0.65
+                } else {
+                    0.0
+                };
+                let corona = (1.0 - ((d - 8.8).max(0.0) / 6.2)).clamp(0.0, 1.0).powi(2) * 0.45;
+                let void_mask = ((d - 5.8) / 1.4).clamp(0.0, 1.0);
+
+                let hot = (photon_ring + disk_glow * 0.65).clamp(0.0, 1.0);
+                let r = (4.0 + (hot * 251.0 + corona * 234.0) * void_mask).clamp(0.0, 255.0) as u8;
+                let g = (5.0 + (hot * 195.0 + corona * 115.0 + photon_ring * 45.0) * void_mask)
+                    .clamp(0.0, 255.0) as u8;
+                let b = (9.0 + (photon_ring * 145.0 + corona * 24.0) * void_mask)
+                    .clamp(0.0, 255.0) as u8;
+                let alpha = if d <= 8.8 {
+                    1.0
+                } else {
+                    (outer_a * (0.28 + hot * 0.72 + corona * 0.55)).clamp(0.0, 1.0)
+                };
                 rgba[idx] = r;
                 rgba[idx + 1] = g;
                 rgba[idx + 2] = b;
-                rgba[idx + 3] = a;
+                rgba[idx + 3] = (alpha * 255.0) as u8;
             }
         }
     }
     Icon::from_rgba(rgba, size, size).ok()
+}
+
+fn launch_acp_login_terminal(work_dir: &std::path::Path) -> Result<String, String> {
+    let exe_dir = std::env::current_exe()
+        .ok()
+        .and_then(|p| p.parent().map(|d| d.to_path_buf()));
+    let cli_name = if cfg!(windows) { "eh-cli.exe" } else { "eh-cli" };
+    let cli_bin = exe_dir
+        .as_ref()
+        .map(|d| d.join(cli_name))
+        .filter(|p| p.is_file())
+        .or_else(|| {
+            let rel = work_dir.join("target/release").join(cli_name);
+            rel.is_file().then_some(rel)
+        })
+        .or_else(|| {
+            let dbg = work_dir.join("target/debug").join(cli_name);
+            dbg.is_file().then_some(dbg)
+        })
+        .unwrap_or_else(|| std::path::PathBuf::from(cli_name));
+
+    #[cfg(target_os = "linux")]
+    {
+        let cli_str = cli_bin.to_string_lossy().into_owned();
+        let shell_cmd = format!(
+            "cd {:?} && {:?} acp login; echo ''; read -p 'Press Enter to close...' _",
+            work_dir.to_string_lossy(),
+            cli_str
+        );
+        for (term, args) in [
+            ("ptyxis", vec!["--", "bash", "-lc", shell_cmd.as_str()]),
+            ("gnome-terminal", vec!["--", "bash", "-lc", shell_cmd.as_str()]),
+            ("x-terminal-emulator", vec!["-e", "bash", "-lc", shell_cmd.as_str()]),
+            ("konsole", vec!["-e", "bash", "-lc", shell_cmd.as_str()]),
+            ("kitty", vec!["bash", "-lc", shell_cmd.as_str()]),
+            ("alacritty", vec!["-e", "bash", "-lc", shell_cmd.as_str()]),
+            ("xterm", vec!["-e", "bash", "-lc", shell_cmd.as_str()]),
+        ] {
+            if std::process::Command::new(term).args(&args).spawn().is_ok() {
+                return Ok("Opened Antigravity sign-in terminal (`eh-cli acp login`).".into());
+            }
+        }
+        return Err(format!("Run `{cli_str} acp login` in your terminal to sign in."));
+    }
+
+    #[cfg(windows)]
+    {
+        let cli_str = cli_bin.to_string_lossy().into_owned();
+        let _ = std::process::Command::new("cmd")
+            .args(["/C", "start", "cmd", "/K", &cli_str, "acp", "login"])
+            .current_dir(work_dir)
+            .spawn()
+            .map_err(|e| format!("Failed launching login terminal: {e}"))?;
+        Ok("Opened Antigravity sign-in terminal (`eh-cli acp login`).".into())
+    }
+
+    #[cfg(not(any(target_os = "linux", windows)))]
+    {
+        Err(format!(
+            "Run `{} acp login` in your terminal to sign in.",
+            cli_bin.display()
+        ))
+    }
 }
 
 #[cfg(windows)]

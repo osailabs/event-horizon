@@ -630,13 +630,48 @@ impl OsBackend for LinuxBackend {
                 )))
             }
             LowLevelEvent::WindowControl { op, target } => {
-                if let Some(ref t) = target {
-                    if let Some(ref atspi) = self.atspi {
-                        if atspi.focus_window_matching(t).is_ok() && op == WindowOp::Focus {
+                if op == WindowOp::Focus {
+                    if let Some(ref t) = target {
+                        // 1. On GNOME Wayland, clicking the app's live Dock button raises/focuses
+                        //    native Wayland & Snap windows (like Firefox) reliably without
+                        //    hitting compositor focus-stealing prevention!
+                        if let Some(pt) = self
+                            .atspi
+                            .as_ref()
+                            .and_then(|a| a.find_shell_dock_button(t))
+                        {
+                            tracing::info!(
+                                target = %t,
+                                x = pt.0,
+                                y = pt.1,
+                                "Focusing Linux window via GNOME Shell dock button"
+                            );
+                            return self.inject_pointer_click(pt.0, pt.1, MouseButton::Left, 1);
+                        }
+                        // 2. Try X11 _NET_ACTIVE_WINDOW for X11/XWayland apps
+                        if let Some(ref x11) = self.x11 {
+                            if x11.window_control(op, Some(t.as_str())).is_ok() {
+                                return Ok(());
+                            }
+                        }
+                        // 3. Try AT-SPI2 GrabFocus
+                        if let Some(ref atspi) = self.atspi {
+                            if atspi.focus_window_matching(t).is_ok() {
+                                return Ok(());
+                            }
+                        }
+                        // 4. Last resort: activate/launch via XDG desktop entry (single-instance
+                        //    apps raise their existing window)
+                        if self.apps.launch(t).is_ok() {
                             return Ok(());
                         }
+                        return Err(OsError::Platform(format!(
+                            "could not find or focus window matching '{t}'"
+                        )));
                     }
+                    return Ok(());
                 }
+
                 if let Some(ref x11) = self.x11 {
                     if x11.window_control(op, target.as_deref()).is_ok() {
                         return Ok(());
@@ -689,6 +724,27 @@ impl OsBackend for LinuxBackend {
             }
         }
         out
+    }
+
+    fn installed_app_names(&self) -> Vec<String> {
+        self.apps.installed_names()
+    }
+
+    fn resolve_focus_target(&self, query: &str) -> Option<(i32, i32)> {
+        self.atspi
+            .as_ref()
+            .and_then(|a| a.find_shell_dock_button(query))
+            .or_else(|| {
+                let ql = query.trim().to_ascii_lowercase();
+                self.list_windows()
+                    .into_iter()
+                    .find(|w| {
+                        w.bounds.is_valid()
+                            && (w.app.to_ascii_lowercase().contains(&ql)
+                                || w.title.to_ascii_lowercase().contains(&ql))
+                    })
+                    .map(|w| w.bounds.center())
+            })
     }
 }
 

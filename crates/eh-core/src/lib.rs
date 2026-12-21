@@ -202,6 +202,7 @@ pub enum Action {
     PointerClick {
         x: i32,
         y: i32,
+        #[serde(default)]
         button: MouseButton,
         #[serde(default = "default_click_count")]
         count: u8,
@@ -495,7 +496,7 @@ pub struct EventHorizonConfig {
 impl Default for EventHorizonConfig {
     fn default() -> Self {
         Self {
-            primary_brain: PrimaryBrain::Local,
+            primary_brain: PrimaryBrain::Acp,
             safety: SafetyConfig::default(),
             os: OsConfig::default(),
             feel: FeelConfig::default(),
@@ -581,7 +582,7 @@ impl Default for FeelConfig {
             vad_endpoint_ms: 750,
             barge_in_enabled: true,
             t0_embed_threshold: 0.84,
-            t1_confidence_threshold: 0.55,
+            t1_confidence_threshold: 0.78,
             t2_confidence_threshold: 0.65,
             nudge_step_px: 48,
             scroll_step_lines: 3,
@@ -629,12 +630,15 @@ pub struct VoiceConfig {
     pub threads: i32,
     /// ISO-639-1 language code for Whistle ("en", "de", "fr", "es", "it", "nl", "pl") or empty for auto.
     pub language: String,
-    /// Max deduplicated UI element labels pushed into Whistle dynamic keyword biasing.
+    /// Max deduplicated UI element labels + proper nouns pushed into Whistle dynamic keyword biasing.
     pub dynamic_bias_max_terms: usize,
     /// Minimum RMS speech energy threshold for VAD onset (0.005..0.05 typical).
     pub vad_min_rms: f32,
     /// Optional explicit input microphone name substring (None = OS default input device).
     pub input_device: Option<String>,
+    /// User-defined proper nouns, app names, or project terms always prioritized in Whistle ASR biasing.
+    #[serde(default)]
+    pub custom_vocabulary: Vec<String>,
 }
 
 impl Default for VoiceConfig {
@@ -643,9 +647,10 @@ impl Default for VoiceConfig {
             cactus_dir: "models/cactus".into(),
             threads: 4,
             language: "en".into(),
-            dynamic_bias_max_terms: 96,
+            dynamic_bias_max_terms: 160,
             vad_min_rms: 0.012,
             input_device: None,
+            custom_vocabulary: Vec::new(),
         }
     }
 }
@@ -904,17 +909,17 @@ pub struct AcpAgentConfig {
 impl Default for AcpAgentConfig {
     fn default() -> Self {
         Self {
-            enabled: false,
-            name: "acp-agent".into(),
-            preset: "custom".into(),
+            enabled: true,
+            name: "antigravity".into(),
+            preset: "antigravity".into(),
             command: String::new(),
             args: Vec::new(),
-            model: None,
-            thought_level: None,
+            model: Some("gemini-helium".into()),
+            thought_level: Some("low".into()),
             app_data_dir: None,
             config_options: BTreeMap::new(),
             env: BTreeMap::new(),
-            allow_screenshots: false,
+            allow_screenshots: true,
             cwd: None,
             pass_eh_mcp_server: true,
             timeout_ms: 120_000,

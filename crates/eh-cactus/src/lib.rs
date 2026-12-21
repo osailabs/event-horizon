@@ -299,9 +299,9 @@ impl CactusEngine {
         let low_confidence = confidence > 0.0 && confidence < feel.t1_confidence_threshold;
 
         // Guard against Needle guessing an unrelated UI label when the true target is off-DOM/visual:
-        // if Needle chose `press_element`/`set_value` with moderate confidence (< 0.74) AND zero lexical
-        // overlap between utterance words and the target label, escalate to Tier 2 vision instead of misclicking!
-        let ungrounded_guess = if confidence > 0.0 && confidence < 0.74 {
+        // if Needle chose `press_element`/`set_value` with < 0.88 confidence AND zero lexical
+        // overlap between utterance words and the target label, escalate to the smart AI Brain instead of misclicking!
+        let ungrounded_guess = if confidence > 0.0 && confidence < 0.88 {
             parsed.function_calls.iter().any(|call| {
                 if matches!(call.name.as_str(), "press_element" | "set_value") {
                     call.arguments

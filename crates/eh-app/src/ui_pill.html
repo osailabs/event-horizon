@@ -6,17 +6,18 @@
 <title>Event Horizon</title>
 <style>
   :root {
-    --bg: rgba(11, 15, 25, 0.91);
-    --bg-hover: rgba(18, 24, 38, 0.94);
-    --border: rgba(148, 163, 184, 0.20);
-    --text: #f8fafc;
-    --muted: #94a3b8;
-    --emerald: #10b981;
-    --emerald-bright: #34d399;
-    --cyan: #38bdf8;
-    --indigo: #818cf8;
+    --void: #05060b;
+    --void-elev: #0a0c14;
+    --border: rgba(251, 191, 36, 0.22);
+    --text: #fafaf9;
+    --muted: #a1a1aa;
+    --gold: #fbbf24;
+    --amber: #f97316;
+    --corona: #fef3c7;
+    --violet: #a78bfa;
+    --blue: #60a5fa;
+    --mint: #34d399;
     --crimson: #ef4444;
-    --amber: #f59e0b;
   }
 
   * {
@@ -32,7 +33,7 @@
     height: 100%;
     overflow: hidden;
     background: transparent !important;
-    font-family: "Segoe UI Variable", "Segoe UI", system-ui, -apple-system, sans-serif;
+    font-family: "Inter", "Segoe UI Variable", "Segoe UI", system-ui, -apple-system, sans-serif;
     color: var(--text);
   }
 
@@ -52,114 +53,193 @@
     height: 64px;
     max-height: 64px;
     border-radius: 32px;
-    background: #0b101c;
-    border: 1.5px solid rgba(148, 163, 184, 0.28);
+    background:
+      radial-gradient(120px 64px at 36px 50%, rgba(249, 115, 22, 0.14), transparent 72%),
+      linear-gradient(180deg, #0b0d16 0%, #05060b 100%);
+    border: 1.5px solid rgba(251, 191, 36, 0.24);
     box-shadow:
-      inset 0 1px 0 rgba(255, 255, 255, 0.11),
-      inset 0 -1px 0 rgba(0, 0, 0, 0.45);
+      inset 0 1px 0 rgba(254, 243, 199, 0.14),
+      inset 0 -1px 0 rgba(0, 0, 0, 0.65);
     display: flex;
     align-items: center;
-    gap: 12px;
-    padding: 0 12px 0 12px;
-    transition: border-color 180ms ease, box-shadow 220ms ease, background 180ms ease;
+    gap: 11px;
+    padding: 0 11px 0 10px;
+    transition: border-color 180ms ease, box-shadow 220ms ease, background 220ms ease;
+    overflow: hidden;
   }
 
   .pill[data-mood="listening"] {
-    border-color: rgba(16, 185, 129, 0.72);
+    border-color: rgba(251, 191, 36, 0.62);
     box-shadow:
-      inset 0 0 18px rgba(16, 185, 129, 0.16),
-      inset 0 1px 0 rgba(52, 211, 153, 0.32);
+      inset 0 0 22px rgba(245, 158, 11, 0.14),
+      inset 0 1px 0 rgba(254, 243, 199, 0.26);
   }
 
   .pill[data-mood="speaking"] {
-    border-color: rgba(52, 211, 153, 0.95);
+    border-color: rgba(254, 243, 199, 0.88);
+    background:
+      radial-gradient(150px 72px at 40px 50%, rgba(251, 191, 36, 0.26), transparent 72%),
+      linear-gradient(180deg, #0f101a 0%, #06070d 100%);
     box-shadow:
-      inset 0 0 22px rgba(52, 211, 153, 0.24),
-      inset 0 1px 0 rgba(56, 189, 248, 0.42);
+      inset 0 0 26px rgba(251, 191, 36, 0.22),
+      inset 0 1px 0 rgba(255, 251, 235, 0.42);
   }
 
   .pill[data-mood="thinking"] {
-    border-color: rgba(129, 140, 248, 0.88);
+    border-color: rgba(167, 139, 250, 0.85);
+    background:
+      radial-gradient(150px 72px at 40px 50%, rgba(139, 92, 246, 0.25), transparent 72%),
+      linear-gradient(180deg, #0c0d1b 0%, #05060e 100%);
     box-shadow:
-      inset 0 0 22px rgba(129, 140, 248, 0.24),
-      inset 0 1px 0 rgba(165, 180, 252, 0.35);
+      inset 0 0 26px rgba(139, 92, 246, 0.24),
+      inset 0 1px 0 rgba(196, 181, 253, 0.35);
   }
 
   .pill[data-mood="acting"] {
-    border-color: rgba(56, 189, 248, 0.92);
+    border-color: rgba(249, 115, 22, 0.92);
+    background:
+      radial-gradient(160px 72px at 40px 50%, rgba(249, 115, 22, 0.28), transparent 72%),
+      linear-gradient(180deg, #110e15 0%, #06060b 100%);
     box-shadow:
-      inset 0 0 22px rgba(56, 189, 248, 0.22),
-      inset 0 1px 0 rgba(125, 211, 252, 0.38);
+      inset 0 0 26px rgba(249, 115, 22, 0.24),
+      inset 0 1px 0 rgba(253, 186, 116, 0.40);
+  }
+
+  .pill[data-mood="paused"] {
+    border-color: rgba(245, 158, 11, 0.65);
   }
 
   .pill[data-mood="aborted"] {
     border-color: rgba(239, 68, 68, 0.95);
-    box-shadow:
-      inset 0 0 24px rgba(239, 68, 68, 0.28);
+    background:
+      radial-gradient(150px 72px at 40px 50%, rgba(239, 68, 68, 0.25), transparent 72%),
+      linear-gradient(180deg, #160a0d 0%, #080507 100%);
+    box-shadow: inset 0 0 24px rgba(239, 68, 68, 0.28);
   }
 
   .pill.typing {
-    border-color: rgba(56, 189, 248, 0.92);
-    background: #0e1526;
+    border-color: rgba(251, 191, 36, 0.92);
+    background:
+      radial-gradient(130px 64px at 36px 50%, rgba(251, 191, 36, 0.16), transparent 72%),
+      #090b13;
   }
 
-  /* Left: Draggable Orb + Live Waveform Equalizer */
+  /* Left: Draggable Black Hole Singularity + Equalizer */
   .orb-zone {
     flex: 0 0 auto;
     height: 44px;
-    min-width: 44px;
     border-radius: 22px;
-    background: rgba(255, 255, 255, 0.045);
-    border: 1px solid rgba(255, 255, 255, 0.08);
+    background: rgba(255, 255, 255, 0.03);
+    border: 1px solid rgba(251, 191, 36, 0.14);
     display: flex;
     align-items: center;
     justify-content: center;
-    padding: 0 11px;
+    padding: 0 11px 0 8px;
     cursor: grab;
-    gap: 8px;
+    gap: 9px;
   }
   .orb-zone:active { cursor: grabbing; }
 
-  .orb-dot {
-    width: 11px;
-    height: 11px;
+  /* Animated Event Horizon Black Hole Singularity */
+  .singularity {
+    position: relative;
+    width: 26px;
+    height: 26px;
     border-radius: 50%;
-    background: #64748b;
-    box-shadow: 0 0 0 0 rgba(100, 116, 139, 0.4);
-    transition: background 180ms ease;
     flex-shrink: 0;
+    display: flex;
+    align-items: center;
+    justify-content: center;
   }
 
-  .pill[data-mood="listening"] .orb-dot {
-    background: var(--emerald);
-    animation: pulse-green 1.8s ease-in-out infinite;
-  }
-  .pill[data-mood="speaking"] .orb-dot {
-    background: var(--emerald-bright);
-    box-shadow: 0 0 12px var(--emerald-bright);
-  }
-  .pill[data-mood="thinking"] .orb-dot {
-    background: var(--indigo);
-    animation: pulse-indigo 1.1s ease-in-out infinite;
-  }
-  .pill[data-mood="acting"] .orb-dot {
-    background: var(--cyan);
-    box-shadow: 0 0 12px var(--cyan);
-  }
-  .pill[data-mood="done"] .orb-dot {
-    background: var(--emerald-bright);
-  }
-  .pill[data-mood="aborted"] .orb-dot {
-    background: var(--crimson);
+  .photon-ring {
+    position: absolute;
+    inset: 0;
+    border-radius: 50%;
+    background: conic-gradient(
+      from 0deg,
+      rgba(251, 191, 36, 0.15) 0deg,
+      rgba(254, 243, 199, 0.95) 65deg,
+      rgba(249, 115, 22, 0.90) 140deg,
+      rgba(251, 191, 36, 0.20) 220deg,
+      rgba(254, 243, 199, 0.72) 300deg,
+      rgba(251, 191, 36, 0.15) 360deg
+    );
+    animation: eh-orbit 7.5s linear infinite;
+    box-shadow: 0 0 11px rgba(249, 115, 22, 0.45);
+    opacity: 0.72;
+    transition: opacity 180ms ease, filter 180ms ease;
   }
 
-  @keyframes pulse-green {
-    0%, 100% { box-shadow: 0 0 0 0 rgba(16, 185, 129, 0.55); }
-    50% { box-shadow: 0 0 0 6px rgba(16, 185, 129, 0.0); }
+  .void-core {
+    position: relative;
+    width: 17px;
+    height: 17px;
+    border-radius: 50%;
+    background: radial-gradient(circle at 50% 50%, #000000 68%, #09070d 100%);
+    box-shadow:
+      0 0 0 1px rgba(254, 243, 199, 0.55),
+      inset 0 0 4px #000000;
+    z-index: 2;
   }
-  @keyframes pulse-indigo {
-    0%, 100% { box-shadow: 0 0 0 0 rgba(129, 140, 248, 0.65); transform: scale(1); }
-    50% { box-shadow: 0 0 0 7px rgba(129, 140, 248, 0.0); transform: scale(1.12); }
+
+  .accretion-slash {
+    position: absolute;
+    width: 30px;
+    height: 7px;
+    border-radius: 50%;
+    border: 1.3px solid rgba(254, 243, 199, 0.65);
+    border-top-color: transparent;
+    border-left-color: rgba(249, 115, 22, 0.8);
+    transform: rotate(-16deg);
+    pointer-events: none;
+    z-index: 3;
+    opacity: 0.78;
+  }
+
+  .pill[data-mood="listening"] .photon-ring {
+    opacity: 0.92;
+    animation-duration: 5.5s;
+    box-shadow: 0 0 13px rgba(251, 191, 36, 0.55);
+  }
+  .pill[data-mood="speaking"] .photon-ring {
+    opacity: 1;
+    animation-duration: 2.0s;
+    box-shadow: 0 0 16px rgba(254, 243, 199, 0.75);
+  }
+  .pill[data-mood="thinking"] .photon-ring {
+    opacity: 1;
+    animation-duration: 1.2s;
+    background: conic-gradient(
+      from 0deg,
+      rgba(96, 165, 250, 0.15) 0deg,
+      rgba(224, 231, 255, 0.98) 70deg,
+      rgba(139, 92, 246, 0.95) 155deg,
+      rgba(96, 165, 250, 0.2) 240deg,
+      rgba(196, 181, 253, 0.85) 315deg,
+      rgba(96, 165, 250, 0.15) 360deg
+    );
+    box-shadow: 0 0 16px rgba(139, 92, 246, 0.78);
+  }
+  .pill[data-mood="thinking"] .accretion-slash {
+    border-color: rgba(196, 181, 253, 0.78);
+    border-top-color: transparent;
+  }
+  .pill[data-mood="acting"] .photon-ring {
+    opacity: 1;
+    animation-duration: 1.0s;
+    box-shadow: 0 0 18px rgba(249, 115, 22, 0.85);
+  }
+  .pill[data-mood="aborted"] .photon-ring {
+    opacity: 1;
+    animation-duration: 4s;
+    background: conic-gradient(from 0deg, #991b1b, #fca5a5, #ef4444, #991b1b);
+    box-shadow: 0 0 15px rgba(239, 68, 68, 0.8);
+  }
+
+  @keyframes eh-orbit {
+    from { transform: rotate(0deg); }
+    to { transform: rotate(360deg); }
   }
 
   .wave {
@@ -169,16 +249,27 @@
     height: 22px;
   }
   .wave-bar {
-    width: 3px;
+    width: 2.8px;
     height: 4px;
     border-radius: 2px;
-    background: rgba(148, 163, 184, 0.45);
+    background: rgba(161, 161, 170, 0.38);
     transition: background 140ms ease;
   }
-  .pill[data-mood="listening"] .wave-bar { background: rgba(52, 211, 153, 0.78); }
-  .pill[data-mood="speaking"] .wave-bar { background: linear-gradient(180deg, #38bdf8, #34d399); }
-  .pill[data-mood="thinking"] .wave-bar { background: rgba(129, 140, 248, 0.85); }
-  .pill[data-mood="acting"] .wave-bar { background: rgba(56, 189, 248, 0.90); }
+  .pill[data-mood="listening"] .wave-bar {
+    background: linear-gradient(180deg, #fde68a, #f59e0b);
+  }
+  .pill[data-mood="speaking"] .wave-bar {
+    background: linear-gradient(180deg, #fffbeb, #fbbf24, #f97316);
+  }
+  .pill[data-mood="thinking"] .wave-bar {
+    background: linear-gradient(180deg, #e0e7ff, #a78bfa, #60a5fa);
+  }
+  .pill[data-mood="acting"] .wave-bar {
+    background: linear-gradient(180deg, #fef3c7, #f97316);
+  }
+  .pill[data-mood="aborted"] .wave-bar {
+    background: rgba(248, 113, 113, 0.85);
+  }
 
   /* Center: Live Speech Transcript & Inline Type Box */
   .center {
@@ -199,7 +290,7 @@
   }
 
   .transcript-view {
-    font-size: 14.5px;
+    font-size: 14px;
     font-weight: 500;
     line-height: 1.3;
     white-space: nowrap;
@@ -209,9 +300,9 @@
     width: 100%;
   }
 
-  .tx-placeholder { color: rgba(203, 213, 225, 0.56); font-weight: 400; }
-  .tx-confirmed { color: #f8fafc; font-weight: 550; }
-  .tx-pending { color: #7dd3fc; font-style: italic; opacity: 0.92; }
+  .tx-placeholder { color: rgba(212, 212, 216, 0.52); font-weight: 400; }
+  .tx-confirmed { color: #fafaf9; font-weight: 550; }
+  .tx-pending { color: #fde68a; font-style: italic; opacity: 0.92; }
 
   .cmd-input {
     display: none;
@@ -220,7 +311,7 @@
     border: none;
     outline: none;
     color: #ffffff;
-    font-size: 14.5px;
+    font-size: 14px;
     font-weight: 500;
     font-family: inherit;
     padding: 0;
@@ -228,7 +319,7 @@
     user-select: text;
     -webkit-user-select: text;
   }
-  .cmd-input::placeholder { color: rgba(148, 163, 184, 0.65); font-weight: 400; }
+  .cmd-input::placeholder { color: rgba(161, 161, 170, 0.65); font-weight: 400; }
 
   .pill.typing .transcript-view { display: none; }
   .pill.typing .cmd-input { display: block; }
@@ -251,24 +342,24 @@
     gap: 4px;
     padding: 1px 7px;
     border-radius: 999px;
-    font-size: 10px;
-    font-weight: 600;
-    letter-spacing: 0.03em;
-    background: rgba(148, 163, 184, 0.14);
-    color: #cbd5e1;
+    font-size: 9.8px;
+    font-weight: 650;
+    letter-spacing: 0.04em;
+    background: rgba(161, 161, 170, 0.14);
+    color: #d4d4d8;
     flex-shrink: 0;
   }
-  .chip.live { background: rgba(16, 185, 129, 0.18); color: #6ee7b7; }
-  .chip.speak { background: rgba(52, 211, 153, 0.24); color: #a7f3d0; }
-  .chip.think { background: rgba(129, 140, 248, 0.22); color: #c7d2fe; }
-  .chip.act { background: rgba(56, 189, 248, 0.20); color: #bae6fd; }
+  .chip.live { background: rgba(251, 191, 36, 0.16); color: #fde68a; }
+  .chip.speak { background: rgba(249, 115, 22, 0.24); color: #ffedd5; }
+  .chip.think { background: rgba(139, 92, 246, 0.24); color: #ddd6fe; }
+  .chip.act { background: rgba(249, 115, 22, 0.24); color: #fed7aa; }
   .chip.warn { background: rgba(245, 158, 11, 0.22); color: #fde68a; }
-  .chip.err { background: rgba(239, 68, 68, 0.24); color: #fecaca; }
+  .chip.err { background: rgba(239, 68, 68, 0.26); color: #fecaca; }
 
   .meta-detail {
     overflow: hidden;
     text-overflow: ellipsis;
-    color: rgba(148, 163, 184, 0.88);
+    color: rgba(161, 161, 170, 0.88);
   }
 
   /* Right Controls */
@@ -276,16 +367,16 @@
     flex: 0 0 auto;
     display: flex;
     align-items: center;
-    gap: 6px;
+    gap: 5px;
   }
 
   .icon-btn {
-    width: 38px;
-    height: 38px;
+    width: 36px;
+    height: 36px;
     border-radius: 50%;
-    border: 1px solid rgba(255, 255, 255, 0.10);
-    background: rgba(255, 255, 255, 0.05);
-    color: #cbd5e1;
+    border: 1px solid rgba(255, 255, 255, 0.09);
+    background: rgba(255, 255, 255, 0.04);
+    color: #d4d4d8;
     display: flex;
     align-items: center;
     justify-content: center;
@@ -294,19 +385,20 @@
     padding: 0;
   }
   .icon-btn:hover {
-    background: rgba(255, 255, 255, 0.12);
-    color: #ffffff;
+    background: rgba(251, 191, 36, 0.12);
+    border-color: rgba(251, 191, 36, 0.35);
+    color: #fffbeb;
   }
   .icon-btn:active { transform: scale(0.94); }
 
   .icon-btn.mic-on {
-    background: rgba(16, 185, 129, 0.22);
-    border-color: rgba(52, 211, 153, 0.65);
-    color: #6ee7b7;
+    background: rgba(251, 191, 36, 0.16);
+    border-color: rgba(251, 191, 36, 0.58);
+    color: #fde68a;
   }
   .icon-btn.mic-on:hover {
-    background: rgba(16, 185, 129, 0.34);
-    color: #d1fae5;
+    background: rgba(251, 191, 36, 0.28);
+    color: #fffbeb;
   }
 
   .icon-btn.stop-btn {
@@ -326,21 +418,26 @@
     height: 32px;
     border-color: transparent;
     background: transparent;
-    color: rgba(148, 163, 184, 0.78);
+    color: rgba(161, 161, 170, 0.78);
   }
   .icon-btn.subtle:hover {
-    background: rgba(255, 255, 255, 0.09);
-    color: #f8fafc;
+    background: rgba(255, 255, 255, 0.08);
+    border-color: transparent;
+    color: #fafaf9;
   }
 
-  svg { width: 17px; height: 17px; stroke-width: 2; }
+  svg { width: 16px; height: 16px; stroke-width: 2; }
 </style>
 </head>
 <body>
 <div class="stage">
   <div id="pill" class="pill" data-mood="idle">
     <div id="dragZone" class="orb-zone" title="Drag to move Event Horizon">
-      <span class="orb-dot"></span>
+      <div class="singularity">
+        <div class="photon-ring"></div>
+        <div class="void-core"></div>
+        <div class="accretion-slash"></div>
+      </div>
       <div class="wave" id="wave">
         <span class="wave-bar"></span>
         <span class="wave-bar"></span>
@@ -355,7 +452,7 @@
     <div id="centerZone" class="center" title="Click to type a command (Ctrl+Shift+Space)">
       <div class="primary-row">
         <div id="transcriptView" class="transcript-view">
-          <span class="tx-placeholder">Starting Event Horizon…</span>
+          <span class="tx-placeholder">Initializing Event Horizon…</span>
         </div>
         <input
           id="cmdInput"
@@ -363,12 +460,12 @@
           type="text"
           autocomplete="off"
           spellcheck="false"
-          placeholder="Type a command or steer live… (Enter to run, Esc to cancel)"
+          placeholder="Speak or type a command… (Enter to run, Esc to cancel)"
         />
       </div>
       <div class="meta-row">
-        <span id="statusChip" class="chip">CONNECTING</span>
-        <span id="metaDetail" class="meta-detail">Ctrl+Shift+Space to type • Alt+Shift+Space mic • Esc×2 stop</span>
+        <span id="statusChip" class="chip">BOOT</span>
+        <span id="metaDetail" class="meta-detail">Ctrl+Shift+Space type • Alt+Shift+Space mic • Esc×2 stop</span>
       </div>
     </div>
 
@@ -387,7 +484,7 @@
         </svg>
       </button>
 
-      <button id="hubBtn" class="icon-btn subtle" title="Setup & Settings">
+      <button id="hubBtn" class="icon-btn subtle" title="Control Center & Settings">
         <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-linecap="round" stroke-linejoin="round">
           <circle cx="12" cy="12" r="3"></circle>
           <path d="M19.4 15a1.65 1.65 0 0 0 .33 1.82l.06.06a2 2 0 0 1-2.83 2.83l-.06-.06a1.65 1.65 0 0 0-1.82-.33 1.65 1.65 0 0 0-1 1.51V21a2 2 0 0 1-4 0v-.09A1.65 1.65 0 0 0 9 19.4a1.65 1.65 0 0 0-1.82.33l-.06.06a2 2 0 0 1-2.83-2.83l.06-.06a1.65 1.65 0 0 0 .33-1.82 1.65 1.65 0 0 0-1.51-1H3a2 2 0 0 1 0-4h.09A1.65 1.65 0 0 0 4.6 9a1.65 1.65 0 0 0-.33-1.82l-.06-.06a2 2 0 0 1 2.83-2.83l.06.06a1.65 1.65 0 0 0 1.82.33H9a1.65 1.65 0 0 0 1-1.51V3a2 2 0 0 1 4 0v.09a1.65 1.65 0 0 0 1 1.51 1.65 1.65 0 0 0 1.82-.33l.06-.06a2 2 0 0 1 2.83 2.83l-.06.06a1.65 1.65 0 0 0-.33 1.82V9a1.65 1.65 0 0 0 1.51 1H21a2 2 0 0 1 0 4h-.09a1.65 1.65 0 0 0-1.51 1z"></path>
@@ -459,11 +556,9 @@
     typingMode = true;
     pill.classList.add("typing");
     if (typeof prefill === "string") cmdInput.value = prefill;
-    if (state.sessionActive) {
-      cmdInput.placeholder = "Steer active task live… (Enter to steer, Esc to cancel)";
-    } else {
-      cmdInput.placeholder = "Type a command or goal… (Enter to run, Esc to cancel)";
-    }
+    cmdInput.placeholder = state.sessionActive
+      ? "Steer active task live… (Enter to steer, Esc to cancel)"
+      : "Type a command or goal… (Enter to run, Esc to cancel)";
     setTimeout(() => { cmdInput.focus(); cmdInput.select(); }, 10);
   }
 
@@ -474,14 +569,11 @@
     if (restoreFocus) post({ cmd: "dismiss_focus" });
   }
 
-  window.__ehFocusInput = function() {
-    enterTyping();
-  };
+  window.__ehFocusInput = function() { enterTyping(); };
 
   dragZone.addEventListener("mousedown", (e) => {
     if (e.button === 0) post({ cmd: "drag_pill" });
   });
-
   centerZone.addEventListener("click", () => {
     if (!typingMode) enterTyping();
   });
@@ -492,11 +584,8 @@
       const text = cmdInput.value.trim();
       cmdInput.value = "";
       exitTyping(false);
-      if (text.length > 0) {
-        post({ cmd: "submit", text });
-      } else {
-        post({ cmd: "dismiss_focus" });
-      }
+      if (text.length > 0) post({ cmd: "submit", text });
+      else post({ cmd: "dismiss_focus" });
     } else if (e.key === "Escape") {
       e.preventDefault();
       cmdInput.value = "";
@@ -505,31 +594,13 @@
   });
 
   cmdInput.addEventListener("blur", () => {
-    if (typingMode && !cmdInput.value.trim()) {
-      exitTyping(false);
-    }
+    if (typingMode && !cmdInput.value.trim()) exitTyping(false);
   });
 
-  micBtn.addEventListener("click", (e) => {
-    e.stopPropagation();
-    post({ cmd: "toggle_mic" });
-  });
-
-  stopBtn.addEventListener("click", (e) => {
-    e.stopPropagation();
-    post({ cmd: "abort" });
-  });
-
-  hubBtn.addEventListener("click", (e) => {
-    e.stopPropagation();
-    post({ cmd: "open_hub", tab: "setup" });
-  });
-
-  hideBtn.addEventListener("click", (e) => {
-    e.stopPropagation();
-    exitTyping(false);
-    post({ cmd: "hide_pill" });
-  });
+  micBtn.addEventListener("click", (e) => { e.stopPropagation(); post({ cmd: "toggle_mic" }); });
+  stopBtn.addEventListener("click", (e) => { e.stopPropagation(); post({ cmd: "abort" }); });
+  hubBtn.addEventListener("click", (e) => { e.stopPropagation(); post({ cmd: "open_hub", tab: "setup" }); });
+  hideBtn.addEventListener("click", (e) => { e.stopPropagation(); exitTyping(false); post({ cmd: "hide_pill" }); });
 
   window.__ehUpdate = function(next) {
     state = Object.assign(state, next || {});
@@ -541,8 +612,8 @@
       pill.dataset.mood = "idle";
       statusChip.className = "chip warn";
       statusChip.textContent = "STARTING";
-      transcriptView.innerHTML = `<span class="tx-placeholder">Starting Event Horizon runtime…</span>`;
-      metaDetail.textContent = "Initializing local engines";
+      transcriptView.innerHTML = `<span class="tx-placeholder">Igniting Event Horizon…</span>`;
+      metaDetail.textContent = "Warming local voice & desktop control";
       micBtn.classList.remove("mic-on");
       stopBtn.classList.remove("visible");
       return;
@@ -555,7 +626,6 @@
     const running = !!state.sessionActive || mood === "thinking" || mood === "acting";
     stopBtn.classList.toggle("visible", running);
 
-    // Primary text line: live streaming speech words take highest priority!
     const liveConf = (state.liveTranscript || "").trim();
     const livePend = (state.livePending || "").trim();
 
@@ -566,7 +636,7 @@
           (liveConf && livePend ? " " : "") +
           `<span class="tx-pending">${escapeHtml(livePend)}</span>`;
       } else {
-        transcriptView.innerHTML = `<span class="tx-pending">Listening to you speak…</span>`;
+        transcriptView.innerHTML = `<span class="tx-pending">Listening…</span>`;
       }
     } else if (state.sessionActive) {
       const goal = state.sessionGoal || liveConf || "Running task…";
@@ -576,17 +646,17 @@
     } else if (state.listening) {
       transcriptView.innerHTML = `<span class="tx-placeholder">Listening… speak a command or click to type</span>`;
     } else if (!state.whistleLoaded) {
-      transcriptView.innerHTML = `<span class="tx-placeholder">Click ⚙ Setup to install Voice Pack (~55 MB) or type a command</span>`;
+      transcriptView.innerHTML = `<span class="tx-placeholder">Click ⚙ to install Voice Pack or type a command</span>`;
     } else {
-      transcriptView.innerHTML = `<span class="tx-placeholder">Click mic or press Alt+Shift+Space to talk • Ctrl+Shift+Space to type</span>`;
+      transcriptView.innerHTML = `<span class="tx-placeholder">Alt+Shift+Space mic • Ctrl+Shift+Space type</span>`;
     }
 
-    // Status chip + concise action telemetry
     let chipClass = "chip";
     let chipText = "READY";
     if (mood === "speaking") { chipClass = "chip speak"; chipText = "SPEAKING"; }
     else if (mood === "thinking") { chipClass = "chip think"; chipText = "THINKING"; }
     else if (mood === "acting") { chipClass = "chip act"; chipText = "ACTING"; }
+    else if (mood === "paused") { chipClass = "chip warn"; chipText = "PAUSED"; }
     else if (mood === "aborted") { chipClass = "chip err"; chipText = "STOPPED"; }
     else if (state.listening) { chipClass = "chip live"; chipText = "LISTENING"; }
     else if (state.dryRun) { chipClass = "chip warn"; chipText = "PREVIEW"; }
@@ -595,7 +665,7 @@
     statusChip.textContent = chipText;
 
     const parts = [];
-    if (state.dryRun) parts.push("Dry-Run");
+    if (state.dryRun) parts.push("Preview");
     if (state.sessionActive) {
       parts.push(`Step ${state.sessionStep}/${state.sessionMaxSteps}`);
     } else if (state.lastTier !== null && state.lastTier !== undefined && state.lastRouteMs !== null && state.lastRouteMs !== undefined) {
@@ -603,6 +673,8 @@
     }
     if (state.lastActionSummary) {
       parts.push(state.lastActionSummary);
+    } else if (state.acpEnabled && state.primaryBrain === "acp") {
+      parts.push(state.acpModel || "gemini-helium");
     } else if (state.activeApp) {
       parts.push(state.activeApp);
     } else {
@@ -611,7 +683,6 @@
     metaDetail.textContent = parts.join(" • ");
   }
 
-  // Smooth 60 FPS animated waveform equalizer bars
   const weights = [0.42, 0.72, 0.94, 1.0, 0.92, 0.68, 0.45];
   function tickWave() {
     animPhase += 0.14;
@@ -625,14 +696,13 @@
         const wave = 0.65 + 0.35 * Math.sin(animPhase * 1.45 + i * 0.85);
         h = 4 + Math.min(18, smoothAudio * 22 * weights[i] * wave);
       } else if (state.listening) {
-        // Gentle breathing idle ripple so user clearly sees Event Horizon is actively listening
         const breath = 0.5 + 0.5 * Math.sin(animPhase * 0.45 + i * 0.55);
-        h = 4 + breath * 5.5 * weights[i];
+        h = 4 + breath * 5.2 * weights[i];
       } else if (mood === "thinking" || mood === "acting") {
-        const shimmer = 0.5 + 0.5 * Math.sin(animPhase * 1.1 - i * 0.65);
+        const shimmer = 0.5 + 0.5 * Math.sin(animPhase * 1.15 - i * 0.65);
         h = 4 + shimmer * 11 * weights[i];
       } else {
-        h = 3.5 + weights[i] * 2.5;
+        h = 3.5 + weights[i] * 2.4;
       }
       bars[i].style.height = h.toFixed(1) + "px";
     }

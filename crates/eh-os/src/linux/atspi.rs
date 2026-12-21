@@ -163,10 +163,109 @@ impl AtspiState {
     fn grab_focus(&self, bus: &str, path: &str) -> Result<(), OsError> {
         let comp = Proxy::new(&self.conn, bus, path, "org.a11y.atspi.Component")
             .map_err(|e| OsError::Platform(format!("AT-SPI2 Component proxy error: {e}")))?;
-        let _ok: bool = comp
+        let ok: bool = comp
             .call("GrabFocus", &())
             .map_err(|e| OsError::Platform(format!("AT-SPI2 GrabFocus failed: {e}")))?;
+        if !ok {
+            return Err(OsError::Platform(
+                "AT-SPI2 GrabFocus rejected by compositor".into(),
+            ));
+        }
         Ok(())
+    }
+
+    /// Find an Ubuntu/GNOME Shell Dock button matching `query` (e.g. `"firefox"`, `"terminal"`,
+    /// `"signal"`, `"t3 code"`) and return its logical screen center `(x, y)` so Wayland focus
+    /// switching can reliably click the dock icon even when a Snap/Wayland app omits AT-SPI2 windows.
+    pub fn find_shell_dock_button(&self, query: &str) -> Option<(i32, i32)> {
+        let ql = query.trim().to_ascii_lowercase();
+        if ql.is_empty() {
+            return None;
+        }
+        let root_children = self
+            .get_children(
+                "org.a11y.atspi.Registry",
+                "/org/a11y/atspi/accessible/root",
+            )
+            .ok()?;
+
+        let shell_root = root_children.into_iter().find(|(bus, path)| {
+            self.get_name(bus, path)
+                .map(|n| n.eq_ignore_ascii_case("gnome-shell"))
+                .unwrap_or(false)
+        })?;
+
+        let deadline = Instant::now() + std::time::Duration::from_millis(160);
+        let mut queue: VecDeque<(String, String, u8)> = VecDeque::new();
+        queue.push_back((shell_root.0, shell_root.1, 0));
+
+        let mut visited = 0usize;
+        let mut best: Option<(u8, (i32, i32))> = None;
+
+        while let Some((bus, path, depth)) = queue.pop_front() {
+            if Instant::now() >= deadline || visited >= 700 {
+                break;
+            }
+            visited += 1;
+
+            let name = self.get_name(&bus, &path).unwrap_or_default();
+            if depth > 0
+                && matches!(
+                    name.as_str(),
+                    "Window group" | "Top window group" | "Overview" | "Feedback group"
+                )
+            {
+                continue;
+            }
+
+            if depth >= 3 && !name.is_empty() {
+                let role = self.get_role_name(&bus, &path).unwrap_or_default();
+                if role == "button" || role == "push button" || role == "toggle button" {
+                    let nl = name.trim().to_ascii_lowercase();
+                    let score = if nl == ql {
+                        Some(3u8)
+                    } else if nl.starts_with(&ql) || ql.starts_with(&nl) {
+                        Some(2u8)
+                    } else if nl.contains(&ql)
+                        || (ql == "files" && nl.contains("nautilus"))
+                        || (ql == "chrome" && nl.contains("google chrome"))
+                        || (ql == "code" && nl.contains("visual studio code"))
+                    {
+                        Some(1u8)
+                    } else {
+                        None
+                    };
+                    if let Some(sc) = score {
+                        if let Some(bounds) = self.get_extents(&bus, &path) {
+                            if bounds.is_valid()
+                                && bounds.x >= 0
+                                && bounds.y >= 0
+                                && bounds.w >= 24
+                                && bounds.h >= 24
+                            {
+                                let center = bounds.center();
+                                if best.map(|(b, _)| sc > b).unwrap_or(true) {
+                                    best = Some((sc, center));
+                                    if sc == 3 {
+                                        break;
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+
+            if depth < 14 {
+                if let Ok(children) = self.get_children(&bus, &path) {
+                    for (cbus, cpath) in children.into_iter().take(64) {
+                        queue.push_back((cbus, cpath, depth + 1));
+                    }
+                }
+            }
+        }
+
+        best.map(|(_, pt)| pt)
     }
 
     fn enumerate_windows(&self) -> Vec<(AtspiWindowRef, bool, bool, bool)> {

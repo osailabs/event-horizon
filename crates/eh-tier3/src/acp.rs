@@ -251,6 +251,33 @@ pub fn resolve_acp_launch(cfg: &AcpAgentConfig) -> Result<(String, Vec<String>),
     }
 }
 
+/// Scrub inherited parent-harness & SSH-session env vars that cause `agy acp` / `agy acp --login`
+/// to silently switch token storage backends (OS Keyring vs file storage) or inherit another
+/// application's Antigravity RPC/data-dir state, then apply explicit `user_env` overrides.
+pub fn sanitize_antigravity_env(
+    cmd: &mut Command,
+    user_env: &std::collections::BTreeMap<String, String>,
+) {
+    for (k, _) in std::env::vars() {
+        if k.starts_with("ANTIGRAVITY_") {
+            cmd.env_remove(&k);
+        }
+    }
+    for key in [
+        "AGY_CLI_FORCE_FILE_TOKEN_STORAGE",
+        "AGY_ACP_FORCE_FILE_STORAGE",
+        "GEMINI_HOME",
+        "SSH_CONNECTION",
+        "SSH_CLIENT",
+        "SSH_TTY",
+    ] {
+        cmd.env_remove(key);
+    }
+    for (k, v) in user_env {
+        cmd.env(k, v);
+    }
+}
+
 /// Build the interactive login command for Antigravity ACP (`agy acp --app-data-dir <dir> --login`).
 pub fn resolve_antigravity_login_command(
     cfg: &AcpAgentConfig,
@@ -379,8 +406,19 @@ impl AcpClient {
         if let Some(ref cwd) = self.cfg.cwd {
             cmd.current_dir(expand_tilde(cwd));
         }
-        for (k, v) in &self.cfg.env {
-            cmd.env(k, v);
+        let preset_lc = self.cfg.preset.trim().to_ascii_lowercase();
+        let bin_lc = bin.to_ascii_lowercase();
+        if preset_lc == "antigravity"
+            || preset_lc == "agy"
+            || bin_lc.ends_with("/agy")
+            || bin_lc == "agy"
+            || bin_lc.contains("antigravity")
+        {
+            sanitize_antigravity_env(&mut cmd, &self.cfg.env);
+        } else {
+            for (k, v) in &self.cfg.env {
+                cmd.env(k, v);
+            }
         }
         #[cfg(windows)]
         {
@@ -612,7 +650,14 @@ impl AcpClient {
                 v
             }
             Err(Tier3Error::Acp(msg)) if msg.to_ascii_lowercase().contains("authentication") => {
-                self.handle.state.lock().unwrap().auth_required = true;
+                // Drop the unauthenticated ACP subprocess so the next turn after `eh-cli acp login`
+                // spawns fresh and picks up the new OAuth token immediately without restarting `ehd`.
+                self.shutdown();
+                {
+                    let mut st = self.handle.state.lock().unwrap();
+                    st.active_session_id = None;
+                    st.auth_required = true;
+                }
                 return Err(Tier3Error::Acp(format!(
                     "{msg}. Run `eh-cli acp login` (or `agy acp --login`) to sign in, or configure `acp.app_data_dir` in event-horizon.toml."
                 )));
