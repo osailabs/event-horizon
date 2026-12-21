@@ -293,14 +293,10 @@ fn main() {
                     let _ = daemon_bg.call(methods::VOICE_START, json!({ "allowLive": true }));
                 }
 
-                let mut fg_tick: u32 = 0;
                 while !stop_bg.load(Ordering::Relaxed) {
-                    // Track the user's real active window whenever focus isn't on our pill or hub
-                    fg_tick = fg_tick.wrapping_add(1);
-                    if fg_tick % 3 == 0 {
-                        if let Some(fg) = current_external_foreground(pill_hwnd, hub_hwnd) {
-                            fg_bg.store(fg, Ordering::Relaxed);
-                        }
+                    // Always track the user's real active window whenever focus isn't on our pill or hub
+                    if let Some(fg) = current_external_foreground(pill_hwnd, hub_hwnd) {
+                        fg_bg.store(fg, Ordering::Relaxed);
                     }
 
                     let payload = match daemon_bg.call(methods::UI_STATE, json!({})) {
@@ -479,6 +475,7 @@ fn main() {
                     match msg["cmd"].as_str().unwrap_or("") {
                         "drag_pill" => {
                             let _ = pill_window.drag_window();
+                            restore_foreground(prev_fg_hwnd.load(Ordering::Relaxed));
                         }
                         "hide_pill" => {
                             pill_window.set_visible(false);

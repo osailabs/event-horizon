@@ -1,8 +1,11 @@
 //! Win32 `SendInput` pointer/keyboard injection and lock-free `release_all_inputs_raw()`.
 
 use std::mem::size_of;
+use std::thread;
+use std::time::Duration;
 
 use eh_core::{MouseButton, ScrollUnit};
+use windows::Win32::Foundation::POINT;
 use windows::Win32::UI::Input::KeyboardAndMouse::{
     MapVirtualKeyW, SendInput, INPUT, INPUT_0, INPUT_KEYBOARD, INPUT_MOUSE, KEYBDINPUT,
     KEYEVENTF_EXTENDEDKEY, KEYEVENTF_KEYUP, KEYEVENTF_UNICODE, MAPVK_VK_TO_VSC,
@@ -11,11 +14,15 @@ use windows::Win32::UI::Input::KeyboardAndMouse::{
     MOUSEEVENTF_RIGHTUP, MOUSEEVENTF_VIRTUALDESK, MOUSEEVENTF_WHEEL, MOUSEINPUT, VIRTUAL_KEY,
     VK_BACK, VK_DELETE, VK_DOWN, VK_END, VK_ESCAPE, VK_F1, VK_F10, VK_F11, VK_F12, VK_F2, VK_F3,
     VK_F4, VK_F5, VK_F6, VK_F7, VK_F8, VK_F9, VK_HOME, VK_INSERT, VK_LCONTROL, VK_LEFT, VK_LMENU,
-    VK_LSHIFT, VK_LWIN, VK_NEXT, VK_PRIOR, VK_RCONTROL, VK_RETURN, VK_RIGHT, VK_RMENU, VK_RSHIFT,
-    VK_RWIN, VK_SPACE, VK_TAB, VK_UP,
+    VK_LSHIFT, VK_LWIN, VK_MEDIA_NEXT_TRACK, VK_MEDIA_PLAY_PAUSE, VK_MEDIA_PREV_TRACK, VK_NEXT,
+    VK_OEM_1, VK_OEM_2, VK_OEM_3, VK_OEM_4, VK_OEM_5, VK_OEM_6, VK_OEM_7, VK_OEM_COMMA,
+    VK_OEM_MINUS, VK_OEM_PERIOD, VK_OEM_PLUS, VK_PRIOR, VK_RCONTROL, VK_RETURN, VK_RIGHT, VK_RMENU,
+    VK_RSHIFT, VK_RWIN, VK_SNAPSHOT, VK_SPACE, VK_TAB, VK_UP, VK_VOLUME_DOWN, VK_VOLUME_MUTE,
+    VK_VOLUME_UP,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
-    GetSystemMetrics, SM_CXVIRTUALSCREEN, SM_CYVIRTUALSCREEN, SM_XVIRTUALSCREEN, SM_YVIRTUALSCREEN,
+    GetCursorPos, GetSystemMetrics, SM_CXVIRTUALSCREEN, SM_CYVIRTUALSCREEN, SM_XVIRTUALSCREEN,
+    SM_YVIRTUALSCREEN,
 };
 
 use crate::OsError;
@@ -124,6 +131,12 @@ fn key_unicode_input(code_unit: u16, key_up: bool) -> INPUT {
     }
 }
 
+pub fn cursor_position() -> Option<(i32, i32)> {
+    let mut pt = POINT::default();
+    unsafe { GetCursorPos(&mut pt).ok()? };
+    Some((pt.x, pt.y))
+}
+
 pub fn pointer_click(x: i32, y: i32, button: MouseButton, count: u8) -> Result<(), OsError> {
     let (nx, ny) = abs_coords(x, y);
     let (down, up) = match button {
@@ -132,18 +145,34 @@ pub fn pointer_click(x: i32, y: i32, button: MouseButton, count: u8) -> Result<(
         MouseButton::Middle => (MOUSEEVENTF_MIDDLEDOWN, MOUSEEVENTF_MIDDLEUP),
     };
 
-    let mut events = Vec::with_capacity(1 + 2 * count as usize);
-    events.push(mouse_input(
+    // Move first and pause briefly so Chromium/Electron/WPF/DirectX hit-testing updates before click!
+    send_inputs(&[mouse_input(
         nx,
         ny,
         0,
         MOUSEEVENTF_MOVE | MOUSEEVENTF_ABSOLUTE | MOUSEEVENTF_VIRTUALDESK,
-    ));
-    for _ in 0..count {
-        events.push(mouse_input(nx, ny, 0, down | MOUSEEVENTF_ABSOLUTE | MOUSEEVENTF_VIRTUALDESK));
-        events.push(mouse_input(nx, ny, 0, up | MOUSEEVENTF_ABSOLUTE | MOUSEEVENTF_VIRTUALDESK));
+    )])?;
+    thread::sleep(Duration::from_millis(10));
+
+    for i in 0..count.max(1) {
+        send_inputs(&[mouse_input(
+            nx,
+            ny,
+            0,
+            down | MOUSEEVENTF_ABSOLUTE | MOUSEEVENTF_VIRTUALDESK,
+        )])?;
+        thread::sleep(Duration::from_millis(14));
+        send_inputs(&[mouse_input(
+            nx,
+            ny,
+            0,
+            up | MOUSEEVENTF_ABSOLUTE | MOUSEEVENTF_VIRTUALDESK,
+        )])?;
+        if i + 1 < count {
+            thread::sleep(Duration::from_millis(28));
+        }
     }
-    send_inputs(&events)
+    Ok(())
 }
 
 pub fn pointer_move_rel(dx: i32, dy: i32) -> Result<(), OsError> {
@@ -235,6 +264,24 @@ pub fn parse_vk(key: &str) -> Result<VIRTUAL_KEY, OsError> {
         "f10" => VK_F10,
         "f11" => VK_F11,
         "f12" => VK_F12,
+        "+" | "=" | "plus" | "equal" | "equals" => VK_OEM_PLUS,
+        "-" | "_" | "minus" | "dash" => VK_OEM_MINUS,
+        "," | "comma" => VK_OEM_COMMA,
+        "." | "period" | "dot" => VK_OEM_PERIOD,
+        "/" | "slash" => VK_OEM_2,
+        ";" | "semicolon" => VK_OEM_1,
+        "[" | "lbracket" => VK_OEM_4,
+        "]" | "rbracket" => VK_OEM_6,
+        "\\" | "backslash" => VK_OEM_5,
+        "`" | "grave" | "backtick" => VK_OEM_3,
+        "'" | "quote" => VK_OEM_7,
+        "volume_up" | "volumeup" => VK_VOLUME_UP,
+        "volume_down" | "volumedown" => VK_VOLUME_DOWN,
+        "volume_mute" | "volumemute" | "mute" => VK_VOLUME_MUTE,
+        "media_play_pause" | "play_pause" => VK_MEDIA_PLAY_PAUSE,
+        "media_next" | "next_track" => VK_MEDIA_NEXT_TRACK,
+        "media_prev" | "prev_track" => VK_MEDIA_PREV_TRACK,
+        "printscreen" | "prtsc" | "snapshot" => VK_SNAPSHOT,
         s if s.len() == 1 => {
             let b = s.as_bytes()[0];
             if b.is_ascii_lowercase() {

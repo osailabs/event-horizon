@@ -39,6 +39,8 @@ pub enum VadEvent {
     SpeechStart,
     /// Incremental 16 kHz audio chunk (~240 ms) emitted while speaking for real-time streaming ASR display.
     SpeechChunk(Vec<f32>),
+    /// Speech onset turned out to be a short transient noise/click (below `min_speech_ms`).
+    SpeechCancelled,
     /// Completed speech utterance (16 kHz mono float32 in `[-1.0, 1.0]`).
     UtteranceComplete(Vec<f32>),
 }
@@ -173,6 +175,8 @@ impl VoiceActivityDetector {
             self.stream_cursor = 0;
             if valid {
                 events.push(VadEvent::UtteranceComplete(pcm));
+            } else {
+                events.push(VadEvent::SpeechCancelled);
             }
             return;
         }

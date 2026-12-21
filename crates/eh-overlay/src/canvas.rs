@@ -443,62 +443,91 @@ impl HudCanvas {
             }
         }
 
-        // 3. Soft breathing ambient aura behind the cursor tip
+        // 3. Soft breathing ambient aura centered under the arrowhead body
+        let ca = frame.angle_rad.cos();
+        let sa = frame.angle_rad.sin();
         let breathe = 0.5 + 0.5 * frame.pulse_phase.sin();
-        let aura_r = 16.0 + breathe * 6.0;
+        let aura_r = 17.0 + breathe * 5.5;
         self.draw_soft_disc_local(
-            cx + 7.0,
-            cy + 9.0,
+            cx - ca * 13.0,
+            cy - sa * 13.0,
             aura_r,
-            accent.with_alpha((0.20 + 0.12 * breathe) * op),
+            accent.with_alpha((0.20 + 0.11 * breathe) * op),
             aura_r,
         );
 
-        // 4. Sleek modern Figma/Skydive pointer arrow (tip exact at (cx, cy))
-        // Vertices in local pixels relative to tip (0,0):
-        const POLY: [(f32, f32); 4] = [
-            (0.0, 0.0),
-            (4.8, 22.8),
-            (10.5, 14.8),
-            (20.4, 12.2),
+        // 4. Iconic directional Navigation Arrowhead / Dart cursor (exact tip at (cx, cy), rotated by angle_rad)
+        // Local coordinates where +X is the forward nose direction and +Y is the right wing:
+        const DART_LOCAL: [(f32, f32); 4] = [
+            (0.0, 0.0),      // Sharp leading tip (exact click coordinate!)
+            (-25.0, -11.5),  // Swept left wing
+            (-17.2, 0.0),    // Crisp concave stealth tail notch
+            (-25.0, 11.5),   // Swept right wing
         ];
-        let x0 = ((cx - 10.0).floor() as i32).max(0);
-        let y0 = ((cy - 10.0).floor() as i32).max(0);
-        let x1 = ((cx + 30.0).ceil() as i32).min(self.width);
-        let y1 = ((cy + 32.0).ceil() as i32).min(self.height);
+        let x0 = ((cx - 35.0).floor() as i32).max(0);
+        let y0 = ((cy - 35.0).floor() as i32).max(0);
+        let x1 = ((cx + 35.0).ceil() as i32).min(self.width);
+        let y1 = ((cy + 35.0).ceil() as i32).min(self.height);
 
         for py in y0..y1 {
-            let ly = (py as f32 + 0.5) - cy;
+            let dy = (py as f32 + 0.5) - cy;
             for px in x0..x1 {
-                let lx = (px as f32 + 0.5) - cx;
-                let sdf = polygon_sdf_4(lx, ly, &POLY);
-                if sdf > 6.5 {
+                let dx = (px as f32 + 0.5) - cx;
+
+                // Soft floating elevation drop shadow (offset 2.6px downward in screen space)
+                let sdy = dy - 2.6;
+                let srx = dx * ca + sdy * sa;
+                let sry = -dx * sa + sdy * ca;
+                let shadow_sdf = polygon_sdf_4(srx, sry, &DART_LOCAL);
+                if shadow_sdf < 4.5 {
+                    let st = (1.0 - (shadow_sdf + 0.8).max(0.0) / 5.3).clamp(0.0, 1.0);
+                    let sh_col = Rgba::new(2, 6, 16, 128).with_alpha(st * st * 0.48 * op);
+                    self.blend_pixel_local(px, py, sh_col.premultiply());
+                }
+
+                // Inverse-rotate screen delta into dart's local frame (+X = nose, +Y = right wing)
+                let rx = dx * ca + dy * sa;
+                let ry = -dx * sa + dy * ca;
+                let sdf = polygon_sdf_4(rx, ry, &DART_LOCAL);
+                if sdf > 6.0 {
                     continue;
                 }
                 if sdf > 0.7 {
-                    // Crisp neon glow + soft elevation shadow around pointer arrow
-                    let t = (1.0 - (sdf - 0.7) / 5.8).clamp(0.0, 1.0);
-                    let glow = accent.with_alpha(t * t * 0.42 * op);
+                    // Subtle luminous halo hugging the silhouette
+                    let t = (1.0 - (sdf - 0.7) / 5.3).clamp(0.0, 1.0);
+                    let glow = accent.with_alpha(t * t * 0.36 * op);
                     self.blend_pixel_local(px, py, glow.premultiply());
                 } else {
                     let cov = (0.7 - sdf).clamp(0.0, 1.0) * op;
-                    let col = if sdf > -1.7 {
-                        // Crisp white outer stroke so pointer stands out on light AND dark apps!
-                        Rgba::new(255, 255, 255, 252).with_alpha(cov)
+                    let col = if sdf > -1.65 {
+                        // Razor-crisp white outer rim so arrowhead pops cleanly on both light & dark apps
+                        Rgba::new(255, 255, 255, 254).with_alpha(cov)
                     } else {
-                        // Subtle highlight gradient from tip downward
-                        let g_t = ((lx + ly) / 26.0).clamp(0.0, 1.0);
-                        let r = (core_fill.r as f32 * (1.0 - g_t) + accent.r as f32 * g_t) as u8;
-                        let g = (core_fill.g as f32 * (1.0 - g_t) + accent.g as f32 * g_t) as u8;
-                        let b = (core_fill.b as f32 * (1.0 - g_t) + accent.b as f32 * g_t) as u8;
-                        Rgba::new(r, g, b, 250).with_alpha(cov)
+                        // Sleek 3D faceted stealth-dart shading: brighter left facet, deeper right facet,
+                        // glowing gradient from nose to notch, and subtle luminous center spine ridge!
+                        let nose_t = ((-rx) / 24.0).clamp(0.0, 1.0);
+                        let spine = (1.0 - ry.abs() / 1.8).clamp(0.0, 1.0) * 0.24;
+                        let facet = if ry < 0.0 { 1.12 } else { 0.88 };
+                        let r = (((accent.r as f32 * (1.0 - nose_t) + core_fill.r as f32 * nose_t)
+                            * facet
+                            + 255.0 * spine)
+                            .clamp(0.0, 255.0)) as u8;
+                        let g = (((accent.g as f32 * (1.0 - nose_t) + core_fill.g as f32 * nose_t)
+                            * facet
+                            + 255.0 * spine)
+                            .clamp(0.0, 255.0)) as u8;
+                        let b = (((accent.b as f32 * (1.0 - nose_t) + core_fill.b as f32 * nose_t)
+                            * facet
+                            + 255.0 * spine)
+                            .clamp(0.0, 255.0)) as u8;
+                        Rgba::new(r, g, b, 252).with_alpha(cov)
                     };
                     self.blend_pixel_local(px, py, col.premultiply());
                 }
             }
         }
 
-        // 5. Minimal floating status tag trailing cleanly below-right of the cursor
+        // 5. Minimal floating status tag trailing cleanly below-right of the arrowhead
         if let Some(ref raw_label) = frame.label {
             if !raw_label.is_empty() {
                 let text = truncate_ascii(raw_label, 24);
@@ -507,14 +536,14 @@ impl HudCanvas {
                 let pw = tw + 26;
                 let ph = th + 12;
 
-                // Flip left/up cleanly if close to monitor edge
-                let mut px = (cx + 18.0).round() as i32;
-                let mut py = (cy + 18.0).round() as i32;
+                // Place neatly clear of the arrowhead body and flip if near monitor edges
+                let mut px = (cx + 22.0).round() as i32;
+                let mut py = (cy + 20.0).round() as i32;
                 if px + pw + 8 > self.width {
-                    px = (cx as i32 - pw - 10).max(6);
+                    px = (cx as i32 - pw - 14).max(6);
                 }
                 if py + ph + 8 > self.height {
-                    py = (cy as i32 - ph - 10).max(6);
+                    py = (cy as i32 - ph - 14).max(6);
                 }
 
                 let bg = if frame.mood == AgentCursorMood::Abort {
@@ -886,6 +915,7 @@ mod tests {
             cursor: Some(CursorRenderFrame {
                 x: 240.0,
                 y: 180.0,
+                angle_rad: 0.35,
                 mood: AgentCursorMood::Acting,
                 opacity: 1.0,
                 pulse_phase: 1.2,
@@ -923,6 +953,7 @@ mod tests {
         let frame = CursorRenderFrame {
             x: 620.0,
             y: 410.0,
+            angle_rad: crate::cursor::REST_ANGLE_RAD,
             mood: AgentCursorMood::Thinking,
             opacity: 1.0,
             pulse_phase: 0.8,
@@ -950,9 +981,11 @@ mod tests {
             cursor: Some(frame),
         };
         assert_eq!(canvas.render_scene(&input), 0);
-        // Verify arrow interior near cursor tip (626, 421) is opaque and premultiplied valid
-        let lx = 626 - bounds.x;
-        let ly = 421 - bounds.y;
+        // Verify rotated arrowhead interior ~10px behind tip along -REST_ANGLE_RAD is solid
+        let body_x = (620.0 - crate::cursor::REST_ANGLE_RAD.cos() * 10.0).round() as i32;
+        let body_y = (410.0 - crate::cursor::REST_ANGLE_RAD.sin() * 10.0).round() as i32;
+        let lx = body_x - bounds.x;
+        let ly = body_y - bounds.y;
         let idx = ((ly as usize) * (bounds.w as usize) + (lx as usize)) * 4;
         assert!(canvas.bgra[idx + 3] > 200, "expected solid agent cursor body pixel");
         for px in canvas.bgra.chunks_exact(4) {

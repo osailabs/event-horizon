@@ -293,20 +293,60 @@ impl CactusEngine {
             }
         }
 
-        let escalated = actions.is_empty()
-            || (confidence > 0.0 && confidence < feel.t1_confidence_threshold && actions.len() == 1 && matches!(actions[0], Action::Escalate { .. }));
+        let explicitly_escalated = actions
+            .iter()
+            .any(|a| matches!(a, Action::Escalate { .. }));
+        let low_confidence = confidence > 0.0 && confidence < feel.t1_confidence_threshold;
 
-        if actions.is_empty() {
-            let reason = parsed
-                .reasoning
-                .unwrap_or_else(|| "Needle declined to act (ambiguous or multi-step)".into());
-            actions.push(Action::Escalate {
+        // Guard against Needle guessing an unrelated UI label when the true target is off-DOM/visual:
+        // if Needle chose `press_element`/`set_value` with moderate confidence (< 0.74) AND zero lexical
+        // overlap between utterance words and the target label, escalate to Tier 2 vision instead of misclicking!
+        let ungrounded_guess = if confidence > 0.0 && confidence < 0.74 {
+            parsed.function_calls.iter().any(|call| {
+                if matches!(call.name.as_str(), "press_element" | "set_value") {
+                    call.arguments
+                        .get("target")
+                        .and_then(|v| v.as_str())
+                        .map(|lbl| !has_lexical_overlap(utterance, lbl))
+                        .unwrap_or(false)
+                } else {
+                    false
+                }
+            })
+        } else {
+            false
+        };
+
+        let escalated =
+            actions.is_empty() || explicitly_escalated || low_confidence || ungrounded_guess;
+
+        if escalated {
+            let reason = if let Some(Action::Escalate { reason, .. }) = actions
+                .iter()
+                .find(|a| matches!(a, Action::Escalate { .. }))
+            {
+                reason.clone()
+            } else if ungrounded_guess {
+                format!(
+                    "Needle target ungrounded at conf={confidence:.2}; escalating to Tier 2 vision"
+                )
+            } else if low_confidence {
+                format!(
+                    "Needle low confidence ({confidence:.2} < {:.2}); escalating to Tier 2",
+                    feel.t1_confidence_threshold
+                )
+            } else {
+                parsed
+                    .reasoning
+                    .unwrap_or_else(|| "Needle declined to act (ambiguous or multi-step)".into())
+            };
+            let esc_actions = vec![Action::Escalate {
                 target_tier: 2,
                 reason: reason.clone(),
                 candidates: vec![],
-            });
+            }];
             return Ok(NeedleRouteResult {
-                actions,
+                actions: esc_actions,
                 confidence,
                 escalated: true,
                 rationale: reason,
@@ -325,7 +365,7 @@ impl CactusEngine {
         Ok(NeedleRouteResult {
             actions,
             confidence,
-            escalated,
+            escalated: false,
             rationale,
             route_ms,
             init_ms,
@@ -359,11 +399,8 @@ fn build_needle_schema(
     let mut seen_counts: HashMap<String, usize> = HashMap::new();
 
     let (app_desc, snap_id) = if let Some(s) = snap {
-        for el in s.elements.iter().take(48) {
+        for el in s.elements.iter().filter(|e| !e.name.trim().is_empty()).take(64) {
             let base = el.name.trim();
-            if base.is_empty() {
-                continue;
-            }
             let count = seen_counts.entry(base.to_string()).or_insert(0);
             *count += 1;
             let unique = if *count == 1 {
@@ -473,13 +510,17 @@ fn build_needle_schema(
 
     tools.push(json!({
         "name": "key_chord",
-        "description": "Press a common keyboard shortcut (enter, escape, copy, paste, undo, redo, save, find, next_tab, prev_tab, close_tab, back, forward, new_tab).",
+        "description": "Press a common keyboard shortcut (enter, escape, tab, backspace, delete, copy, paste, select_all, undo, redo, save, find, next_tab, prev_tab, close_tab, new_tab, back, forward, refresh).",
         "parameters": {
             "type": "object",
             "properties": {
                 "shortcut": {
                     "type": "string",
-                    "enum": ["enter", "escape", "copy", "paste", "undo", "redo", "save", "find", "next_tab", "prev_tab", "close_tab", "back", "forward", "new_tab"]
+                    "enum": [
+                        "enter", "escape", "tab", "backspace", "delete",
+                        "copy", "paste", "select_all", "undo", "redo", "save", "find",
+                        "next_tab", "prev_tab", "close_tab", "new_tab", "back", "forward", "refresh"
+                    ]
                 }
             },
             "required": ["shortcut"]
@@ -579,8 +620,14 @@ fn map_needle_call(
             let keys: Vec<String> = match sc {
                 "enter" => vec!["enter".into()],
                 "escape" => vec!["escape".into()],
+                "tab" => vec!["tab".into()],
+                "space" => vec!["space".into()],
+                "backspace" => vec!["backspace".into()],
+                "delete" => vec!["delete".into()],
                 "copy" => vec!["ctrl".into(), "c".into()],
                 "paste" => vec!["ctrl".into(), "v".into()],
+                "cut" => vec!["ctrl".into(), "x".into()],
+                "select_all" => vec!["ctrl".into(), "a".into()],
                 "undo" => vec!["ctrl".into(), "z".into()],
                 "redo" => vec!["ctrl".into(), "y".into()],
                 "save" => vec!["ctrl".into(), "s".into()],
@@ -591,6 +638,13 @@ fn map_needle_call(
                 "new_tab" => vec!["ctrl".into(), "t".into()],
                 "back" => vec!["alt".into(), "left".into()],
                 "forward" => vec!["alt".into(), "right".into()],
+                "refresh" => vec!["ctrl".into(), "r".into()],
+                "address_bar" => vec!["ctrl".into(), "l".into()],
+                "page_up" => vec!["pageup".into()],
+                "page_down" => vec!["pagedown".into()],
+                "close_window" => vec!["alt".into(), "f4".into()],
+                "minimize" => vec!["win".into(), "down".into()],
+                "maximize" => vec!["win".into(), "up".into()],
                 _ => return None,
             };
             Some(Action::KeyChord { keys })
@@ -602,8 +656,45 @@ fn map_needle_call(
             }
             Some(Action::TypeText { text })
         }
+        "escalate_complex" => {
+            let reason = args
+                .get("reason")
+                .and_then(|v| v.as_str())
+                .unwrap_or("Needle requested visual/multi-step Tier 2 escalation")
+                .to_string();
+            Some(Action::Escalate {
+                target_tier: 2,
+                reason,
+                candidates: vec![],
+            })
+        }
         _ => None,
     }
+}
+
+fn has_lexical_overlap(utterance: &str, label: &str) -> bool {
+    let tokenize = |s: &str| -> Vec<String> {
+        s.chars()
+            .map(|c| {
+                if c.is_ascii_alphanumeric() {
+                    c.to_ascii_lowercase()
+                } else {
+                    ' '
+                }
+            })
+            .collect::<String>()
+            .split_whitespace()
+            .filter(|w| w.len() >= 3)
+            .map(|w| w.to_string())
+            .collect()
+    };
+    let u_words = tokenize(utterance);
+    let l_words = tokenize(label);
+    u_words.iter().any(|u| {
+        l_words.iter().any(|l| {
+            u == l || (u.len() >= 4 && l.starts_with(u.as_str())) || (l.len() >= 4 && u.starts_with(l.as_str()))
+        })
+    })
 }
 
 #[cfg(test)]
@@ -677,7 +768,11 @@ mod tests {
         let res = engine
             .route_with_needle("open settings", Some(&snap), &feel)
             .expect("route");
-        assert!(!res.escalated);
+        assert!(
+            !res.escalated,
+            "expected direct press_element, got conf={} rationale='{}' actions={:?}",
+            res.confidence, res.rationale, res.actions
+        );
         assert_eq!(
             res.actions[0],
             Action::Press {

@@ -102,15 +102,57 @@ impl OsBackend for WindowsBackend {
                 count,
             } => input::pointer_click(x, y, button, count),
             LowLevelEvent::PointerMoveRel { dx, dy } => input::pointer_move_rel(dx, dy),
-            LowLevelEvent::Scroll { dx, dy, unit, at } => input::scroll(dx, dy, unit, at),
-            LowLevelEvent::KeyChord { keys } => input::key_chord(&keys),
-            LowLevelEvent::TypeText { text } => input::type_text(&text),
+            LowLevelEvent::Scroll { dx, dy, unit, at } => {
+                self.uia.ensure_target_focused();
+                // If no explicit scroll point was supplied and the physical cursor is outside the
+                // active window (e.g. parked on taskbar or another monitor), scroll at window center!
+                let effective_at = at.or_else(|| {
+                    let (_, win) = self.uia.active_window_hwnd().ok()?;
+                    if !win.bounds.is_valid() {
+                        return None;
+                    }
+                    let cur = input::cursor_position();
+                    let inside = cur
+                        .map(|(cx, cy)| {
+                            cx >= win.bounds.x
+                                && cx <= win.bounds.x + win.bounds.w
+                                && cy >= win.bounds.y
+                                && cy <= win.bounds.y + win.bounds.h
+                        })
+                        .unwrap_or(false);
+                    if inside {
+                        None
+                    } else {
+                        Some(win.bounds.center())
+                    }
+                });
+                input::scroll(dx, dy, unit, effective_at)
+            }
+            LowLevelEvent::KeyChord { keys } => {
+                self.uia.ensure_target_focused();
+                input::key_chord(&keys)
+            }
+            LowLevelEvent::TypeText { text } => {
+                self.uia.ensure_target_focused();
+                input::type_text(&text)
+            }
             LowLevelEvent::FocusWindow { window_id } => self.uia.focus_window(&window_id),
+            LowLevelEvent::WindowControl { op, target } => {
+                self.uia.window_control(op, target.as_deref())
+            }
         }
     }
 
     fn release_all_inputs(&mut self) -> Result<(), OsError> {
         input::release_all_inputs_raw();
         Ok(())
+    }
+
+    fn cursor_position(&self) -> Option<(i32, i32)> {
+        input::cursor_position()
+    }
+
+    fn list_windows(&self) -> Vec<WindowInfo> {
+        self.uia.list_windows()
     }
 }

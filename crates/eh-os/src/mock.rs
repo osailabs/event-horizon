@@ -273,4 +273,12 @@ impl OsBackend for MockOsBackend {
         self.release_count += 1;
         Ok(())
     }
+
+    fn cursor_position(&self) -> Option<(i32, i32)> {
+        Some((640, 360))
+    }
+
+    fn list_windows(&self) -> Vec<WindowInfo> {
+        vec![self.window.clone()]
+    }
 }

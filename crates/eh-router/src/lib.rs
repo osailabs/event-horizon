@@ -15,13 +15,15 @@ use std::path::Path;
 use std::time::Instant;
 
 use eh_cactus::{CactusEngine, CactusError};
-use eh_core::{Action, FeelConfig, ScrollUnit, UiSnapshot, VoiceConfig};
+use eh_core::{Action, FeelConfig, MouseButton, ScrollUnit, UiSnapshot, VoiceConfig, WindowOp};
 
 #[derive(Debug, Clone, PartialEq)]
 pub enum SpecialCommand {
     Abort,
     ConfirmPending,
     CancelPending,
+    /// Click at the current OS mouse cursor coordinates ("click", "double click", "right click").
+    ClickHere { button: MouseButton, count: u8 },
 }
 
 #[derive(Debug, Clone)]
@@ -108,7 +110,11 @@ pub fn parse_tier0_command(
             }
         })
         .collect();
-    let words: Vec<&str> = norm.split_whitespace().collect();
+    let raw_words: Vec<&str> = norm.split_whitespace().collect();
+    if raw_words.is_empty() {
+        return None;
+    }
+    let words = strip_polite_wrappers(&raw_words);
     if words.is_empty() {
         return None;
     }
@@ -153,8 +159,17 @@ pub fn parse_tier0_command(
         );
     }
 
+    // 1b. Direct click at current cursor ("click", "double click", "right click", "middle click")
+    if let Some((button, count, label)) = parse_click_here_reflex(&joined) {
+        return finish(
+            vec![],
+            Some(SpecialCommand::ClickHere { button, count }),
+            label,
+        );
+    }
+
     // 2. Direct `#N` element invocation ("click 14", "press #3", "number 7", "open #2")
-    if let Some(id) = parse_direct_element_number(&words) {
+    if let Some(id) = parse_direct_element_number(words) {
         let snap_id = snap.map(|s| s.snapshot_id).unwrap_or(0);
         return finish(
             vec![Action::Press {
@@ -166,44 +181,56 @@ pub fn parse_tier0_command(
         );
     }
 
-    // 3. Direct literal typing ("type hello world") or targeted field entry ("type hello world into search [and submit]")
-    if let Some(first) = words.first() {
-        if (*first == "type" || *first == "enter" || *first == "dictate") && words.len() >= 2 {
+    // 3. Direct literal typing ("type hello world [and enter]") or targeted field entry
+    //    ("type hello world into search [and submit]")
+    if let Some(first) = raw_words.first() {
+        if (*first == "type" || *first == "enter" || *first == "dictate") && raw_words.len() >= 2 {
             if let Some(rest) = strip_leading_word(trimmed) {
                 if let Some((text_part, target_part, submit)) = split_type_into(&rest) {
                     if let Some(s) = snap {
-                        let q = normalize_label(&target_part);
-                        let exact: Vec<u32> = s
-                            .elements
-                            .iter()
-                            .filter(|e| normalize_label(&e.name) == q)
-                            .map(|e| e.id)
-                            .collect();
-                        if exact.len() == 1 {
+                        if let Some((el_id, matched_name)) =
+                            find_unique_element_match(s, &target_part, true)
+                        {
                             return finish(
                                 vec![Action::SetValue {
                                     snapshot_id: s.snapshot_id,
-                                    element_id: exact[0],
+                                    element_id: el_id,
                                     text: text_part,
                                     submit,
                                 }],
                                 None,
-                                &format!("direct set_value reflex -> #{} ('{q}', submit={submit})", exact[0]),
+                                &format!(
+                                    "direct set_value reflex -> #{el_id} ('{matched_name}', submit={submit})"
+                                ),
                             );
                         }
                     }
                 } else if *first != "enter" && !rest.is_empty() {
-                    return finish(
-                        vec![Action::TypeText { text: rest }],
-                        None,
-                        "direct type_text reflex",
-                    );
+                    let (clean_text, submit) = strip_trailing_submit(&rest);
+                    if !clean_text.is_empty() {
+                        let mut acts = vec![Action::TypeText { text: clean_text }];
+                        if submit {
+                            acts.push(Action::Wait { ms: 20 });
+                            acts.push(Action::KeyChord {
+                                keys: vec!["enter".into()],
+                            });
+                        }
+                        return finish(
+                            acts,
+                            None,
+                            if submit {
+                                "direct type_text + enter reflex"
+                            } else {
+                                "direct type_text reflex"
+                            },
+                        );
+                    }
                 }
             }
         }
     }
 
-    // 4. Directional scrolls ("scroll down", "scroll up 5", "down three", "page down", "page up")
+    // 4. Directional scrolls ("scroll down", "scroll up 5", "scroll down a lot", "page down", "page up")
     if joined == "page down" {
         return finish(
             vec![Action::KeyChord {
@@ -222,7 +249,7 @@ pub fn parse_tier0_command(
             "page_up reflex",
         );
     }
-    if let Some((dx, dy)) = parse_scroll_reflex(&words, feel.scroll_step_lines.max(1)) {
+    if let Some((dx, dy)) = parse_scroll_reflex(words, feel.scroll_step_lines.max(1)) {
         return finish(
             vec![Action::Scroll {
                 dx,
@@ -236,7 +263,7 @@ pub fn parse_tier0_command(
     }
 
     // 5. Directional pointer nudges ("nudge left", "move right 3", "left", "right")
-    if let Some((dx, dy)) = parse_nudge_reflex(&words, feel.nudge_step_px.max(8)) {
+    if let Some((dx, dy)) = parse_nudge_reflex(words, feel.nudge_step_px.max(8)) {
         return finish(
             vec![Action::PointerMoveRel { dx, dy }],
             None,
@@ -244,41 +271,86 @@ pub fn parse_tier0_command(
         );
     }
 
-    // 6. Common keyboard chord reflexes
+    // 5b. Native OS window management ("minimize explorer", "minimize", "maximize chrome",
+    //     "restore explorer", "close window", "close notepad")
+    if let Some((op, target)) = parse_window_control_reflex(&joined) {
+        let rationale = match &target {
+            Some(t) => format!("native window control reflex -> {op:?} '{t}'"),
+            None => format!("native window control reflex -> {op:?} active window"),
+        };
+        return finish(
+            vec![Action::WindowControl { op, target }],
+            None,
+            &rationale,
+        );
+    }
+
+    // 6. Common keyboard chord / media / window reflexes
     if let Some(keys) = parse_chord_reflex(&joined) {
         return finish(vec![Action::KeyChord { keys }], None, "keyboard shortcut reflex");
     }
 
-    // 7. Exact unique visible `#N` UI element name match ("click explorer", "open settings", "explorer")
+    // 7. Visible `#N` UI element name match (exact -> prefix -> unique whole-word containment)
+    //    Handles phrasing like "click on the settings button", "press search", "open explorer".
     if let Some(s) = snap {
         let query = joined
             .strip_prefix("click ")
             .or_else(|| joined.strip_prefix("press "))
+            .or_else(|| joined.strip_prefix("tap "))
+            .or_else(|| joined.strip_prefix("hit "))
             .or_else(|| joined.strip_prefix("open "))
             .or_else(|| joined.strip_prefix("select "))
             .or_else(|| joined.strip_prefix("toggle "))
             .or_else(|| joined.strip_prefix("focus "))
+            .or_else(|| joined.strip_prefix("switch to "))
+            .or_else(|| joined.strip_prefix("go to "))
             .unwrap_or(&joined)
             .trim();
 
-        if query.len() >= 2 {
-            let exact: Vec<u32> = s
-                .elements
-                .iter()
-                .filter(|e| normalize_label(&e.name) == query)
-                .map(|e| e.id)
-                .collect();
-            if exact.len() == 1 {
-                return finish(
-                    vec![Action::Press {
-                        snapshot_id: s.snapshot_id,
-                        element_id: exact[0],
-                    }],
-                    None,
-                    &format!("unique exact UI label reflex -> #{} ('{query}')", exact[0]),
-                );
-            }
+        if let Some((el_id, matched_name)) = find_unique_element_match(s, query, false) {
+            return finish(
+                vec![Action::Press {
+                    snapshot_id: s.snapshot_id,
+                    element_id: el_id,
+                }],
+                None,
+                &format!("UI label reflex -> #{el_id} ('{matched_name}')"),
+            );
         }
+    }
+
+    // 7b. Focus/switch to an already-open desktop window by app/title ("switch to chrome", "focus explorer", "bring up discord")
+    if let Some(target) = parse_window_focus_reflex(&joined) {
+        return finish(
+            vec![Action::WindowControl {
+                op: WindowOp::Focus,
+                target: Some(target.clone()),
+            }],
+            None,
+            &format!("native window focus reflex -> '{target}'"),
+        );
+    }
+
+    // 8. Fast desktop app launcher ("open chrome", "open notepad", "launch calculator")
+    //    Runs AFTER DOM lookup so "open settings" inside an app still clicks its own Settings button first.
+    if let Some(app_query) = parse_app_launch_reflex(&joined) {
+        return finish(
+            vec![
+                Action::KeyChord {
+                    keys: vec!["win".into()],
+                },
+                Action::Wait { ms: 240 },
+                Action::TypeText {
+                    text: app_query.clone(),
+                },
+                Action::Wait { ms: 280 },
+                Action::KeyChord {
+                    keys: vec!["enter".into()],
+                },
+            ],
+            None,
+            &format!("desktop app launch reflex -> '{app_query}'"),
+        );
     }
 
     None
@@ -672,8 +744,65 @@ fn parse_direct_element_number(words: &[&str]) -> Option<u32> {
     }
 }
 
+fn strip_polite_wrappers<'a>(mut words: &'a [&'a str]) -> &'a [&'a str] {
+    loop {
+        let before = words.len();
+        words = match words {
+            ["hey", "event", "horizon", rest @ ..] => rest,
+            ["event", "horizon", rest @ ..] => rest,
+            ["go", "ahead", "and", rest @ ..] => rest,
+            ["can", "you", rest @ ..] => rest,
+            ["could", "you", rest @ ..] => rest,
+            ["would", "you", rest @ ..] => rest,
+            ["hey", rest @ ..]
+            | ["please", rest @ ..]
+            | ["okay", rest @ ..]
+            | ["ok", rest @ ..]
+            | ["just", rest @ ..]
+            | ["now", rest @ ..] => rest,
+            _ => words,
+        };
+        if words.len() == before {
+            break;
+        }
+    }
+    while let Some(&"please") = words.last() {
+        words = &words[..words.len() - 1];
+    }
+    words
+}
+
+fn parse_click_here_reflex(joined: &str) -> Option<(MouseButton, u8, &'static str)> {
+    match joined {
+        "click" | "left click" | "click here" | "click there" | "tap" => {
+            Some((MouseButton::Left, 1, "left click at cursor reflex"))
+        }
+        "double click" | "double click here" | "doubleclick" => {
+            Some((MouseButton::Left, 2, "double click at cursor reflex"))
+        }
+        "right click" | "right click here" | "rightclick" | "context menu" => {
+            Some((MouseButton::Right, 1, "right click at cursor reflex"))
+        }
+        "middle click" | "middle click here" => {
+            Some((MouseButton::Middle, 1, "middle click at cursor reflex"))
+        }
+        _ => None,
+    }
+}
+
 fn parse_scroll_reflex(words: &[&str], default_lines: i32) -> Option<(i32, i32)> {
     let (dir, rest) = match words {
+        ["scroll", "way", d, tail @ ..] => {
+            let count = (default_lines * 3).clamp(3, 30);
+            let _ = tail;
+            return match *d {
+                "down" => Some((0, count)),
+                "up" => Some((0, -count)),
+                "right" => Some((count, 0)),
+                "left" => Some((-count, 0)),
+                _ => None,
+            };
+        }
         ["scroll", d, tail @ ..] => (*d, tail),
         ["down"] => ("down", &[][..]),
         ["up"] => ("up", &[][..]),
@@ -682,12 +811,16 @@ fn parse_scroll_reflex(words: &[&str], default_lines: i32) -> Option<(i32, i32)>
         _ => return None,
     };
 
-    let count = rest
-        .first()
-        .and_then(|t| parse_small_number(t))
-        .map(|n| n as i32)
-        .unwrap_or(default_lines)
-        .clamp(1, 30);
+    let count = match rest {
+        ["a", "lot"] | ["more"] | ["fast"] | ["hard"] | ["far"] => (default_lines * 3).clamp(3, 30),
+        ["a", "little"] | ["a", "bit"] | ["slightly"] => (default_lines / 2).max(1),
+        [n, ..] if parse_small_number(n).is_some() => {
+            (parse_small_number(n).unwrap() as i32).clamp(1, 30)
+        }
+        [] => default_lines.clamp(1, 30),
+        ["lines"] | ["line"] | ["notches"] | ["steps"] => default_lines.clamp(1, 30),
+        _ => return None,
+    };
 
     match dir {
         "down" => Some((0, count)),
@@ -700,6 +833,7 @@ fn parse_scroll_reflex(words: &[&str], default_lines: i32) -> Option<(i32, i32)>
 
 fn parse_nudge_reflex(words: &[&str], step_px: i32) -> Option<(i32, i32)> {
     let (dir, rest) = match words {
+        ["move", "cursor", d, tail @ ..] | ["move", "mouse", d, tail @ ..] => (*d, tail),
         ["nudge", d, tail @ ..] | ["move", d, tail @ ..] => (*d, tail),
         ["left"] => ("left", &[][..]),
         ["right"] => ("right", &[][..]),
@@ -723,11 +857,17 @@ fn parse_nudge_reflex(words: &[&str], step_px: i32) -> Option<(i32, i32)> {
 
 fn parse_chord_reflex(joined: &str) -> Option<Vec<String>> {
     let keys: &[&str] = match joined {
-        "enter" | "return" | "submit" => &["enter"],
-        "escape" | "esc" => &["escape"],
-        "tab" => &["tab"],
-        "space" => &["space"],
-        "backspace" => &["backspace"],
+        "enter" | "return" | "submit" | "press enter" | "hit enter" | "press return" => &["enter"],
+        "escape" | "esc" | "press escape" | "hit escape" => &["escape"],
+        "tab" | "press tab" | "next field" => &["tab"],
+        "shift tab" | "previous field" | "prev field" => &["shift", "tab"],
+        "space" | "spacebar" | "press space" | "hit space" => &["space"],
+        "backspace" | "press backspace" => &["backspace"],
+        "delete" | "delete that" | "press delete" => &["delete"],
+        "home" => &["home"],
+        "end" => &["end"],
+        "scroll to top" | "scroll top" | "go to top" | "top of page" => &["ctrl", "home"],
+        "scroll to bottom" | "scroll bottom" | "go to bottom" | "bottom of page" => &["ctrl", "end"],
         "undo" | "undo that" => &["ctrl", "z"],
         "redo" | "redo that" => &["ctrl", "y"],
         "copy" | "copy that" => &["ctrl", "c"],
@@ -735,25 +875,309 @@ fn parse_chord_reflex(joined: &str) -> Option<Vec<String>> {
         "cut" | "cut that" => &["ctrl", "x"],
         "select all" => &["ctrl", "a"],
         "save" | "save file" => &["ctrl", "s"],
-        "find" | "search page" => &["ctrl", "f"],
-        "next tab" | "tab right" => &["ctrl", "tab"],
-        "previous tab" | "prev tab" | "tab left" => &["ctrl", "shift", "tab"],
-        "new tab" => &["ctrl", "t"],
-        "close tab" => &["ctrl", "w"],
+        "find" | "search page" | "find on page" => &["ctrl", "f"],
+        "next tab" | "tab right" | "switch tab" => &["ctrl", "tab"],
+        "previous tab" | "prev tab" | "tab left" | "last tab" => &["ctrl", "shift", "tab"],
+        "new tab" | "open new tab" => &["ctrl", "t"],
+        "close tab" | "close this tab" => &["ctrl", "w"],
+        "new window" | "open new window" => &["ctrl", "n"],
+        "show desktop" | "minimize all" => &["win", "d"],
+        "snap left" | "window left" => &["win", "left"],
+        "snap right" | "window right" => &["win", "right"],
+        "start menu" | "open start" | "windows key" => &["win"],
+        "task view" | "show all windows" => &["win", "tab"],
+        "screenshot" | "take screenshot" | "snip" => &["win", "shift", "s"],
+        "task manager" | "open task manager" => &["ctrl", "shift", "esc"],
         "back" | "go back" => &["alt", "left"],
         "forward" | "go forward" => &["alt", "right"],
-        "refresh" | "reload" => &["ctrl", "r"],
+        "refresh" | "reload" | "refresh page" | "reload page" => &["ctrl", "r"],
         "switch window" | "alt tab" => &["alt", "tab"],
-        "reopen tab" => &["ctrl", "shift", "t"],
-        "address bar" | "url bar" => &["ctrl", "l"],
+        "reopen tab" | "undo close tab" => &["ctrl", "shift", "t"],
+        "address bar" | "url bar" | "focus address bar" => &["ctrl", "l"],
         "fullscreen" | "full screen" => &["f11"],
-        "arrow left" | "press left" => &["left"],
-        "arrow right" | "press right" => &["right"],
-        "arrow up" | "press up" => &["up"],
-        "arrow down" | "press down" => &["down"],
+        "zoom in" => &["ctrl", "+"],
+        "zoom out" => &["ctrl", "-"],
+        "reset zoom" | "normal zoom" => &["ctrl", "0"],
+        "volume up" | "turn volume up" | "louder" => &["volume_up"],
+        "volume down" | "turn volume down" | "quieter" => &["volume_down"],
+        "mute" | "unmute" | "mute audio" | "toggle mute" => &["volume_mute"],
+        "play pause" | "pause music" | "play music" | "pause media" | "resume media" => {
+            &["media_play_pause"]
+        }
+        "next track" | "next song" | "skip song" => &["media_next"],
+        "previous track" | "prev track" | "previous song" => &["media_prev"],
+        "arrow left" | "press left" | "hit left" => &["left"],
+        "arrow right" | "press right" | "hit right" => &["right"],
+        "arrow up" | "press up" | "hit up" => &["up"],
+        "arrow down" | "press down" | "hit down" => &["down"],
         _ => return None,
     };
     Some(keys.iter().map(|s| (*s).to_string()).collect())
+}
+
+fn strip_trailing_submit(rest: &str) -> (String, bool) {
+    let lower = rest.to_ascii_lowercase();
+    for suffix in [" and submit", " and enter", " then submit", " then enter"] {
+        if lower.ends_with(suffix) {
+            let cut = rest.len() - suffix.len();
+            return (rest[..cut].trim().to_string(), true);
+        }
+    }
+    (rest.trim().to_string(), false)
+}
+
+fn clean_ui_query(raw: &str) -> String {
+    let mut q = normalize_label(raw);
+    for pre in ["on the ", "to the ", "at the ", "the ", "on ", "to ", "at "] {
+        if let Some(stripped) = q.strip_prefix(pre) {
+            if stripped.len() >= 2 {
+                q = stripped.to_string();
+                break;
+            }
+        }
+    }
+    for suf in [
+        " button", " tab", " link", " icon", " box", " bar", " field", " input", " menu", " item",
+    ] {
+        if let Some(stripped) = q.strip_suffix(suf) {
+            if stripped.len() >= 2 {
+                q = stripped.to_string();
+                break;
+            }
+        }
+    }
+    q
+}
+
+fn contains_whole_words(haystack: &str, needle: &str) -> bool {
+    if haystack == needle {
+        return true;
+    }
+    let h_words: Vec<&str> = haystack.split_whitespace().collect();
+    let n_words: Vec<&str> = needle.split_whitespace().collect();
+    if n_words.is_empty() || n_words.len() > h_words.len() {
+        return false;
+    }
+    h_words.windows(n_words.len()).any(|w| w == n_words.as_slice())
+}
+
+fn find_unique_element_match(
+    snap: &UiSnapshot,
+    raw_query: &str,
+    prefer_inputs: bool,
+) -> Option<(u32, String)> {
+    let q = clean_ui_query(raw_query);
+    if q.len() < 2 {
+        return None;
+    }
+
+    let match_subset = |only_inputs: bool| -> Option<(u32, String)> {
+        let cands: Vec<(u32, String, String)> = snap
+            .elements
+            .iter()
+            .filter(|e| {
+                !only_inputs
+                    || e.role == "textbox"
+                    || e.role == "combobox"
+                    || e.actions.iter().any(|a| a == "set_value")
+            })
+            .filter_map(|e| {
+                let norm = normalize_label(&e.name);
+                if norm.is_empty() {
+                    None
+                } else {
+                    Some((e.id, e.name.clone(), norm))
+                }
+            })
+            .collect();
+
+        // Pass 1: exact normalized match
+        let exact: Vec<_> = cands.iter().filter(|(_, _, n)| n == &q).collect();
+        if exact.len() == 1 {
+            return Some((exact[0].0, exact[0].1.clone()));
+        }
+
+        // Pass 2: prefix word-boundary match ("settings" -> "settings and more")
+        let prefix_pat = format!("{q} ");
+        let prefix: Vec<_> = cands
+            .iter()
+            .filter(|(_, _, n)| n.starts_with(&prefix_pat))
+            .collect();
+        if prefix.len() == 1 {
+            return Some((prefix[0].0, prefix[0].1.clone()));
+        }
+
+        // Pass 3: unique whole-word containment ("search" -> "address and search bar")
+        if q.len() >= 3 {
+            let word_hits: Vec<_> = cands
+                .iter()
+                .filter(|(_, _, n)| contains_whole_words(n, &q))
+                .collect();
+            if word_hits.len() == 1 {
+                return Some((word_hits[0].0, word_hits[0].1.clone()));
+            }
+        }
+        None
+    };
+
+    if prefer_inputs {
+        if let Some(hit) = match_subset(true) {
+            return Some(hit);
+        }
+    }
+    match_subset(false)
+}
+
+fn clean_window_target(raw: &str) -> Option<String> {
+    let mut s = raw.trim();
+    for pre in ["the ", "my "] {
+        if let Some(rest) = s.strip_prefix(pre) {
+            s = rest.trim();
+        }
+    }
+    for suf in [" window", " app", " application"] {
+        if let Some(rest) = s.strip_suffix(suf) {
+            s = rest.trim();
+        }
+    }
+    if s.is_empty()
+        || matches!(s, "this" | "current" | "active" | "it" | "window" | "app")
+    {
+        None
+    } else {
+        Some(s.to_string())
+    }
+}
+
+fn parse_window_control_reflex(joined: &str) -> Option<(WindowOp, Option<String>)> {
+    if matches!(
+        joined,
+        "minimize" | "minimize window" | "minimize this" | "minimize this window" | "minimize it"
+    ) {
+        return Some((WindowOp::Minimize, None));
+    }
+    if let Some(rest) = joined.strip_prefix("minimize ") {
+        if rest != "all" && rest != "everything" {
+            return Some((WindowOp::Minimize, clean_window_target(rest)));
+        }
+    }
+
+    if matches!(
+        joined,
+        "maximize" | "maximize window" | "maximize this" | "maximize this window" | "maximize it"
+    ) {
+        return Some((WindowOp::Maximize, None));
+    }
+    if let Some(rest) = joined.strip_prefix("maximize ") {
+        return Some((WindowOp::Maximize, clean_window_target(rest)));
+    }
+
+    if matches!(
+        joined,
+        "restore"
+            | "unmaximize"
+            | "unminimize"
+            | "restore window"
+            | "restore this window"
+            | "unmaximize window"
+    ) {
+        return Some((WindowOp::Restore, None));
+    }
+    if let Some(rest) = joined
+        .strip_prefix("restore ")
+        .or_else(|| joined.strip_prefix("unminimize "))
+        .or_else(|| joined.strip_prefix("unmaximize "))
+    {
+        return Some((WindowOp::Restore, clean_window_target(rest)));
+    }
+
+    if matches!(
+        joined,
+        "close window" | "close this window" | "quit app" | "exit app" | "close app"
+    ) {
+        return Some((WindowOp::Close, None));
+    }
+    if let Some(rest) = joined
+        .strip_prefix("close ")
+        .or_else(|| joined.strip_prefix("quit "))
+        .or_else(|| joined.strip_prefix("exit "))
+    {
+        // Keep browser tab chords ("close tab", "close this tab") untouched
+        if rest == "tab" || rest == "this tab" {
+            return None;
+        }
+        let is_explicit_window = rest.ends_with(" window") || rest.ends_with(" app");
+        let cleaned = clean_window_target(rest)?;
+        let is_known = canonical_app_name(&cleaned).is_some()
+            || matches!(cleaned.as_str(), "explorer" | "browser" | "code");
+        if is_explicit_window || is_known || joined.starts_with("quit ") || joined.starts_with("exit ") {
+            return Some((WindowOp::Close, Some(cleaned)));
+        }
+    }
+
+    None
+}
+
+fn parse_window_focus_reflex(joined: &str) -> Option<String> {
+    let rest = joined
+        .strip_prefix("switch to ")
+        .or_else(|| joined.strip_prefix("focus "))
+        .or_else(|| joined.strip_prefix("bring up "))
+        .or_else(|| joined.strip_prefix("show window "))?;
+    let cleaned = clean_window_target(rest)?;
+    let wc = cleaned.split_whitespace().count();
+    if wc <= 3 {
+        Some(cleaned)
+    } else {
+        None
+    }
+}
+
+fn parse_app_launch_reflex(joined: &str) -> Option<String> {
+    if let Some(rest) = joined.strip_prefix("launch ") {
+        let app = rest.trim();
+        let wc = app.split_whitespace().count();
+        if !app.is_empty() && wc <= 3 {
+            return Some(canonical_app_name(app).unwrap_or(app).to_string());
+        }
+    }
+    if let Some(rest) = joined.strip_prefix("open ") {
+        let app = rest.trim().strip_prefix("the ").unwrap_or(rest.trim());
+        if let Some(canon) = canonical_app_name(app) {
+            return Some(canon.to_string());
+        }
+    }
+    None
+}
+
+fn canonical_app_name(name: &str) -> Option<&'static str> {
+    match name {
+        "chrome" | "google chrome" => Some("Google Chrome"),
+        "edge" | "microsoft edge" => Some("Microsoft Edge"),
+        "firefox" => Some("Firefox"),
+        "notepad" => Some("Notepad"),
+        "calculator" | "calc" => Some("Calculator"),
+        "terminal" | "windows terminal" => Some("Terminal"),
+        "powershell" => Some("PowerShell"),
+        "cmd" | "command prompt" => Some("Command Prompt"),
+        "file explorer" | "files" => Some("File Explorer"),
+        "vs code" | "vscode" | "visual studio code" => Some("Visual Studio Code"),
+        "spotify" => Some("Spotify"),
+        "discord" => Some("Discord"),
+        "slack" => Some("Slack"),
+        "steam" => Some("Steam"),
+        "paint" => Some("Paint"),
+        "snipping tool" => Some("Snipping Tool"),
+        "windows settings" | "system settings" | "settings" => Some("Settings"),
+        "word" | "microsoft word" => Some("Word"),
+        "excel" | "microsoft excel" => Some("Excel"),
+        "powerpoint" => Some("PowerPoint"),
+        "outlook" => Some("Outlook"),
+        "obs" | "obs studio" => Some("OBS Studio"),
+        "blender" => Some("Blender"),
+        "vlc" => Some("VLC"),
+        _ => None,
+    }
 }
 
 fn strip_leading_word(s: &str) -> Option<String> {
@@ -879,5 +1303,148 @@ mod tests {
         let kw = extract_bias_keywords(Some(&snap), 64);
         assert!(kw.iter().any(|k| k == "Explorer"));
         assert!(!kw.iter().any(|k| k == "Password"));
+    }
+
+    #[test]
+    fn tier0_handles_polite_wrappers_click_here_fuzzy_labels_and_app_launch() {
+        let mut snap = sample_snap();
+        snap.elements.push(UiElement {
+            id: 3,
+            role: "button".into(),
+            name: "Settings and more".into(),
+            bounds: Rect { x: 1850, y: 12, w: 36, h: 32 },
+            actions: vec!["press".into()],
+            focused: false,
+            enabled: true,
+            sensitive: false,
+        });
+        snap.elements.push(UiElement {
+            id: 4,
+            role: "textbox".into(),
+            name: "Address and search bar".into(),
+            bounds: Rect { x: 240, y: 12, w: 600, h: 32 },
+            actions: vec!["set_value".into()],
+            focused: false,
+            enabled: true,
+            sensitive: false,
+        });
+        let feel = FeelConfig::default();
+
+        // Polite wrappers stripped cleanly
+        let s1 = parse_tier0_command("hey could you scroll down 4 please", Some(&snap), &feel).unwrap();
+        assert_eq!(
+            s1.actions[0],
+            Action::Scroll {
+                dx: 0,
+                dy: 4,
+                unit: ScrollUnit::Line,
+                at: None
+            }
+        );
+
+        // Direct cursor clicks
+        let c1 = parse_tier0_command("click", Some(&snap), &feel).unwrap();
+        assert_eq!(
+            c1.special,
+            Some(SpecialCommand::ClickHere {
+                button: MouseButton::Left,
+                count: 1
+            })
+        );
+        let c2 = parse_tier0_command("double click", Some(&snap), &feel).unwrap();
+        assert_eq!(
+            c2.special,
+            Some(SpecialCommand::ClickHere {
+                button: MouseButton::Left,
+                count: 2
+            })
+        );
+        let c3 = parse_tier0_command("right click here", Some(&snap), &feel).unwrap();
+        assert_eq!(
+            c3.special,
+            Some(SpecialCommand::ClickHere {
+                button: MouseButton::Right,
+                count: 1
+            })
+        );
+
+        // Fuzzy word-boundary UI matching with conversational wrappers ("click on the settings button")
+        let f1 = parse_tier0_command("please click on the settings button", Some(&snap), &feel).unwrap();
+        assert_eq!(f1.actions[0], Action::Press { snapshot_id: 5, element_id: 3 });
+
+        // Targeted typing into fuzzy-matched input ("type rust into search and submit")
+        let t1 = parse_tier0_command("type rust into search and submit", Some(&snap), &feel).unwrap();
+        assert_eq!(
+            t1.actions[0],
+            Action::SetValue {
+                snapshot_id: 5,
+                element_id: 4,
+                text: "rust".into(),
+                submit: true
+            }
+        );
+
+        // Direct typing + submit ("type hello world and enter")
+        let t2 = parse_tier0_command("type hello world and enter", Some(&snap), &feel).unwrap();
+        assert_eq!(t2.actions.len(), 3);
+        assert_eq!(t2.actions[0], Action::TypeText { text: "hello world".into() });
+        assert_eq!(t2.actions[2], Action::KeyChord { keys: vec!["enter".into()] });
+
+        // Desktop app launch fallback when target is not in current DOM
+        let app = parse_tier0_command("open notepad", Some(&snap), &feel).unwrap();
+        assert_eq!(app.actions[0], Action::KeyChord { keys: vec!["win".into()] });
+        assert_eq!(app.actions[2], Action::TypeText { text: "Notepad".into() });
+        assert_eq!(app.actions[4], Action::KeyChord { keys: vec!["enter".into()] });
+
+        // Basic media & zoom controls
+        let z = parse_tier0_command("zoom in", Some(&snap), &feel).unwrap();
+        assert_eq!(z.actions[0], Action::KeyChord { keys: vec!["ctrl".into(), "+".into()] });
+        let vol = parse_tier0_command("mute", Some(&snap), &feel).unwrap();
+        assert_eq!(vol.actions[0], Action::KeyChord { keys: vec!["volume_mute".into()] });
+
+        // Native OS window management ("minimize explorer", "maximize", "restore chrome", "close notepad", "switch to discord")
+        let w1 = parse_tier0_command("minimize explorer", Some(&snap), &feel).unwrap();
+        assert_eq!(
+            w1.actions[0],
+            Action::WindowControl {
+                op: WindowOp::Minimize,
+                target: Some("explorer".into()),
+            }
+        );
+        let w2 = parse_tier0_command("minimize", Some(&snap), &feel).unwrap();
+        assert_eq!(
+            w2.actions[0],
+            Action::WindowControl {
+                op: WindowOp::Minimize,
+                target: None,
+            }
+        );
+        let w3 = parse_tier0_command("maximize chrome", Some(&snap), &feel).unwrap();
+        assert_eq!(
+            w3.actions[0],
+            Action::WindowControl {
+                op: WindowOp::Maximize,
+                target: Some("chrome".into()),
+            }
+        );
+        let w4 = parse_tier0_command("close notepad", Some(&snap), &feel).unwrap();
+        assert_eq!(
+            w4.actions[0],
+            Action::WindowControl {
+                op: WindowOp::Close,
+                target: Some("notepad".into()),
+            }
+        );
+        let w5 = parse_tier0_command("switch to discord", Some(&snap), &feel).unwrap();
+        assert_eq!(
+            w5.actions[0],
+            Action::WindowControl {
+                op: WindowOp::Focus,
+                target: Some("discord".into()),
+            }
+        );
+        // "close tab" must still route to Ctrl+W, NOT WindowControl::Close
+        let tab = parse_tier0_command("close tab", Some(&snap), &feel).unwrap();
+        assert_eq!(tab.actions[0], Action::KeyChord { keys: vec!["ctrl".into(), "w".into()] });
     }
 }

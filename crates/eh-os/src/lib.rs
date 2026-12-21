@@ -9,7 +9,7 @@ use std::time::Duration;
 
 use eh_core::{
     DirtyTileMask, ElementRef, MouseButton, OsCapabilities, Rect, ScrollUnit, UiSnapshot,
-    WindowInfo,
+    WindowInfo, WindowOp,
 };
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
@@ -131,6 +131,10 @@ pub enum LowLevelEvent {
     FocusWindow {
         window_id: String,
     },
+    WindowControl {
+        op: WindowOp,
+        target: Option<String>,
+    },
 }
 
 /// Core synchronous-friendly cross-OS trait executed on a dedicated OS worker thread.
@@ -162,6 +166,16 @@ pub trait OsBackend: Send {
     fn inject(&mut self, event: LowLevelEvent) -> Result<(), OsError>;
 
     fn release_all_inputs(&mut self) -> Result<(), OsError>;
+
+    /// Return the current physical desktop mouse cursor coordinates, if supported by the OS backend.
+    fn cursor_position(&self) -> Option<(i32, i32)> {
+        None
+    }
+
+    /// Enumerate visible open top-level desktop windows (excluding Event Horizon's own UI).
+    fn list_windows(&self) -> Vec<WindowInfo> {
+        Vec::new()
+    }
 }
 
 /// Create the default native `OsBackend` for the current platform.

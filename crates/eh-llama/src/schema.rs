@@ -1,7 +1,7 @@
 //! Grammar-constrained JSON schema, prompt builder, and strict canonical `Action` parser
 //! for Tier 2 local intelligence (Ternary Bonsai 2.5 27B).
 
-use eh_core::{Action, MouseButton, ScrollUnit, UiSnapshot};
+use eh_core::{Action, MouseButton, ScrollUnit, UiSnapshot, WindowOp};
 use eh_proto::validate_action;
 use serde::Deserialize;
 use serde_json::{json, Value};
@@ -56,12 +56,15 @@ pub fn tier2_response_format() -> Value {
                                         "scroll",
                                         "key_chord",
                                         "type_text",
+                                        "window_control",
                                         "wait"
                                     ]
                                 },
                                 "elementId": { "type": "integer", "minimum": 1 },
                                 "text": { "type": "string" },
                                 "submit": { "type": "boolean" },
+                                "op": { "type": "string", "enum": ["focus", "minimize", "maximize", "restore", "close"] },
+                                "target": { "type": "string" },
                                 "x": { "type": "integer" },
                                 "y": { "type": "integer" },
                                 "button": { "type": "string", "enum": ["left", "right", "middle"] },
@@ -98,9 +101,9 @@ pub const TIER2_SYSTEM_PROMPT: &str = concat!(
     "You are Event Horizon Tier 2 desktop controller. Reply with ONE minified single-line JSON object ONLY (no newlines, markdown, or unused keys; rationale <=3 words).\n",
     "Example: {\"decision\":\"actions\",\"confidence\":0.95,\"rationale\":\"slide left\",\"actions\":[{\"kind\":\"key_chord\",\"keys\":[\"left\"]}]}\n",
     "Decisions: \"actions\"|\"need_vision\"|\"complete\"|\"ask_user\"|\"escalate\".\n",
-    "Action kinds: press(elementId) | set_value(elementId,text,submit) | pointer_click(x,y,button,count) | scroll(dx,dy) | key_chord(keys) | type_text(text) | wait(ms).\n",
+    "Action kinds: press(elementId) | set_value(elementId,text,submit) | pointer_click(x,y,button,count) | scroll(dx,dy) | key_chord(keys) | type_text(text) | window_control(op,target?) | wait(ms).\n",
     "Rules:\n",
-    "1. Prefer press/set_value with #N when listed; never invent IDs.\n",
+    "1. Prefer window_control(op=\"focus\"|\"minimize\"|\"maximize\"|\"restore\"|\"close\", target=\"explorer\"/app) for any window operation, and press/set_value with #N when listed; never invent IDs.\n",
     "2. If NO screenshot is attached and you must see visuals (game board like 2048, canvas, image, video, missing target), return {\"decision\":\"need_vision\",\"confidence\":1.0,\"rationale\":\"need screenshot\",\"actions\":[]}.\n",
     "3. With a screenshot, use pointer_click (0..1000 norm coords in clean mode) or key_chord (e.g. [\"left\"],[\"down\"],[\"right\"],[\"up\"]).\n",
     "4. Emit 1-3 steps (1 smart move/turn for turn-based games like 2048). NEVER repeat any action listed under BLOCKED.\n",
@@ -373,6 +376,10 @@ struct RawTier2Action {
     #[serde(default)]
     key: Option<String>,
     #[serde(default)]
+    op: Option<String>,
+    #[serde(default)]
+    target: Option<String>,
+    #[serde(default)]
     ms: Option<u32>,
 }
 
@@ -537,12 +544,57 @@ fn convert_action(
             at: None,
         }),
         "key_chord" | "key_press" | "press_key" | "key" => {
-            let keys = raw
+            let raw_keys = raw
                 .keys
                 .filter(|k| !k.is_empty())
                 .or_else(|| raw.key.filter(|k| !k.trim().is_empty()).map(|k| vec![k]))
                 .ok_or_else(|| LlmError::InvalidOutput("key_chord missing keys".into()))?;
+            // Auto-split combined chord notation like ["Win+Down"] or ["Ctrl+Shift+T"] while preserving literal "+"
+            let mut keys = Vec::with_capacity(raw_keys.len());
+            for item in raw_keys {
+                let t = item.trim();
+                if t == "+" {
+                    keys.push("+".into());
+                } else if t.contains('+') {
+                    for part in t.split('+') {
+                        let p = part.trim();
+                        if !p.is_empty() {
+                            keys.push(p.to_string());
+                        }
+                    }
+                } else if !t.is_empty() {
+                    keys.push(t.to_string());
+                }
+            }
+            if keys.is_empty() {
+                return Err(LlmError::InvalidOutput("key_chord resolved to empty keys".into()));
+            }
             Ok(Action::KeyChord { keys })
+        }
+        "window_control" | "window" => {
+            let op_str = raw
+                .op
+                .as_deref()
+                .ok_or_else(|| LlmError::InvalidOutput("window_control missing op".into()))?
+                .trim()
+                .to_ascii_lowercase();
+            let op = match op_str.as_str() {
+                "focus" | "activate" | "switch" => WindowOp::Focus,
+                "minimize" | "min" => WindowOp::Minimize,
+                "maximize" | "max" => WindowOp::Maximize,
+                "restore" | "unmaximize" | "unminimize" => WindowOp::Restore,
+                "close" | "quit" => WindowOp::Close,
+                other => {
+                    return Err(LlmError::InvalidOutput(format!(
+                        "unsupported window_control op '{other}'"
+                    )))
+                }
+            };
+            let target = raw
+                .target
+                .map(|s| s.trim().to_string())
+                .filter(|s| !s.is_empty());
+            Ok(Action::WindowControl { op, target })
         }
         "type_text" => Ok(Action::TypeText {
             text: raw.text.unwrap_or_default(),
@@ -642,6 +694,23 @@ mod tests {
             vec![Action::KeyChord {
                 keys: vec!["ArrowLeft".into()]
             }]
+        );
+
+        // Combined chord strings like "Win+Down" auto-split cleanly, and window_control parses natively
+        let raw_combo = r#"{"decision":"actions","confidence":0.92,"rationale":"minimize explorer","actions":[{"kind":"window_control","op":"minimize","target":"explorer"},{"kind":"key_chord","keys":["Ctrl+Shift+T"]}]}"#;
+        let plan_combo = parse_tier2_output(raw_combo, None, None).unwrap();
+        assert_eq!(
+            plan_combo.actions[0],
+            Action::WindowControl {
+                op: WindowOp::Minimize,
+                target: Some("explorer".into())
+            }
+        );
+        assert_eq!(
+            plan_combo.actions[1],
+            Action::KeyChord {
+                keys: vec!["Ctrl".into(), "Shift".into(), "T".into()]
+            }
         );
     }
 }

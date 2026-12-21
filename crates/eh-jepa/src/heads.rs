@@ -1224,7 +1224,9 @@ pub fn action_to_sian_encoding(
             };
             (at_idx, [u, v, 0.0, 0.0, 0.0, log_dt])
         }
-        Action::FocusWindow { .. } => (10, [0.5, 0.5, 0.0, 0.0, 0.0, log_dt]),
+        Action::FocusWindow { .. } | Action::WindowControl { .. } => {
+            (10, [0.5, 0.5, 0.0, 0.0, 0.0, log_dt])
+        }
         Action::Wait { .. }
         | Action::Escalate { .. }
         | Action::AskUser { .. }

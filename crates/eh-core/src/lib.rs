@@ -164,6 +164,17 @@ pub enum ScrollUnit {
     Pixel,
 }
 
+/// Native OS top-level window operations (`eh-os` executes these directly via Win32 / platform APIs).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum WindowOp {
+    Focus,
+    Minimize,
+    Maximize,
+    Restore,
+    Close,
+}
+
 /// Canonical discriminated action grammar shared across Tiers 0-3, IPC, MCP, and ACP.
 /// Note: Shell execution is intentionally excluded from GUI actions.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -216,6 +227,13 @@ pub enum Action {
     FocusWindow {
         #[serde(rename = "windowId")]
         window_id: String,
+    },
+    /// Native OS window control targeting either the active window (`target: None`)
+    /// or a matching open top-level window by app/title query (`target: Some("explorer")`).
+    WindowControl {
+        op: WindowOp,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        target: Option<String>,
     },
     Wait {
         ms: u32,
@@ -493,7 +511,7 @@ impl Default for FeelConfig {
             vad_endpoint_ms: 240,
             barge_in_enabled: true,
             t0_embed_threshold: 0.84,
-            t1_confidence_threshold: 0.72,
+            t1_confidence_threshold: 0.55,
             t2_confidence_threshold: 0.65,
             nudge_step_px: 48,
             scroll_step_lines: 3,
@@ -525,7 +543,7 @@ impl Default for OverlayConfig {
             enabled: true,
             show_badges: false,
             show_dirty_tiles: false,
-            highlight_ttl_ms: 1800,
+            highlight_ttl_ms: 450,
             max_badges: 80,
             badge_scale: 2,
         }

@@ -111,6 +111,8 @@ struct GuidedSession {
     failed_actions_here: Vec<String>,
     /// Consecutive blocked-duplicate rejections on the current unchanged screen (bumps retry temperature).
     consecutive_blocked_rejects: u8,
+    /// Consecutive zero-progress turns (invalid JSON, blocked duplicate, or OS error) before aborting deadlock.
+    consecutive_no_progress: u8,
 }
 
 impl GuidedSession {
@@ -220,6 +222,19 @@ impl Controller {
 
     pub fn config(&self) -> &EventHorizonConfig {
         &self.config
+    }
+
+    fn open_windows_constraint(&self) -> Option<String> {
+        let wins = self.os.list_windows();
+        if wins.is_empty() {
+            return None;
+        }
+        let items: Vec<String> = wins
+            .into_iter()
+            .take(10)
+            .map(|w| format!("[{}] '{}'", w.app, short_label(&w.title, 28)))
+            .collect();
+        Some(format!("OPEN WINDOWS: {}", items.join(", ")))
     }
 
     pub fn intent_epoch_handle(&self) -> Arc<AtomicU64> {
@@ -568,14 +583,7 @@ impl Controller {
                 outcome,
             );
         }
-        if listening_after {
-            let banner = if resp.escalated {
-                format!("T2 ESCALATE ({:.0}ms): \"{}\"", resp.route_ms, resp.transcript)
-            } else {
-                format!("T{} ({:.0}ms): \"{}\"", resp.tier, resp.route_ms, resp.transcript)
-            };
-            self.overlay.set_voice_banner(Some(banner), None);
-        }
+        let _ = listening_after;
         Ok(resp)
     }
 
@@ -586,18 +594,6 @@ impl Controller {
         confirmed: bool,
         allow_live: bool,
     ) -> VoiceRouteResponse {
-        if !decision.transcript.is_empty() {
-            let banner = if decision.escalated {
-                format!("T2 ESCALATE ({:.0}ms): \"{}\"", decision.route_ms, decision.transcript)
-            } else {
-                format!(
-                    "T{} ({:.0}ms): \"{}\"",
-                    decision.tier, decision.route_ms, decision.transcript
-                )
-            };
-            self.overlay.set_voice_banner(Some(banner), Some(2600));
-        }
-
         let mut executions = Vec::new();
         if execute {
             match decision.special {
@@ -653,7 +649,45 @@ impl Controller {
                     self.pending_confirm = None;
                     self.phase = SessionPhase::Idle;
                     self.overlay
-                        .set_voice_banner(Some("CANCELLED PENDING ACTION".into()), Some(1800));
+                        .set_voice_banner(Some("CANCELLED".into()), Some(480));
+                }
+                Some(SpecialCommand::ClickHere { button, count }) => {
+                    let pt = self
+                        .os
+                        .cursor_position()
+                        .or_else(|| {
+                            self.os
+                                .active_window()
+                                .ok()
+                                .filter(|w| w.bounds.is_valid())
+                                .map(|w| w.bounds.center())
+                        })
+                        .unwrap_or((640, 360));
+                    let act = Action::PointerClick {
+                        x: pt.0,
+                        y: pt.1,
+                        button,
+                        count,
+                    };
+                    match self.execute_action(ExecuteActionParams {
+                        action: act,
+                        tier: decision.tier,
+                        confidence: decision.confidence,
+                        confirmed,
+                        allow_live,
+                    }) {
+                        Ok(res) => executions.push(res),
+                        Err(e) => executions.push(ExecuteActionResponse {
+                            executed: false,
+                            dry_run: self.config.safety.dry_run && !allow_live,
+                            risk: RiskClass::Reversible,
+                            awaiting_confirm: false,
+                            stale_retried: false,
+                            summary: format!("[ERROR] {e}"),
+                            elapsed_ms: 0.0,
+                            refreshed_snapshot: None,
+                        }),
+                    }
                 }
                 None => {
                     for act in &decision.actions {
@@ -1055,6 +1089,16 @@ impl Controller {
                     window_id: window_id.clone(),
                 });
             }
+            Action::WindowControl { op, target } => {
+                action_summary = match target {
+                    Some(t) => format!("{op:?} window '{t}'").to_ascii_lowercase(),
+                    None => format!("{op:?} active window").to_ascii_lowercase(),
+                };
+                low_level_event = Some(LowLevelEvent::WindowControl {
+                    op: *op,
+                    target: target.clone(),
+                });
+            }
             Action::Wait { ms } => {
                 action_summary = format!("wait {ms}ms");
                 if !effective_dry_run {
@@ -1384,6 +1428,9 @@ impl Controller {
         self.overlay.set_voice_banner(Some(tag.into()), None);
 
         let mut constraints = Vec::new();
+        if let Some(win_list) = self.open_windows_constraint() {
+            constraints.push(win_list);
+        }
         if let Some(ref v) = vis {
             constraints.push(v.needle_tag.clone());
         }
@@ -1476,18 +1523,20 @@ impl Controller {
         if self.phase == SessionPhase::Escalating {
             self.phase = SessionPhase::Idle;
         }
-        let speed_str = res
-            .decode_tok_s
-            .map(|t| format!(", {:.0}t/s", t))
-            .unwrap_or_default();
-        self.overlay.set_voice_banner(
-            Some(format!(
-                "T2 ({:.0}ms{speed_str}): {}",
-                res.elapsed_ms,
-                res.decision.to_ascii_uppercase()
-            )),
-            Some(3000),
-        );
+        if executions.is_empty() {
+            let speed_str = res
+                .decode_tok_s
+                .map(|t| format!(", {:.0}t/s", t))
+                .unwrap_or_default();
+            self.overlay.set_voice_banner(
+                Some(format!(
+                    "T2 ({:.0}ms{speed_str}): {}",
+                    res.elapsed_ms,
+                    res.decision.to_ascii_uppercase()
+                )),
+                Some(480),
+            );
+        }
 
         Tier2PlanResponse {
             decision: if stale { "cancelled_stale".into() } else { res.decision },
@@ -1569,6 +1618,7 @@ impl Controller {
             last_action_was_dom: false,
             failed_actions_here: Vec::new(),
             consecutive_blocked_rejects: 0,
+            consecutive_no_progress: 0,
         };
 
         // SIAN Tier 1.5 real-time safety-blocker watchdog (UAC / login / CAPTCHA)
@@ -1605,6 +1655,9 @@ impl Controller {
         );
 
         let mut req_constraints = Vec::new();
+        if let Some(win_list) = self.open_windows_constraint() {
+            req_constraints.push(win_list);
+        }
         if let Some(ref v) = vis {
             req_constraints.push(v.needle_tag.clone());
         }
@@ -1793,15 +1846,38 @@ impl Controller {
             g.pending_question = None;
         }
 
-        // 4. Direct Correction: if the nudge matches a fast Tier 0 reflex ("click #4", "scroll down", "undo"),
+        // 4. Direct Correction: if the nudge matches a fast Tier 0 reflex ("click #4", "click", "scroll down", "undo"),
         // execute it immediately (< 5 ms), log it into history so Tier 2 doesn't fight the user, and re-plan!
         let snap_for_t0 = self.last_snapshot.clone();
         if let Some(t0_dec) = eh_router::parse_tier0_command(&text, snap_for_t0.as_ref(), &feel) {
-            if t0_dec.special.is_none() && !t0_dec.actions.is_empty() {
+            let direct_actions: Vec<Action> = match t0_dec.special {
+                Some(SpecialCommand::ClickHere { button, count }) => {
+                    let pt = self
+                        .os
+                        .cursor_position()
+                        .or_else(|| {
+                            self.os
+                                .active_window()
+                                .ok()
+                                .filter(|w| w.bounds.is_valid())
+                                .map(|w| w.bounds.center())
+                        })
+                        .unwrap_or((640, 360));
+                    vec![Action::PointerClick {
+                        x: pt.0,
+                        y: pt.1,
+                        button,
+                        count,
+                    }]
+                }
+                None => t0_dec.actions.clone(),
+                _ => vec![],
+            };
+            if !direct_actions.is_empty() {
                 let mut execs = Vec::new();
                 let mut summaries = Vec::new();
                 let mut awaiting = false;
-                for act in &t0_dec.actions {
+                for act in &direct_actions {
                     match self.execute_action_internal(
                         ExecuteActionParams {
                             action: act.clone(),
@@ -2119,23 +2195,29 @@ impl Controller {
                 return GuidedStepOutcome::Idle;
             }
             Err(LlmError::InvalidOutput(msg)) => {
-                let capped = if let Some(ref mut g) = self.guided {
+                let (capped, deadlock) = if let Some(ref mut g) = self.guided {
                     g.step_count += 1;
+                    g.consecutive_no_progress = g.consecutive_no_progress.saturating_add(1);
                     g.push_history(format!(
                         "INVALID JSON OUTPUT (reply with ONE valid JSON object only): {}",
                         short_label(&msg, 90)
                     ));
                     g.last_plan_summary = Some("Retrying after invalid model JSON".into());
-                    g.step_count >= g.max_steps
+                    (g.step_count >= g.max_steps, g.consecutive_no_progress >= 8)
                 } else {
-                    true
+                    (true, true)
                 };
-                if capped {
+                if capped || deadlock {
                     if let Some(ref mut g) = self.guided {
                         g.active = false;
-                        g.completed_summary = Some("Stopped after reaching step cap".into());
+                        g.completed_summary = Some(if deadlock {
+                            "Stopped: could not complete after repeated invalid plans".into()
+                        } else {
+                            "Stopped after reaching step cap".into()
+                        });
                     }
                     self.phase = SessionPhase::Idle;
+                    self.overlay.set_voice_banner(Some("ERR: STOPPED".into()), Some(480));
                     return GuidedStepOutcome::Idle;
                 }
                 self.phase = SessionPhase::Planning;
@@ -2195,24 +2277,30 @@ impl Controller {
                         .unwrap_or(false)
                 });
             if let Some(dup_fp) = blocked_dup {
-                let capped = if let Some(ref mut g) = self.guided {
+                let (capped, deadlock) = if let Some(ref mut g) = self.guided {
                     g.consecutive_blocked_rejects = g.consecutive_blocked_rejects.saturating_add(1);
+                    g.consecutive_no_progress = g.consecutive_no_progress.saturating_add(1);
                     g.step_count += 1;
                     g.last_action_fingerprint = None;
                     g.last_plan_summary = Some(format!("Skipped blocked repeat: {dup_fp}"));
                     g.push_history(format!(
                         "REJECTED DUPLICATE: '{dup_fp}' ALREADY failed with 0% change on this screen — pick a DIFFERENT action!"
                     ));
-                    g.step_count >= g.max_steps
+                    (g.step_count >= g.max_steps, g.consecutive_no_progress >= 8)
                 } else {
-                    true
+                    (true, true)
                 };
-                if capped {
+                if capped || deadlock {
                     if let Some(ref mut g) = self.guided {
                         g.active = false;
-                        g.completed_summary = Some("Finished after reaching step cap".into());
+                        g.completed_summary = Some(if deadlock {
+                            "Stopped: no further progress on this screen".into()
+                        } else {
+                            "Finished after reaching step cap".into()
+                        });
                     }
                     self.phase = SessionPhase::Idle;
+                    self.overlay.set_voice_banner(Some("DONE: NO PROGRESS".into()), Some(480));
                     return GuidedStepOutcome::Idle;
                 }
                 self.phase = SessionPhase::Planning;
@@ -2266,7 +2354,7 @@ impl Controller {
                     self.phase = SessionPhase::Idle;
                     self.overlay.set_voice_banner(
                         Some(format!("GUIDED DONE: {}", short_label(summary, 36))),
-                        Some(3500),
+                        Some(480),
                     );
                     return GuidedStepOutcome::Idle;
                 }
@@ -2346,10 +2434,23 @@ impl Controller {
                         return GuidedStepOutcome::Idle;
                     }
                     Err(e) => {
-                        if let Some(ref mut g) = self.guided {
+                        let deadlock = if let Some(ref mut g) = self.guided {
                             g.step_count += 1;
+                            g.consecutive_no_progress = g.consecutive_no_progress.saturating_add(1);
                             g.push_history(format!("ACTION ERROR (retrying with fresh snapshot): {e}"));
                             g.last_plan_summary = Some(format!("Retrying after error: {e}"));
+                            g.consecutive_no_progress >= 8
+                        } else {
+                            true
+                        };
+                        if deadlock {
+                            if let Some(ref mut g) = self.guided {
+                                g.active = false;
+                                g.completed_summary = Some(format!("Stopped after repeated errors: {e}"));
+                            }
+                            self.phase = SessionPhase::Idle;
+                            self.overlay.set_voice_banner(Some("ERR: COULD NOT COMPLETE".into()), Some(480));
+                            return GuidedStepOutcome::Idle;
                         }
                         step_summaries.push(format!("retry after error: {e}"));
                         break;
@@ -2388,7 +2489,7 @@ impl Controller {
             self.phase = SessionPhase::Idle;
             self.overlay.set_voice_banner(
                 Some(format!("DONE (reached {max_steps} steps)")),
-                Some(3000),
+                Some(480),
             );
             return GuidedStepOutcome::Idle;
         }
@@ -2599,20 +2700,40 @@ impl Controller {
 
             if same_as_prev {
                 if let Some(fp) = prev_action_fp {
-                    if let Some(ref mut g) = self.guided {
+                    let deadlock = if let Some(ref mut g) = self.guided {
                         if !g.failed_actions_here.contains(&fp) {
                             g.failed_actions_here.push(fp.clone());
                         }
+                        g.consecutive_no_progress = g.consecutive_no_progress.saturating_add(1);
                         let msg = format!(
                             "NO-OP: '{fp}' caused 0% screen change on this state — DO NOT repeat it"
                         );
                         g.push_history(msg.clone());
                         req_history.push(msg);
+                        g.consecutive_no_progress >= 8
+                    } else {
+                        false
+                    };
+                    if deadlock {
+                        if let Some(ref mut g) = self.guided {
+                            g.active = false;
+                            g.completed_summary =
+                                Some("Stopped: 8 consecutive actions caused no change".into());
+                            g.last_plan_summary = g.completed_summary.clone();
+                        }
+                        self.phase = SessionPhase::Idle;
+                        self.overlay
+                            .set_voice_banner(Some("DONE: NO CHANGE".into()), Some(480));
+                        return None;
                     }
                 }
             } else if let Some(ref mut g) = self.guided {
                 g.failed_actions_here.clear();
                 g.consecutive_blocked_rejects = 0;
+                // Only clear no-progress streak when a real previous action actually changed the screen!
+                if prev_action_fp.is_some() {
+                    g.consecutive_no_progress = 0;
+                }
             }
 
             let sig = format!("{}:{}", cur_dom_hash, cur_frame_hash.unwrap_or(0));
@@ -2661,6 +2782,9 @@ impl Controller {
         }
 
         let mut req_constraints = constraints;
+        if let Some(win_list) = self.open_windows_constraint() {
+            req_constraints.push(win_list);
+        }
         if let Some(ref v) = vis {
             req_constraints.push(v.needle_tag.clone());
         }
@@ -2761,6 +2885,9 @@ impl Controller {
         let snap = self.last_snapshot.clone();
         let (frame, vis) = self.observe_visual_state(snap.as_ref(), vision_mode, false);
         let mut req_constraints = constraints;
+        if let Some(win_list) = self.open_windows_constraint() {
+            req_constraints.push(win_list);
+        }
         if let Some(ref v) = vis {
             req_constraints.push(v.needle_tag.clone());
         }
@@ -3197,6 +3324,7 @@ impl Controller {
             last_action_was_dom: false,
             failed_actions_here: Vec::new(),
             consecutive_blocked_rejects: 0,
+            consecutive_no_progress: 0,
         };
 
         self.preflight = Some(pf);
@@ -3402,6 +3530,7 @@ fn action_kind_name(action: &Action) -> &'static str {
         Action::KeyChord { .. } => "key_chord",
         Action::TypeText { .. } => "type_text",
         Action::FocusWindow { .. } => "focus_window",
+        Action::WindowControl { .. } => "window_control",
         Action::Wait { .. } => "wait",
         Action::Escalate { .. } => "escalate",
         Action::AskUser { .. } => "ask_user",
@@ -3442,6 +3571,10 @@ fn action_fingerprint(action: &Action) -> Option<String> {
             "pointer_click {button:?} ~({},{})",
             (x / 16) * 16,
             (y / 16) * 16
+        )),
+        Action::WindowControl { op, target } => Some(format!(
+            "window_control {op:?} '{}'",
+            target.as_deref().unwrap_or("active")
         )),
         Action::Scroll { dx, dy, .. } => {
             Some(format!("scroll dx={} dy={}", dx.signum(), dy.signum()))
@@ -3684,7 +3817,8 @@ mod tests {
         assert!(steer_resp.cancelled_inflight);
         assert!(steer_resp.intent_epoch > old_epoch);
         let req1 = req1.unwrap();
-        assert_eq!(req1.constraints, vec!["use dark theme only".to_string()]);
+        assert!(req1.constraints.iter().any(|c| c == "use dark theme only"));
+        assert!(req1.constraints.iter().any(|c| c.starts_with("OPEN WINDOWS:")));
 
         // Stale old-epoch result arrives late -> MUST be dropped without executing anything!
         let stale_outcome = ctrl.apply_guided_tier2_result(
@@ -4221,5 +4355,60 @@ mod tests {
             .expect("step 3 request after duplicate rejection");
         assert_eq!(req2.failed_actions, vec!["key_chord [left]".to_string()]);
         assert_eq!(req2.retry_temp_bump, 1);
+    }
+
+    #[test]
+    fn window_control_routes_at_tier0_and_guided_deadlock_stops_at_8_no_progress() {
+        let mut ctrl = Controller::new(Box::new(MockOsBackend::new()), EventHorizonConfig::default());
+
+        // "minimize explorer" executes immediately at Tier 0 via native WindowControl (zero Tier 2 steps!)
+        let vr = ctrl.route_text_utterance(VoiceRouteTextParams {
+            text: "minimize explorer".into(),
+            refresh_dom: true,
+            execute: true,
+            confirmed: false,
+            allow_live: true,
+        });
+        assert_eq!(vr.tier, 0);
+        assert!(!vr.escalated);
+        assert_eq!(vr.executions.len(), 1);
+        assert!(vr.executions[0].executed);
+        assert!(vr.executions[0].summary.contains("minimize window 'explorer'"));
+
+        // Guided session stops cleanly after 8 consecutive zero-progress errors instead of spinning 60 steps
+        let (_st, req0) = ctrl.start_guided_session(SessionStartParams {
+            mode: ControlMode::Guided,
+            prompt: "impossible stuck task".into(),
+            max_steps: Some(60),
+            vision_mode: Some(VisionFallbackMode::Off),
+            allow_live: true,
+        });
+        let mut cur_req = req0.unwrap();
+        let mut turns = 0;
+        loop {
+            turns += 1;
+            let outcome = ctrl.apply_guided_tier2_result(
+                cur_req.session_id,
+                cur_req.intent_epoch,
+                cur_req.abort_epoch,
+                Err(LlmError::InvalidOutput("garbage".into())),
+            );
+            match outcome {
+                GuidedStepOutcome::ScheduleNextStep {
+                    session_id,
+                    expected_epoch,
+                    ..
+                } => {
+                    cur_req = ctrl
+                        .prepare_guided_next_step(session_id, expected_epoch)
+                        .expect("next step");
+                }
+                GuidedStepOutcome::Idle => break,
+                GuidedStepOutcome::EscalateToTier3 { .. } => break,
+            }
+            assert!(turns <= 12, "deadlock guard should have stopped well before 60 steps");
+        }
+        assert_eq!(turns, 8);
+        assert!(!ctrl.has_active_guided_session());
     }
 }

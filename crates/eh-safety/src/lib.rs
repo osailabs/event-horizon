@@ -41,6 +41,14 @@ pub fn classify_risk(
         | Action::AskUser { .. }
         | Action::Complete { .. } => RiskClass::ReadOnly,
 
+        Action::WindowControl { op, .. } => match op {
+            eh_core::WindowOp::Focus => RiskClass::ReadOnly,
+            eh_core::WindowOp::Minimize
+            | eh_core::WindowOp::Maximize
+            | eh_core::WindowOp::Restore => RiskClass::Reversible,
+            eh_core::WindowOp::Close => RiskClass::Sensitive,
+        },
+
         Action::KeyChord { keys } => {
             let norm: Vec<String> = keys.iter().map(|k| k.trim().to_ascii_lowercase()).collect();
             let has_shift = norm.iter().any(|k| k == "shift" || k == "lshift" || k == "rshift");

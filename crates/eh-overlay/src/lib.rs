@@ -261,7 +261,7 @@ pub trait OverlaySink: Send {
         self.notify_changed();
     }
 
-    /// Swoop the agent cursor along a curved Bezier arc to `target` with optional sonar click ripple.
+    /// Swoop the rotating navigation arrowhead cursor along a curved Bezier arc to `target`.
     fn cursor_fly_to(
         &self,
         target: (i32, i32),
@@ -271,7 +271,7 @@ pub trait OverlaySink: Send {
         keep_alive: bool,
     ) {
         if let Ok(mut st) = self.shared().lock() {
-            let hold_ms = st.config.highlight_ttl_ms.max(1000);
+            let hold_ms = st.config.highlight_ttl_ms.clamp(220, 1200);
             st.cursor
                 .fly_to(target, mood, label, click_ripple, keep_alive, hold_ms);
         }
@@ -288,7 +288,7 @@ pub trait OverlaySink: Send {
 
     fn show_highlight(&self, highlight: TargetHighlight, sticky: bool) {
         if let Ok(mut st) = self.shared().lock() {
-            let ttl = st.config.highlight_ttl_ms.max(400);
+            let ttl = st.config.highlight_ttl_ms.clamp(220, 3000);
             let exp = if sticky {
                 None
             } else {
@@ -360,19 +360,17 @@ pub trait OverlaySink: Send {
                 }
                 Some(txt) => {
                     let upper = txt.to_ascii_uppercase();
-                    if upper == "MIC: LISTENING" {
-                        // Passive idle listening is shown cleanly in the Floating Command Pill
-                        // without parking the Agent Cursor in the middle of the desktop.
+                    if upper.starts_with("MIC:") {
+                        // Mic listening/speaking waveforms & streaming transcripts live cleanly in the
+                        // Floating Command Pill without parking a lingering cursor in the middle of the desktop.
                         if st.cursor.mood == AgentCursorMood::Listening {
                             st.cursor.hide();
                         }
                         return;
                     }
-                    let (mood, clean_tag, keep_alive) = if upper.starts_with("MIC: SPEAKING") {
-                        (AgentCursorMood::Listening, "Speaking...".into(), true)
-                    } else if upper.starts_with("MIC:") {
-                        (AgentCursorMood::Listening, "Listening".into(), true)
-                    } else if upper.contains("DONE") || upper.contains("COMPLETE") {
+                    let (mood, clean_tag, keep_alive) = if upper.contains("DONE")
+                        || upper.contains("COMPLETE")
+                    {
                         (AgentCursorMood::Done, "Done".into(), false)
                     } else if upper.contains("THINKING")
                         || upper.contains("PLANNING")
@@ -391,17 +389,22 @@ pub trait OverlaySink: Send {
                         (
                             AgentCursorMood::Acting,
                             clean_cursor_action_tag(&txt),
-                            ttl_ms.is_none(),
+                            false,
                         )
                     };
 
+                    let effective_ttl = if keep_alive {
+                        None
+                    } else {
+                        Some(ttl_ms.unwrap_or(st.config.highlight_ttl_ms).clamp(220, 1200))
+                    };
                     let anchor = if st.cursor.active {
                         None
                     } else {
                         st.window_bounds.map(|b| (b.x + b.w / 2, b.y + b.h / 2))
                     };
                     st.cursor
-                        .set_hover(anchor, mood, Some(clean_tag), keep_alive, ttl_ms);
+                        .set_hover(anchor, mood, Some(clean_tag), keep_alive, effective_ttl);
                 }
             }
         }
@@ -480,6 +483,15 @@ pub trait OverlaySink: Send {
 /// Extract a crisp, human-friendly tag (e.g., `"Settings"`, `"Search"`, `"Scroll"`) from verbose action summaries.
 fn clean_cursor_action_tag(raw: &str) -> String {
     let trimmed = raw.trim();
+    let lc = trimmed.to_ascii_lowercase();
+    if lc.starts_with("minimize ")
+        || lc.starts_with("maximize ")
+        || lc.starts_with("restore ")
+        || lc.starts_with("focus ")
+        || lc.starts_with("close ")
+    {
+        return trimmed.replace('\'', "").chars().take(22).collect();
+    }
     // If summary has single-quoted element name like `press #17 (button 'Settings') at ...`, pull `'Settings'`!
     if let Some(start) = trimmed.find('\'') {
         if let Some(end_rel) = trimmed[start + 1..].find('\'') {
@@ -489,7 +501,6 @@ fn clean_cursor_action_tag(raw: &str) -> String {
             }
         }
     }
-    let lc = trimmed.to_ascii_lowercase();
     if lc.starts_with("scroll") {
         return "Scroll".into();
     }

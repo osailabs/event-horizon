@@ -12,10 +12,11 @@ use windows::Win32::Graphics::Gdi::{
     SRCCOPY,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
-    GetForegroundWindow, GetSystemMetrics, GetWindowRect, SM_CXSCREEN, SM_CYSCREEN,
+    GetSystemMetrics, GetWindowRect, SM_CXSCREEN, SM_CYSCREEN,
 };
 
 use crate::frame_diff::TiledFrameSignature;
+use crate::windows::uia::find_target_foreground_hwnd;
 use crate::{CaptureResult, CaptureTarget, CapturedFrame, OsError};
 
 pub struct CaptureState {
@@ -43,10 +44,7 @@ impl CaptureState {
                 }
             },
             CaptureTarget::ActiveWindow => unsafe {
-                let hwnd = GetForegroundWindow();
-                if hwnd.0.is_null() {
-                    return Err(OsError::NoActiveWindow);
-                }
+                let hwnd = find_target_foreground_hwnd().ok_or(OsError::NoActiveWindow)?;
                 let mut r = RECT::default();
                 GetWindowRect(hwnd, &mut r)
                     .map_err(|e| OsError::Platform(format!("GetWindowRect failed: {e}")))?;

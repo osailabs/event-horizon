@@ -93,6 +93,7 @@ enum WorkerJob {
     SyncAbort,
     VoiceSpeechStart,
     VoiceSpeechChunk(Vec<f32>),
+    VoiceSpeechCancelled,
     VoiceUtterance {
         pcm: Vec<f32>,
         allow_live: bool,
@@ -288,6 +289,10 @@ impl VoiceCaptureSession {
                                 }
                                 VadEvent::SpeechChunk(chunk) => {
                                     let _ = worker_tx.try_send(WorkerJob::VoiceSpeechChunk(chunk));
+                                }
+                                VadEvent::SpeechCancelled => {
+                                    speaking_bg.store(false, Ordering::Relaxed);
+                                    let _ = worker_tx.try_send(WorkerJob::VoiceSpeechCancelled);
                                 }
                                 VadEvent::UtteranceComplete(pcm) => {
                                     speaking_bg.store(false, Ordering::Relaxed);
@@ -1658,6 +1663,9 @@ fn spawn_os_worker(
                     }
                     WorkerJob::VoiceSpeechChunk(chunk) => {
                         ctrl.handle_voice_stream_chunk(&chunk);
+                    }
+                    WorkerJob::VoiceSpeechCancelled => {
+                        ctrl.reset_voice_stream();
                     }
                     WorkerJob::VoiceUtterance { pcm, allow_live } => {
                         ctrl.reset_voice_stream();

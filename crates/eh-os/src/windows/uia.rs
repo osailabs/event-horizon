@@ -1,16 +1,18 @@
 //! Windows `UIAutomationCore` COM accessibility walker, `#N` indexer, staleness verifier, and semantic invoker.
 
 use std::collections::{HashMap, VecDeque};
-use std::time::Instant;
+use std::thread;
+use std::time::{Duration, Instant};
 
-use eh_core::{ElementRef, Rect, UiElement, UiSnapshot, WindowInfo};
+use eh_core::{ElementRef, Rect, UiElement, UiSnapshot, WindowInfo, WindowOp};
 use windows::core::BSTR;
-use windows::Win32::Foundation::{CloseHandle, HWND, RECT};
+use windows::Win32::Foundation::{BOOL, CloseHandle, HWND, LPARAM, RECT, WPARAM};
 use windows::Win32::System::Com::{
     CoCreateInstance, CoInitializeEx, CLSCTX_INPROC_SERVER, COINIT_MULTITHREADED,
 };
 use windows::Win32::System::Threading::{
-    OpenProcess, QueryFullProcessImageNameW, PROCESS_NAME_WIN32, PROCESS_QUERY_LIMITED_INFORMATION,
+    GetCurrentThreadId, OpenProcess, QueryFullProcessImageNameW, PROCESS_NAME_WIN32,
+    PROCESS_QUERY_LIMITED_INFORMATION,
 };
 use windows::Win32::UI::Accessibility::{
     CUIAutomation, IUIAutomation, IUIAutomationCacheRequest, IUIAutomationElement,
@@ -31,9 +33,12 @@ use windows::Win32::UI::HiDpi::{
     SetProcessDpiAwarenessContext, DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
-    GetForegroundWindow, GetWindowRect, GetWindowTextLengthW, GetWindowTextW,
-    GetWindowThreadProcessId, SetForegroundWindow,
+    EnumWindows, GetClassNameW, GetForegroundWindow, GetWindow, GetWindowLongW, GetWindowRect,
+    GetWindowTextLengthW, GetWindowTextW, GetWindowThreadProcessId, IsIconic, IsWindowVisible,
+    PostMessageW, SetForegroundWindow, ShowWindowAsync, GWL_EXSTYLE, GW_HWNDNEXT, SW_MAXIMIZE,
+    SW_MINIMIZE, SW_RESTORE, WM_CLOSE, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW,
 };
+use windows::Win32::System::Threading::AttachThreadInput;
 
 use crate::windows::input;
 use crate::{OsError, SnapshotOpts, VerifyResult};
@@ -98,10 +103,7 @@ impl UiaState {
 
     pub fn active_window_hwnd(&self) -> Result<(HWND, WindowInfo), OsError> {
         unsafe {
-            let hwnd = GetForegroundWindow();
-            if hwnd.0.is_null() {
-                return Err(OsError::NoActiveWindow);
-            }
+            let hwnd = find_target_foreground_hwnd().ok_or(OsError::NoActiveWindow)?;
             let title = read_window_title(hwnd);
             let mut pid: u32 = 0;
             GetWindowThreadProcessId(hwnd, Some(&mut pid));
@@ -125,6 +127,22 @@ impl UiaState {
                 is_elevated: is_elevated_blocked,
             };
             Ok((hwnd, info))
+        }
+    }
+
+    /// If Windows focus is currently stuck on Event Horizon's own Command Pill or HUD overlay,
+    /// immediately bring the real user target window underneath back to the foreground before input!
+    pub fn ensure_target_focused(&self) {
+        unsafe {
+            let fg = GetForegroundWindow();
+            if fg.0.is_null() || is_self_or_overlay_hwnd(fg) {
+                if let Some(target) = find_target_foreground_hwnd() {
+                    if target != fg {
+                        let _ = SetForegroundWindow(target);
+                        thread::sleep(Duration::from_millis(25));
+                    }
+                }
+            }
         }
     }
 
@@ -164,7 +182,7 @@ impl UiaState {
 
         let mut truncated = false;
         let mut visited: usize = 0;
-        let max_visited: usize = 2000;
+        let max_visited: usize = 4500;
         let mut hash: u64 = 0xcbf29ce484222325;
 
         while let Some((el, depth)) = queue.pop_front() {
@@ -213,7 +231,7 @@ impl UiaState {
                 }
             }
 
-            if depth < 16 {
+            if depth < 28 {
                 unsafe {
                     if let Ok(mut child) = walker.GetFirstChildElementBuildCache(&el, &self.cache_req) {
                         let mut siblings = 0usize;
@@ -307,18 +325,6 @@ impl UiaState {
                     reason: "element is now disabled or gone".into(),
                 });
             }
-            let offscreen = node
-                .element
-                .CurrentIsOffscreen()
-                .map(|b| b.as_bool())
-                .unwrap_or(true);
-            if offscreen {
-                return Err(OsError::StaleElement {
-                    element_id: handle.element_id,
-                    reason: "element moved offscreen".into(),
-                });
-            }
-
             let rect = node
                 .element
                 .CurrentBoundingRectangle()
@@ -339,6 +345,20 @@ impl UiaState {
                 });
             }
 
+            // Chromium/Electron/WPF controls occasionally flip `CurrentIsOffscreen()` to true
+            // even while having completely valid onscreen bounds; only reject if bounds are tiny/invalid.
+            let offscreen = node
+                .element
+                .CurrentIsOffscreen()
+                .map(|b| b.as_bool())
+                .unwrap_or(false);
+            if offscreen && (live_bounds.w < 4 || live_bounds.h < 4) {
+                return Err(OsError::StaleElement {
+                    element_id: handle.element_id,
+                    reason: "element moved offscreen".into(),
+                });
+            }
+
             let live_name = node
                 .element
                 .CurrentName()
@@ -348,7 +368,7 @@ impl UiaState {
                 .element
                 .CurrentControlType()
                 .unwrap_or(UIA_CONTROLTYPE_ID(0));
-            let live_role = map_control_type(live_ct).unwrap_or("element").to_string();
+            let live_role = resolve_live_role(&node.element, live_ct).to_string();
 
             if live_role != handle.expected_role {
                 return Err(OsError::StaleElement {
@@ -399,6 +419,18 @@ impl UiaState {
         element_id: u32,
         fallback_center: (i32, i32),
     ) -> Result<(), OsError> {
+        self.ensure_target_focused();
+        // Prefer a real physical pointer click whenever verified onscreen coordinates exist:
+        // Chromium, Edge, Electron, React, and WinUI 3 controls frequently return S_OK from
+        // `IUIAutomationInvokePattern::Invoke()` without focusing the window or triggering click handlers.
+        if fallback_center.0 != 0 || fallback_center.1 != 0 {
+            return input::pointer_click(
+                fallback_center.0,
+                fallback_center.1,
+                eh_core::MouseButton::Left,
+                1,
+            );
+        }
         if snapshot_id == self.snapshot_counter {
             if let Some(node) = self.last_nodes.get(&element_id) {
                 unsafe {
@@ -432,6 +464,27 @@ impl UiaState {
         text: &str,
         submit: bool,
     ) -> Result<(), OsError> {
+        self.ensure_target_focused();
+        // Physical click + select-all + Unicode typing fires native AND React/Vue/Chromium
+        // `onInput`/`onChange` handlers reliably, unlike UIA `ValuePattern::SetValue`.
+        if fallback_center.0 != 0 || fallback_center.1 != 0 {
+            input::pointer_click(
+                fallback_center.0,
+                fallback_center.1,
+                eh_core::MouseButton::Left,
+                1,
+            )?;
+            thread::sleep(Duration::from_millis(35));
+            let _ = input::key_chord(&["ctrl".to_string(), "a".to_string()]);
+            thread::sleep(Duration::from_millis(15));
+            input::type_text(text)?;
+            if submit {
+                thread::sleep(Duration::from_millis(20));
+                input::key_chord(&["enter".to_string()])?;
+            }
+            return Ok(());
+        }
+
         let mut set_ok = false;
         if snapshot_id == self.snapshot_counter {
             if let Some(node) = self.last_nodes.get(&element_id) {
@@ -449,10 +502,10 @@ impl UiaState {
             }
         }
         if !set_ok {
-            input::pointer_click(fallback_center.0, fallback_center.1, eh_core::MouseButton::Left, 1)?;
             input::type_text(text)?;
         }
         if submit {
+            thread::sleep(Duration::from_millis(20));
             input::key_chord(&["enter".to_string()])?;
         }
         Ok(())
@@ -466,9 +519,59 @@ impl UiaState {
             .map_err(|_| OsError::Platform(format!("invalid window hwnd '{window_id}'")))?;
         let hwnd = HWND(raw as *mut _);
         unsafe {
-            let _ = SetForegroundWindow(hwnd);
+            bring_hwnd_to_front(hwnd);
         }
         Ok(())
+    }
+
+    /// Enumerate all visible open top-level user desktop windows across monitors (excluding
+    /// Event Horizon's own UI and Windows desktop/taskbar shell chrome).
+    pub fn list_windows(&self) -> Vec<WindowInfo> {
+        unsafe {
+            enumerate_user_windows()
+                .into_iter()
+                .map(|w| w.info)
+                .collect()
+        }
+    }
+
+    /// Native Win32 window control (`Minimize`, `Maximize`, `Restore`, `Focus`, `Close`) targeting
+    /// either the active user window (`target == None`) or the best matching open desktop window
+    /// by process name / alias / window title (`target == Some("explorer")`).
+    pub fn window_control(&self, op: WindowOp, target: Option<&str>) -> Result<(), OsError> {
+        unsafe {
+            let hwnd = if let Some(raw_q) = target.map(str::trim).filter(|s| !s.is_empty()) {
+                find_matching_window(raw_q, op).ok_or_else(|| {
+                    OsError::Platform(format!("no open window matching '{raw_q}'"))
+                })?
+            } else {
+                find_target_foreground_hwnd().ok_or(OsError::NoActiveWindow)?
+            };
+
+            match op {
+                WindowOp::Minimize => {
+                    let _ = ShowWindowAsync(hwnd, SW_MINIMIZE);
+                }
+                WindowOp::Maximize => {
+                    let _ = ShowWindowAsync(hwnd, SW_MAXIMIZE);
+                    bring_hwnd_to_front(hwnd);
+                }
+                WindowOp::Restore => {
+                    let _ = ShowWindowAsync(hwnd, SW_RESTORE);
+                    bring_hwnd_to_front(hwnd);
+                }
+                WindowOp::Focus => {
+                    if IsIconic(hwnd).as_bool() {
+                        let _ = ShowWindowAsync(hwnd, SW_RESTORE);
+                    }
+                    bring_hwnd_to_front(hwnd);
+                }
+                WindowOp::Close => {
+                    let _ = PostMessageW(hwnd, WM_CLOSE, WPARAM(0), LPARAM(0));
+                }
+            }
+            Ok(())
+        }
     }
 }
 
@@ -492,10 +595,73 @@ fn map_control_type(ct: UIA_CONTROLTYPE_ID) -> Option<&'static str> {
     }
 }
 
+unsafe fn resolve_live_role(el: &IUIAutomationElement, ct: UIA_CONTROLTYPE_ID) -> &'static str {
+    if let Some(r) = map_control_type(ct) {
+        return r;
+    }
+    let can_toggle = el
+        .GetCurrentPropertyValue(UIA_IsTogglePatternAvailablePropertyId)
+        .ok()
+        .and_then(|v| bool::try_from(&v).ok())
+        .unwrap_or(false);
+    if can_toggle {
+        return "checkbox";
+    }
+    let can_value = el
+        .GetCurrentPropertyValue(UIA_IsValuePatternAvailablePropertyId)
+        .ok()
+        .and_then(|v| bool::try_from(&v).ok())
+        .unwrap_or(false);
+    if can_value {
+        return "textbox";
+    }
+    let can_invoke = el
+        .GetCurrentPropertyValue(UIA_IsInvokePatternAvailablePropertyId)
+        .ok()
+        .and_then(|v| bool::try_from(&v).ok())
+        .unwrap_or(false);
+    if can_invoke {
+        return "button";
+    }
+    "element"
+}
+
 fn extract_interactive_element(el: &IUIAutomationElement, id: u32) -> Option<(UiElement, String)> {
     unsafe {
         let ct = el.CachedControlType().ok()?;
-        let role = map_control_type(ct)?;
+        let mapped_role = map_control_type(ct);
+
+        let can_invoke = el
+            .GetCachedPropertyValue(UIA_IsInvokePatternAvailablePropertyId)
+            .ok()
+            .and_then(|v| bool::try_from(&v).ok())
+            .unwrap_or(false);
+        let can_toggle = el
+            .GetCachedPropertyValue(UIA_IsTogglePatternAvailablePropertyId)
+            .ok()
+            .and_then(|v| bool::try_from(&v).ok())
+            .unwrap_or(false);
+        let can_value = el
+            .GetCachedPropertyValue(UIA_IsValuePatternAvailablePropertyId)
+            .ok()
+            .and_then(|v| bool::try_from(&v).ok())
+            .unwrap_or(false);
+
+        let role = match mapped_role {
+            Some(r) => r,
+            None => {
+                // Capture custom React/WinUI3/Electron interactive controls that expose patterns
+                if can_toggle {
+                    "checkbox"
+                } else if can_value {
+                    "textbox"
+                } else if can_invoke {
+                    "button"
+                } else {
+                    return None;
+                }
+            }
+        };
 
         let offscreen = el.CachedIsOffscreen().map(|b| b.as_bool()).unwrap_or(true);
         if offscreen {
@@ -531,27 +697,17 @@ fn extract_interactive_element(el: &IUIAutomationElement, id: u32) -> Option<(Ui
             .map(|b| b.to_string())
             .unwrap_or_default();
 
-        // Skip unlabeled generic documents/scrollbars with no name
-        if name.is_empty() && matches!(role, "document" | "scrollbar" | "listitem") {
+        // Skip unlabeled generic documents/scrollbars or giant custom container wrappers
+        if name.is_empty()
+            && (mapped_role.is_none() || matches!(role, "document" | "scrollbar" | "listitem"))
+        {
+            return None;
+        }
+        if mapped_role.is_none() && bounds.w > 900 && bounds.h > 400 {
             return None;
         }
 
         let mut actions = Vec::new();
-        let can_invoke = el
-            .GetCachedPropertyValue(UIA_IsInvokePatternAvailablePropertyId)
-            .ok()
-            .and_then(|v| bool::try_from(&v).ok())
-            .unwrap_or(false);
-        let can_toggle = el
-            .GetCachedPropertyValue(UIA_IsTogglePatternAvailablePropertyId)
-            .ok()
-            .and_then(|v| bool::try_from(&v).ok())
-            .unwrap_or(false);
-        let can_value = el
-            .GetCachedPropertyValue(UIA_IsValuePatternAvailablePropertyId)
-            .ok()
-            .and_then(|v| bool::try_from(&v).ok())
-            .unwrap_or(false);
 
         if can_invoke || matches!(role, "button" | "link" | "menuitem" | "tab") {
             actions.push("press".into());
@@ -591,6 +747,277 @@ fn compact_name(raw: &str) -> String {
         format!("{prefix}...")
     } else {
         prefix
+    }
+}
+
+/// Return the foreground real user window, transparently skipping Event Horizon's own
+/// Command Bar pill or HUD overlay if Windows focus briefly rests on them.
+pub(crate) unsafe fn find_target_foreground_hwnd() -> Option<HWND> {
+    let fg = GetForegroundWindow();
+    if fg.0.is_null() {
+        return None;
+    }
+    if !is_self_or_overlay_hwnd(fg) {
+        return Some(fg);
+    }
+
+    // Walk Z-order downward from Event Horizon's pill to find the user's real active window underneath
+    let mut cur = fg;
+    for _ in 0..96 {
+        let Ok(next) = GetWindow(cur, GW_HWNDNEXT) else {
+            break;
+        };
+        if next.0.is_null() {
+            break;
+        }
+        cur = next;
+        if !IsWindowVisible(cur).as_bool() || IsIconic(cur).as_bool() {
+            continue;
+        }
+        if is_self_or_overlay_hwnd(cur) {
+            continue;
+        }
+        let ex_style = GetWindowLongW(cur, GWL_EXSTYLE) as u32;
+        if (ex_style & WS_EX_TOOLWINDOW.0) != 0 || (ex_style & WS_EX_NOACTIVATE.0) != 0 {
+            continue;
+        }
+        let mut rect = RECT::default();
+        if GetWindowRect(cur, &mut rect).is_err() {
+            continue;
+        }
+        let w = rect.right - rect.left;
+        let h = rect.bottom - rect.top;
+        if w < 100 || h < 80 {
+            continue;
+        }
+        let title = read_window_title(cur);
+        if title.is_empty() {
+            continue;
+        }
+        return Some(cur);
+    }
+
+    Some(fg)
+}
+
+unsafe fn is_self_or_overlay_hwnd(hwnd: HWND) -> bool {
+    let title = read_window_title(hwnd);
+    if title == "Event Horizon Command Bar" || title == "Event Horizon HUD Overlay" {
+        return true;
+    }
+    let mut pid: u32 = 0;
+    GetWindowThreadProcessId(hwnd, Some(&mut pid));
+    let (app, _) = query_process_name(pid);
+    app.eq_ignore_ascii_case("event-horizon") || app.eq_ignore_ascii_case("ehd")
+}
+
+struct EnumeratedWindow {
+    hwnd: HWND,
+    class_name: String,
+    minimized: bool,
+    info: WindowInfo,
+}
+
+unsafe fn enumerate_user_windows() -> Vec<EnumeratedWindow> {
+    let mut out: Vec<EnumeratedWindow> = Vec::with_capacity(24);
+    unsafe extern "system" fn enum_cb(hwnd: HWND, lparam: LPARAM) -> BOOL {
+        if !IsWindowVisible(hwnd).as_bool() {
+            return BOOL(1);
+        }
+        let ex_style = GetWindowLongW(hwnd, GWL_EXSTYLE) as u32;
+        if (ex_style & WS_EX_TOOLWINDOW.0) != 0 || (ex_style & WS_EX_NOACTIVATE.0) != 0 {
+            return BOOL(1);
+        }
+        if is_self_or_overlay_hwnd(hwnd) {
+            return BOOL(1);
+        }
+        let class_name = read_window_class(hwnd);
+        if is_desktop_shell_class(&class_name) {
+            return BOOL(1);
+        }
+        let title = read_window_title(hwnd);
+        if title.trim().is_empty() {
+            return BOOL(1);
+        }
+        let minimized = IsIconic(hwnd).as_bool();
+        let mut rect = RECT::default();
+        let _ = GetWindowRect(hwnd, &mut rect);
+        let bounds = Rect {
+            x: rect.left,
+            y: rect.top,
+            w: (rect.right - rect.left).max(0),
+            h: (rect.bottom - rect.top).max(0),
+        };
+        if !minimized && (bounds.w < 80 || bounds.h < 60) {
+            return BOOL(1);
+        }
+        let mut pid: u32 = 0;
+        GetWindowThreadProcessId(hwnd, Some(&mut pid));
+        let (app, is_elevated) = query_process_name(pid);
+
+        // Never treat Program Manager / Desktop shell owned by explorer.exe as a File Explorer window
+        if app.eq_ignore_ascii_case("explorer") && title.eq_ignore_ascii_case("Program Manager") {
+            return BOOL(1);
+        }
+
+        let list = &mut *(lparam.0 as *mut Vec<EnumeratedWindow>);
+        list.push(EnumeratedWindow {
+            hwnd,
+            class_name,
+            minimized,
+            info: WindowInfo {
+                id: format!("win:0x{:x}", hwnd.0 as usize),
+                pid,
+                app,
+                title,
+                bounds,
+                is_elevated,
+            },
+        });
+        BOOL(1)
+    }
+
+    let _ = EnumWindows(Some(enum_cb), LPARAM((&mut out as *mut Vec<EnumeratedWindow>) as isize));
+    out
+}
+
+unsafe fn find_matching_window(raw_query: &str, op: WindowOp) -> Option<HWND> {
+    let q = raw_query
+        .trim()
+        .to_ascii_lowercase()
+        .trim_start_matches("the ")
+        .trim_end_matches(" window")
+        .trim_end_matches(" app")
+        .trim()
+        .to_string();
+    if q.is_empty() {
+        return None;
+    }
+
+    // Known app-name -> process-stem / title hints
+    let proc_aliases: &[&str] = match q.as_str() {
+        "explorer" | "file explorer" | "files" => &["explorer"],
+        "chrome" | "google chrome" | "browser" => &["chrome", "msedge", "firefox", "brave"],
+        "edge" | "microsoft edge" => &["msedge"],
+        "firefox" => &["firefox"],
+        "brave" => &["brave"],
+        "vs code" | "vscode" | "visual studio code" | "code" => &["code"],
+        "terminal" | "windows terminal" | "console" => &["windowsterminal", "powershell", "pwsh", "cmd"],
+        "powershell" => &["powershell", "pwsh", "windowsterminal"],
+        "cmd" | "command prompt" => &["cmd", "windowsterminal"],
+        "notepad" => &["notepad"],
+        "calculator" | "calc" => &["calculatorapp", "calculator", "applicationframehost"],
+        "settings" | "windows settings" => &["systemsettings", "applicationframehost"],
+        "discord" => &["discord"],
+        "spotify" => &["spotify"],
+        "slack" => &["slack"],
+        "steam" => &["steam", "steamwebhelper"],
+        "paint" => &["mspaint"],
+        "word" => &["winword"],
+        "excel" => &["excel"],
+        "powerpoint" => &["powerpnt"],
+        "outlook" => &["olk", "outlook"],
+        "obs" | "obs studio" => &["obs64", "obs"],
+        "vlc" => &["vlc"],
+        _ => &[],
+    };
+
+    let windows = enumerate_user_windows();
+    let mut best: Option<(i32, HWND)> = None;
+
+    for w in &windows {
+        let app_lc = w.info.app.to_ascii_lowercase();
+        let title_lc = w.info.title.to_ascii_lowercase();
+        let mut score: i32 = 0;
+
+        // Special high-precision match for File Explorer (`CabinetWClass`) so we never touch other shells
+        if matches!(q.as_str(), "explorer" | "file explorer" | "files")
+            && (w.class_name == "CabinetWClass" || w.class_name == "ExploreWClass")
+        {
+            score = 120;
+        } else if app_lc == q {
+            score = 100;
+        } else if !proc_aliases.is_empty() && proc_aliases.iter().any(|&a| app_lc == a) {
+            // For ApplicationFrameHost UWP apps (Calculator / Settings), verify title matches too!
+            if app_lc == "applicationframehost" {
+                if title_lc.contains(&q)
+                    || (q == "calc" && title_lc.contains("calculator"))
+                    || (q == "windows settings" && title_lc.contains("settings"))
+                {
+                    score = 105;
+                }
+            } else {
+                score = 95;
+            }
+        } else if app_lc.contains(&q) && q.len() >= 3 {
+            score = 80;
+        } else if title_lc == q {
+            score = 90;
+        } else if title_lc.contains(&q) && q.len() >= 2 {
+            score = 70;
+        }
+
+        if score == 0 {
+            continue;
+        }
+
+        // Tie-break by window state relevant to the operation:
+        // - Minimizing prefers a currently visible (non-minimized) window!
+        // - Restoring prefers a currently minimized window!
+        match op {
+            WindowOp::Minimize if !w.minimized => score += 20,
+            WindowOp::Restore if w.minimized => score += 20,
+            _ => {}
+        }
+
+        if best.map(|(bs, _)| score > bs).unwrap_or(true) {
+            best = Some((score, w.hwnd));
+        }
+    }
+
+    best.map(|(_, hwnd)| hwnd)
+}
+
+unsafe fn bring_hwnd_to_front(hwnd: HWND) {
+    let fg = GetForegroundWindow();
+    if fg == hwnd {
+        return;
+    }
+    let cur_tid = GetCurrentThreadId();
+    let fg_tid = if !fg.0.is_null() {
+        GetWindowThreadProcessId(fg, None)
+    } else {
+        0
+    };
+    let attached = fg_tid != 0 && fg_tid != cur_tid && AttachThreadInput(cur_tid, fg_tid, true).as_bool();
+    let _ = SetForegroundWindow(hwnd);
+    if attached {
+        let _ = AttachThreadInput(cur_tid, fg_tid, false);
+    }
+}
+
+fn is_desktop_shell_class(cls: &str) -> bool {
+    matches!(
+        cls,
+        "Progman"
+            | "WorkerW"
+            | "Shell_TrayWnd"
+            | "Shell_SecondaryTrayWnd"
+            | "ForegroundStaging"
+            | "ApplicationManager_DesktopShellWindow"
+            | "Windows.UI.Core.CoreWindow"
+            | "EdgeUiInputTopWndClass"
+            | "MultitaskingViewFrame"
+    )
+}
+
+unsafe fn read_window_class(hwnd: HWND) -> String {
+    let mut buf = [0u16; 128];
+    let n = GetClassNameW(hwnd, &mut buf);
+    if n <= 0 {
+        String::new()
+    } else {
+        String::from_utf16_lossy(&buf[..n as usize])
     }
 }
 
