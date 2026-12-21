@@ -190,10 +190,13 @@ mod tests {
 
     #[test]
     fn mcp_client_and_acp_client_work_over_real_stdio_subprocesses() {
-        // Requires python in PATH (available in this dev environment); skip gracefully if absent
-        if std::process::Command::new("python").arg("--version").output().is_err() {
+        let py_bin = if std::process::Command::new("python3").arg("--version").output().is_ok() {
+            "python3"
+        } else if std::process::Command::new("python").arg("--version").output().is_ok() {
+            "python"
+        } else {
             return;
-        }
+        };
 
         // 1. Real stdio MCP server subprocess test
         let mcp_py = r#"
@@ -224,7 +227,7 @@ for line in sys.stdin:
             name: "demo".into(),
             enabled: true,
             transport: "stdio".into(),
-            command: Some("python".into()),
+            command: Some(py_bin.into()),
             args: vec!["-u".into(), "-c".into(), mcp_py.into()],
             env: Default::default(),
             url: None,
@@ -303,11 +306,11 @@ for line in sys.stdin:
             AcpAgentConfig {
                 enabled: true,
                 name: "mock-acp".into(),
-                command: "python".into(),
+                command: py_bin.into(),
                 args: vec!["-u".into(), "-c".into(), acp_py.into()],
-                cwd: None,
                 pass_eh_mcp_server: true,
                 timeout_ms: 10_000,
+                ..Default::default()
             },
             Some(("ehd".into(), vec!["--mcp-stdio".into()])),
         );
@@ -336,5 +339,125 @@ for line in sys.stdin:
         assert_eq!(sid, "acp-sess-1");
         assert!(summary.contains("allow_once"));
         client.shutdown();
+    }
+
+    #[test]
+    fn acp_client_selects_gemini_helium_model_and_sends_multimodal_image() {
+        let py_bin = if std::process::Command::new("python3").arg("--version").output().is_ok() {
+            "python3"
+        } else if std::process::Command::new("python").arg("--version").output().is_ok() {
+            "python"
+        } else {
+            return;
+        };
+
+        let acp_py = r#"
+import sys, json
+def send(o):
+    sys.stdout.write(json.dumps(o) + "\n")
+    sys.stdout.flush()
+selected_model = None
+selected_thought = None
+for line in sys.stdin:
+    line = line.strip()
+    if not line: continue
+    msg = json.loads(line)
+    m = msg.get("method")
+    rid = msg.get("id")
+    if rid is None: continue
+    if m == "initialize":
+        send({"jsonrpc":"2.0","id":rid,"result":{"protocolVersion":1,"agentCapabilities":{"promptCapabilities":{"image":True}}}})
+    elif m == "session/new":
+        send({"jsonrpc":"2.0","id":rid,"result":{
+            "sessionId":"agy-sess-1",
+            "models":{
+                "currentModelId":"gemini-4-neon",
+                "availableModels":[
+                    {"modelId":"gemini-4-neon","name":"Gemini Neon"},
+                    {"modelId":"gemini-helium","name":"Gemini Helium"}
+                ]
+            }
+        }})
+    elif m == "session/set_config_option":
+        cid = msg["params"]["configId"]
+        val = msg["params"]["value"]
+        if cid == "model": selected_model = val
+        if cid == "thought_level": selected_thought = val
+        send({"jsonrpc":"2.0","id":rid,"result":{"configOptions":[{"id":cid,"currentValue":val}]}})
+    elif m == "session/prompt":
+        blocks = msg["params"]["prompt"]
+        has_img = any(b.get("type") == "image" and b.get("mimeType") == "image/png" for b in blocks)
+        send({"jsonrpc":"2.0","id":rid,"result":{"stopReason":"end_turn","summary":f"model={selected_model} thought={selected_thought} img={has_img}"}})
+"#;
+        struct NoopObs;
+        impl AcpObserver for NoopObs {
+            fn on_update(&self, _text: &str) {}
+            fn on_permission_requested(&self, _p: &eh_proto::AcpPermissionPrompt) -> Option<AcpPermissionDecision> {
+                Some(AcpPermissionDecision { approve: true, option_id: None })
+            }
+        }
+
+        let mut client = AcpClient::new(
+            AcpAgentConfig {
+                enabled: true,
+                name: "antigravity".into(),
+                preset: "custom".into(),
+                command: py_bin.into(),
+                args: vec!["-u".into(), "-c".into(), acp_py.into()],
+                model: Some("gemini-helium".into()),
+                thought_level: Some("low".into()),
+                allow_screenshots: true,
+                pass_eh_mcp_server: true,
+                timeout_ms: 10_000,
+                ..Default::default()
+            },
+            Some(("ehd".into(), vec!["--mcp-stdio".into()])),
+        );
+
+        let (sid, summary) = client
+            .run_prompt_with_image("open settings", Some("iVBORw0KGgo="), None, &CancelHandle::never(), &NoopObs)
+            .unwrap();
+        let st = client.status();
+        assert_eq!(sid, "agy-sess-1");
+        assert!(summary.contains("model=gemini-helium"), "summary: {summary}");
+        assert!(summary.contains("thought=low"), "summary: {summary}");
+        assert!(summary.contains("img=True"), "summary: {summary}");
+        assert!(st.supports_image_input);
+        assert_eq!(st.current_model.as_deref(), Some("gemini-helium"));
+        assert_eq!(st.available_models.len(), 2);
+        client.shutdown();
+    }
+
+    #[test]
+    fn antigravity_launch_splits_absolute_app_data_dir_and_keeps_relative() {
+        let tmp_parent = std::env::temp_dir().join("eh-agy-unit-test");
+        let abs_cfg = AcpAgentConfig {
+            preset: "antigravity".into(),
+            command: "/usr/local/bin/agy".into(),
+            app_data_dir: Some(tmp_parent.join("profile-a").to_string_lossy().into_owned()),
+            ..Default::default()
+        };
+        let (bin, args) = crate::acp::resolve_acp_launch(&abs_cfg).unwrap();
+        let _ = std::fs::remove_dir_all(&tmp_parent);
+        assert_eq!(bin, "/usr/local/bin/agy");
+        assert_eq!(
+            args,
+            vec![
+                "acp",
+                "--gemini-dir",
+                &tmp_parent.to_string_lossy(),
+                "--app-data-dir",
+                "profile-a"
+            ]
+        );
+
+        let rel_cfg = AcpAgentConfig {
+            preset: "antigravity".into(),
+            command: "/usr/local/bin/agy".into(),
+            app_data_dir: Some("event-horizon".into()),
+            ..Default::default()
+        };
+        let (_, rel_args) = crate::acp::resolve_acp_launch(&rel_cfg).unwrap();
+        assert_eq!(rel_args, vec!["acp", "--app-data-dir", "event-horizon"]);
     }
 }

@@ -55,7 +55,7 @@ pub fn probe_nvidia_vram() -> Option<GpuVramInfo> {
     })
 }
 
-/// Detect quantization packing from GGUF filename (`PTQ1_0`, `PQ2_0`, `Q2_0`, etc.).
+/// Detect quantization packing from model filename or identifier (`PTQ1_0`, `PQ2_0`, `FP8`, `Q4`, etc.).
 pub fn detect_quant_format(filename: &str) -> String {
     let up = filename.to_ascii_uppercase();
     if up.contains("PTQ1_0") {
@@ -64,12 +64,24 @@ pub fn detect_quant_format(filename: &str) -> String {
         "PQ2_0".into()
     } else if up.contains("Q2_0") {
         "Q2_0".into()
+    } else if up.contains("FP8") {
+        "FP8".into()
+    } else if up.contains("INT8") {
+        "INT8".into()
+    } else if up.contains("INT4") {
+        "INT4".into()
+    } else if up.contains("BF16") {
+        "BF16".into()
     } else if up.contains("Q4_") {
         "Q4".into()
+    } else if up.contains("Q6_") {
+        "Q6".into()
     } else if up.contains("Q8_") {
         "Q8".into()
-    } else {
+    } else if up.ends_with(".GGUF") {
         "GGUF".into()
+    } else {
+        "AUTO".into()
     }
 }
 

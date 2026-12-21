@@ -22,7 +22,7 @@ use std::time::Duration;
 use clap::Parser;
 use eh_audio::{AudioCapture, VadConfig, VadEvent, VoiceActivityDetector};
 use eh_control::{Controller, GuidedStepOutcome};
-use eh_core::EventHorizonConfig;
+use eh_core::{EventHorizonConfig, PrimaryBrain};
 use eh_llama::{
     CancelHandle, LlmActionRequest, LlmActionResponse, LlmError, LocalLlmBackend,
     ManagedLlamaServer, MockLlmBackend,
@@ -30,12 +30,12 @@ use eh_llama::{
 use eh_os::OsBackend;
 use eh_proto::{
     default_ipc_endpoint, methods, AcpPermissionParams, AcpPermissionPrompt, AcpPromptParams,
-    AutoAnswerParams, AutoApproveParams, AutoStartParams, CaptureFrameParams, DomSnapshotParams,
-    ExecuteActionParams, HelloResponse, JepaInspectParams, JepaSetDepthParams, McpCallParams,
-    OverlayConfigParams, RpcRequest, RpcResponse, SaveConfigParams, SessionAnswerParams,
-    SessionStartParams, SessionSteerParams, SetDryRunParams, Tier2PlanParams, Tier3PlanParams,
-    UiSubmitParams, UiSubmitResponse, VoiceEnrollParams, VoiceRouteTextParams, VoiceStartParams,
-    PROTOCOL_VERSION,
+    AcpSetModelParams, AutoAnswerParams, AutoApproveParams, AutoStartParams, CaptureFrameParams,
+    DomSnapshotParams, ExecuteActionParams, HelloResponse, JepaInspectParams, JepaSetDepthParams,
+    McpCallParams, OverlayConfigParams, RpcRequest, RpcResponse, SaveConfigParams,
+    SessionAnswerParams, SessionStartParams, SessionSteerParams, SetDryRunParams, Tier2PlanParams,
+    Tier3PlanParams, UiSubmitParams, UiSubmitResponse, VoiceEnrollParams, VoiceRouteTextParams,
+    VoiceStartParams, PROTOCOL_VERSION,
 };
 use eh_tier3::acp::{AcpClient, AcpControlHandle, AcpObserver, AcpPermissionDecision};
 use eh_tier3::mcp_client::McpClientPool;
@@ -199,6 +199,11 @@ enum Tier3Job {
         expected_intent_epoch: u64,
         expected_abort_epoch: u64,
         reply: Option<oneshot::Sender<RpcResponse>>,
+    },
+    AcpSetModel {
+        rpc_id: u64,
+        params: AcpSetModelParams,
+        reply: oneshot::Sender<RpcResponse>,
     },
     Shutdown,
 }
@@ -517,6 +522,8 @@ fn spawn_tier3_worker(
         exe_path,
         vec!["--mcp-stdio".into(), "--pipe".into(), pipe_name],
     ));
+    let acp_allow_screenshots = cfg.acp.allow_screenshots;
+    let acp_vision_max_dim = cfg.tier2.vision_max_dim;
     let mut acp_client = AcpClient::new(cfg.acp.clone(), eh_mcp_desc);
     let acp_handle = acp_client.control_handle();
     let mcp_configs = cfg.mcp_servers.clone();
@@ -569,26 +576,56 @@ fn spawn_tier3_worker(
                             req.abort_epoch,
                         );
                         let res = if prefer_acp {
-                            let brief = format!(
-                                "Goal: {}\nEscalation reason: {}\nConstraints: {}\nUse the attached event-horizon MCP tools to complete or recover the desktop task safely.",
-                                req.goal,
-                                reason,
-                                req.constraints.join("; ")
-                            );
-                            match acp_client.run_prompt(&brief, None, &cancel, &observer) {
-                                Ok((_sid, summary)) => Ok(Tier3ActionResult {
-                                    provider: "acp".into(),
-                                    model: "acp-agent".into(),
-                                    decision: "complete".into(),
-                                    confidence: 0.95,
-                                    rationale: summary.clone(),
-                                    actions: vec![eh_core::Action::Complete { summary }],
-                                    used_vision: false,
-                                    vision_blocked_by_privacy: false,
-                                    elapsed_ms: 0.0,
-                                    prompt_tokens: None,
-                                    completion_tokens: None,
-                                }),
+                            let brief = build_acp_desktop_prompt(&req, &reason);
+                            let img_b64 = if acp_allow_screenshots {
+                                req.frame.as_ref().and_then(|frame| {
+                                    eh_llama::som::prepare_vision_image(
+                                        frame,
+                                        req.snapshot.as_ref(),
+                                        eh_llama::som::VisionImageStyle::Clean,
+                                        acp_vision_max_dim.clamp(384, 1280),
+                                    )
+                                    .ok()
+                                    .map(|img| {
+                                        img.data_uri
+                                            .strip_prefix("data:image/png;base64,")
+                                            .unwrap_or(&img.data_uri)
+                                            .to_string()
+                                    })
+                                })
+                            } else {
+                                None
+                            };
+                            let used_vision = img_b64.is_some();
+                            let t0 = std::time::Instant::now();
+                            match acp_client.run_prompt_with_image(
+                                &brief,
+                                img_b64.as_deref(),
+                                None,
+                                &cancel,
+                                &observer,
+                            ) {
+                                Ok((_sid, summary)) => {
+                                    let model_lbl = acp_client
+                                        .status()
+                                        .current_model
+                                        .unwrap_or_else(|| "acp-agent".into());
+                                    Ok(Tier3ActionResult {
+                                        provider: "acp".into(),
+                                        model: model_lbl,
+                                        decision: "complete".into(),
+                                        confidence: 0.95,
+                                        rationale: summary.clone(),
+                                        actions: vec![eh_core::Action::Complete { summary }],
+                                        used_vision,
+                                        vision_blocked_by_privacy: false,
+                                        elapsed_ms: (t0.elapsed().as_secs_f64() * 1000.0 * 100.0)
+                                            .round()
+                                            / 100.0,
+                                        prompt_tokens: None,
+                                        completion_tokens: None,
+                                    })
+                                }
                                 Err(e) => Err(e),
                             }
                         } else {
@@ -671,6 +708,25 @@ fn spawn_tier3_worker(
                             let _ = tx_reply.send(resp);
                         }
                     }
+                    Tier3Job::AcpSetModel {
+                        rpc_id,
+                        params,
+                        reply,
+                    } => {
+                        let cancel = CancelHandle::never();
+                        let resp = match acp_client.set_model(
+                            &params.model,
+                            params.thought_level.as_deref(),
+                            &cancel,
+                        ) {
+                            Ok(st) => RpcResponse::ok(
+                                rpc_id,
+                                serde_json::to_value(st).unwrap_or(json!({})),
+                            ),
+                            Err(e) => RpcResponse::err(rpc_id, -32037, e.to_string()),
+                        };
+                        let _ = reply.send(resp);
+                    }
                     Tier3Job::Shutdown => {
                         acp_client.shutdown();
                         mcp_pool.shutdown_all();
@@ -738,12 +794,14 @@ fn dispatch_rpc(
             }
         }
 
+        methods::LIST_WINDOWS => {
+            let wins = ctrl.list_windows();
+            RpcResponse::ok(id, serde_json::to_value(wins).unwrap_or(json!([])))
+        }
+
         methods::CAPTURE_FRAME => {
             let params: CaptureFrameParams = if req.params.is_null() {
-                CaptureFrameParams {
-                    active_window_only: false,
-                    since_hash: None,
-                }
+                CaptureFrameParams::default()
             } else {
                 match serde_json::from_value(req.params) {
                     Ok(p) => p,
@@ -805,7 +863,7 @@ fn dispatch_rpc(
             };
             let (st, maybe_req) = ctrl.start_guided_session(params);
             if let Some(llm_req) = maybe_req {
-                let _ = tier2_tx.send(Tier2Job::GuidedPlan { req: llm_req });
+                dispatch_guided_plan(ctrl.config(), tier2_tx, tier3_tx, llm_req);
             }
             RpcResponse::ok(id, serde_json::to_value(st).unwrap_or(json!({})))
         }
@@ -820,7 +878,7 @@ fn dispatch_rpc(
             };
             let (steer_resp, maybe_req) = ctrl.steer_session(params);
             if let Some(llm_req) = maybe_req {
-                let _ = tier2_tx.send(Tier2Job::GuidedPlan { req: llm_req });
+                dispatch_guided_plan(ctrl.config(), tier2_tx, tier3_tx, llm_req);
             }
             RpcResponse::ok(id, serde_json::to_value(steer_resp).unwrap_or(json!({})))
         }
@@ -838,7 +896,7 @@ fn dispatch_rpc(
         methods::SESSION_RESUME => {
             let (st, maybe_req) = ctrl.resume_session();
             if let Some(llm_req) = maybe_req {
-                let _ = tier2_tx.send(Tier2Job::GuidedPlan { req: llm_req });
+                dispatch_guided_plan(ctrl.config(), tier2_tx, tier3_tx, llm_req);
             }
             RpcResponse::ok(id, serde_json::to_value(st).unwrap_or(json!({})))
         }
@@ -853,7 +911,7 @@ fn dispatch_rpc(
             };
             let (st, executions, maybe_req) = ctrl.answer_session(params);
             if let Some(llm_req) = maybe_req {
-                let _ = tier2_tx.send(Tier2Job::GuidedPlan { req: llm_req });
+                dispatch_guided_plan(ctrl.config(), tier2_tx, tier3_tx, llm_req);
             }
             RpcResponse::ok(
                 id,
@@ -905,7 +963,7 @@ fn dispatch_rpc(
             };
             match ctrl.approve_autonomous_task(params) {
                 Ok((pf_st, sess_st, llm_req)) => {
-                    let _ = tier2_tx.send(Tier2Job::GuidedPlan { req: llm_req });
+                    dispatch_guided_plan(ctrl.config(), tier2_tx, tier3_tx, llm_req);
                     RpcResponse::ok(
                         id,
                         json!({
@@ -1100,6 +1158,22 @@ fn dispatch_rpc(
                     }),
                 )
             }
+        }
+
+        methods::ACP_SET_MODEL => {
+            let params: AcpSetModelParams = match serde_json::from_value(req.params) {
+                Ok(p) => p,
+                Err(e) => {
+                    let _ = reply.send(RpcResponse::err(id, -32602, format!("invalid acp.set_model params: {e}")));
+                    return;
+                }
+            };
+            let _ = tier3_tx.send(Tier3Job::AcpSetModel {
+                rpc_id: id,
+                params,
+                reply,
+            });
+            return;
         }
 
         methods::ACP_PERMISSION => {
@@ -1362,7 +1436,7 @@ fn dispatch_rpc(
                 });
                 ctrl.record_ui_activity("text", text, Some(2), None, steer_resp.message.clone());
                 if let Some(llm_req) = maybe_req {
-                    let _ = tier2_tx.send(Tier2Job::GuidedPlan { req: llm_req });
+                    dispatch_guided_plan(ctrl.config(), tier2_tx, tier3_tx, llm_req);
                 }
                 RpcResponse::ok(
                     id,
@@ -1396,7 +1470,7 @@ fn dispatch_rpc(
                     );
                     let started = maybe_req.is_some();
                     if let Some(llm_req) = maybe_req {
-                        let _ = tier2_tx.send(Tier2Job::GuidedPlan { req: llm_req });
+                        dispatch_guided_plan(ctrl.config(), tier2_tx, tier3_tx, llm_req);
                     }
                     let summary = format!("Running: {text}");
                     ctrl.record_ui_activity("text", text, Some(2), Some(vr.route_ms), summary.clone());
@@ -1490,6 +1564,83 @@ fn dispatch_rpc(
     let _ = reply.send(sync_resp);
 }
 
+fn dispatch_guided_plan(
+    cfg: &EventHorizonConfig,
+    tier2_tx: &mpsc::Sender<Tier2Job>,
+    tier3_tx: &mpsc::Sender<Tier3Job>,
+    req: LlmActionRequest,
+) {
+    match cfg.primary_brain {
+        PrimaryBrain::Acp if cfg.acp.enabled => {
+            let _ = tier3_tx.send(Tier3Job::GuidedEscalate {
+                req,
+                prefer_acp: true,
+                reason: "primary_brain=acp".into(),
+            });
+        }
+        PrimaryBrain::Tier3Api if cfg.tier3.enabled => {
+            let _ = tier3_tx.send(Tier3Job::GuidedEscalate {
+                req,
+                prefer_acp: false,
+                reason: "primary_brain=tier3_api".into(),
+            });
+        }
+        _ => {
+            let _ = tier2_tx.send(Tier2Job::GuidedPlan { req });
+        }
+    }
+}
+
+fn build_acp_desktop_prompt(req: &LlmActionRequest, reason: &str) -> String {
+    let mut s = String::with_capacity(1024);
+    s.push_str("You are controlling the user's desktop through Event Horizon's safety-gated `event-horizon` MCP tools.\n");
+    s.push_str("Use MCP tools (`launch_app`, `window_control`, `ui_snapshot`, `capture_frame` with `includeImage: true`, `execute_action`, `list_windows`) directly to complete the goal quickly and cleanly.\n");
+    s.push_str("Prefer `launch_app` to start apps, `window_control` to focus/manage windows, `#N` `press`/`set_value` when DOM elements exist, and `capture_frame(includeImage: true)` + `pointer_click` for visual/opaque apps.\n\n");
+    s.push_str(&format!("GOAL: {}\n", req.goal.trim()));
+    if !reason.is_empty() && !reason.starts_with("primary_brain=") {
+        s.push_str(&format!("CONTEXT: {reason}\n"));
+    }
+    if let Some(ref utt) = req.utterance {
+        if !utt.trim().is_empty() && utt.trim() != req.goal.trim() {
+            s.push_str(&format!("LATEST USER STEERING: {}\n", utt.trim()));
+        }
+    }
+    if !req.constraints.is_empty() {
+        s.push_str("ENVIRONMENT & CONSTRAINTS:\n");
+        for c in &req.constraints {
+            s.push_str(&format!("- {c}\n"));
+        }
+    }
+    if let Some(ref snap) = req.snapshot {
+        s.push_str(&format!(
+            "ACTIVE WINDOW: app='{}' title='{}' snapshotId={} dom_opaque={}\n",
+            snap.window.app, snap.window.title, snap.snapshot_id, snap.dom_opaque
+        ));
+        if !snap.elements.is_empty() {
+            s.push_str("VISIBLE UI ELEMENTS (compact):\n");
+            for el in snap.elements.iter().take(60) {
+                let lbl = if el.sensitive {
+                    "<SENSITIVE>".to_string()
+                } else {
+                    el.name.chars().take(48).collect()
+                };
+                s.push_str(&format!(
+                    "  #{} {} '{}' ({},{} {}x{})\n",
+                    el.id, el.role, lbl, el.bounds.x, el.bounds.y, el.bounds.w, el.bounds.h
+                ));
+            }
+        }
+    }
+    if !req.history.is_empty() {
+        s.push_str("RECENT HISTORY:\n");
+        for h in req.history.iter().rev().take(6).rev() {
+            s.push_str(&format!("- {h}\n"));
+        }
+    }
+    s.push_str("\nComplete the goal concisely and return a short final summary.");
+    s
+}
+
 fn handle_guided_outcome(
     outcome: GuidedStepOutcome,
     tx_self: &mpsc::SyncSender<WorkerJob>,
@@ -1570,7 +1721,10 @@ fn spawn_os_worker(
                 Arc::new(ManagedLlamaServer::new(cfg.tier2.clone()))
             };
             let t2_st = tier2_backend.status();
-            let eager_start_t2 = cfg.tier2.enabled && !cfg.tier2.lazy_start && !use_mock;
+            let eager_start_t2 = cfg.primary_brain == PrimaryBrain::Local
+                && cfg.tier2.enabled
+                && !cfg.tier2.lazy_start
+                && !use_mock;
             let cfg_for_t3 = cfg.clone();
 
             let caps = backend.capabilities();
@@ -1709,7 +1863,7 @@ fn spawn_os_worker(
                                         "Active session steered by voice"
                                     );
                                     if let Some(llm_req) = maybe_req {
-                                        let _ = tier2_tx.send(Tier2Job::GuidedPlan { req: llm_req });
+                                        dispatch_guided_plan(ctrl.config(), &tier2_tx, &tier3_tx, llm_req);
                                     }
                                 }
                                 Ok(_) => {
@@ -1726,13 +1880,17 @@ fn spawn_os_worker(
 
                         match ctrl.process_voice_audio(&pcm, allow_live, still_listening) {
                             Ok(res) if !res.transcript.is_empty() => {
+                                let brain_ready = match ctrl.config().primary_brain {
+                                    PrimaryBrain::Local => ctrl.config().tier2.enabled,
+                                    PrimaryBrain::Tier3Api => ctrl.config().tier3.enabled,
+                                    PrimaryBrain::Acp => ctrl.config().acp.enabled,
+                                };
                                 if res.escalated
-                                    && ctrl.config().tier2.enabled
+                                    && brain_ready
                                     && ctrl.config().tier2.auto_escalate_voice
                                 {
                                     // Escalate voice intent into a live Guided Session so both single-step
-                                    // vision clicks and multi-step goals ("open settings and switch to dark mode")
-                                    // complete end-to-end and remain steerable mid-flight by voice!
+                                    // vision clicks and multi-step goals complete end-to-end and remain steerable!
                                     let (_st, maybe_req) = ctrl.start_guided_session_opts(
                                         SessionStartParams {
                                             mode: eh_core::ControlMode::Guided,
@@ -1744,7 +1902,7 @@ fn spawn_os_worker(
                                         true,
                                     );
                                     if let Some(llm_req) = maybe_req {
-                                        let _ = tier2_tx.send(Tier2Job::GuidedPlan { req: llm_req });
+                                        dispatch_guided_plan(ctrl.config(), &tier2_tx, &tier3_tx, llm_req);
                                     }
                                 }
                             }
@@ -1852,7 +2010,7 @@ fn spawn_os_worker(
                         if let Some(llm_req) =
                             ctrl.prepare_guided_next_step(session_id, expected_epoch)
                         {
-                            let _ = tier2_tx.send(Tier2Job::GuidedPlan { req: llm_req });
+                            dispatch_guided_plan(ctrl.config(), &tier2_tx, &tier3_tx, llm_req);
                         }
                     }
                     WorkerJob::Shutdown => {

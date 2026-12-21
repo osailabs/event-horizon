@@ -12,6 +12,8 @@ pub mod cursor;
 pub mod font;
 #[cfg(windows)]
 pub mod win32;
+#[cfg(target_os = "linux")]
+pub mod linux;
 
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
@@ -580,7 +582,7 @@ impl OverlaySink for NoopOverlay {
     }
 }
 
-/// Create the default platform overlay (`Win32HudOverlay` on Windows, `NoopOverlay` elsewhere).
+/// Create the default platform overlay (`Win32HudOverlay` on Windows, `LinuxHudOverlay` on Linux, `NoopOverlay` elsewhere).
 pub fn create_default_overlay(config: OverlayConfig, headless: bool) -> Box<dyn OverlaySink> {
     if headless {
         return Box::new(NoopOverlay::new(config));
@@ -595,7 +597,17 @@ pub fn create_default_overlay(config: OverlayConfig, headless: bool) -> Box<dyn 
             }
         }
     }
-    #[cfg(not(windows))]
+    #[cfg(target_os = "linux")]
+    {
+        match linux::LinuxHudOverlay::spawn(config.clone()) {
+            Ok(hud) => Box::new(hud),
+            Err(e) => {
+                tracing::warn!(error = %e, "Falling back to NoopOverlay");
+                Box::new(NoopOverlay::new(config))
+            }
+        }
+    }
+    #[cfg(not(any(windows, target_os = "linux")))]
     {
         Box::new(NoopOverlay::new(config))
     }

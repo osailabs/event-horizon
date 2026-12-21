@@ -4,6 +4,8 @@ pub mod frame_diff;
 pub mod mock;
 #[cfg(windows)]
 pub mod windows;
+#[cfg(target_os = "linux")]
+pub mod linux;
 
 use std::time::Duration;
 
@@ -204,7 +206,11 @@ pub fn create_default_backend() -> Result<Box<dyn OsBackend>, OsError> {
     {
         Ok(Box::new(windows::WindowsBackend::new()?))
     }
-    #[cfg(not(windows))]
+    #[cfg(target_os = "linux")]
+    {
+        Ok(Box::new(linux::LinuxBackend::new()?))
+    }
+    #[cfg(not(any(windows, target_os = "linux")))]
     {
         Ok(Box::new(mock::MockOsBackend::new()))
     }

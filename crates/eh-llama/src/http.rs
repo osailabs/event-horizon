@@ -1,10 +1,16 @@
-//! Lightweight pure-std loopback HTTP/1.1 + streaming SSE client with `< 50 ms` cancellation.
+//! Lightweight pure-std loopback/LAN HTTP/1.1 + streaming SSE client with `< 50 ms` cancellation.
 //!
-//! Dropping the `TcpStream` on cancellation causes `llama-server` to abort slot token generation
-//! immediately when `intent_epoch` increments (Flow 2 steering) or double-`Esc` fires.
+//! Works with ANY OpenAI-compatible local inference server:
+//! - PrismML & upstream `llama-server`
+//! - SGLang (`serve-nanbeige`, `python -m sglang.launch_server`)
+//! - vLLM (`vllm serve`)
+//! - Ollama (`http://127.0.0.1:11434/v1`) & LM Studio
+//!
+//! Dropping the `TcpStream` on cancellation aborts in-flight generation immediately when
+//! `intent_epoch` increments (Flow 2 steering) or double-`Esc` fires.
 
 use std::io::{BufRead, BufReader, ErrorKind, Read, Write};
-use std::net::{SocketAddr, TcpStream};
+use std::net::{SocketAddr, TcpStream, ToSocketAddrs};
 use std::time::{Duration, Instant};
 
 use serde_json::Value;
@@ -15,6 +21,7 @@ use crate::{CancelHandle, LlmError};
 pub struct ParsedEndpoint {
     pub host: String,
     pub port: u16,
+    /// Path prefix WITHOUT trailing `/v1` or `/` (e.g. `""` for `http://127.0.0.1:8000/v1`).
     pub base_path: String,
 }
 
@@ -23,11 +30,22 @@ impl ParsedEndpoint {
         let stripped = url
             .trim()
             .strip_prefix("http://")
-            .ok_or_else(|| LlmError::Config(format!("only local http:// endpoints supported in eh-llama, got '{url}'")))?;
-        let (host_port, rest) = match stripped.find('/') {
-            Some(i) => (&stripped[..i], stripped[i..].trim_end_matches('/').to_string()),
-            None => (stripped, String::new()),
+            .ok_or_else(|| {
+                LlmError::Config(format!(
+                    "only http:// endpoints supported in eh-llama (use [tier3] for https://), got '{url}'"
+                ))
+            })?;
+        let (host_port, rest_raw) = match stripped.find('/') {
+            Some(i) => (&stripped[..i], stripped[i..].trim_end_matches('/')),
+            None => (stripped, ""),
         };
+        // Normalize away a trailing `/v1` so `/v1/chat/completions` and `/v1/models` never double `/v1/v1/...`!
+        let rest = rest_raw
+            .strip_suffix("/v1")
+            .unwrap_or(rest_raw)
+            .trim_end_matches('/')
+            .to_string();
+
         let (host, port) = match host_port.rsplit_once(':') {
             Some((h, p)) => (
                 h.to_string(),
@@ -50,6 +68,17 @@ impl ParsedEndpoint {
     pub fn url(&self) -> String {
         format!("http://{}:{}{}", self.host, self.port, self.base_path)
     }
+
+    fn resolve_socket_addr(&self) -> Result<SocketAddr, LlmError> {
+        if let Ok(a) = self.addr_str().parse::<SocketAddr>() {
+            return Ok(a);
+        }
+        self.addr_str()
+            .to_socket_addrs()
+            .map_err(|e| LlmError::Http(format!("resolve {}: {e}", self.addr_str())))?
+            .next()
+            .ok_or_else(|| LlmError::Http(format!("no address resolved for {}", self.addr_str())))
+    }
 }
 
 #[derive(Debug, Clone, Default)]
@@ -65,45 +94,121 @@ pub struct ChatStreamResult {
 
 /// Fast health probe (`GET /health`). Returns `Ok(true)` on HTTP 200, `Ok(false)` on 503/loading.
 pub fn get_health(ep: &ParsedEndpoint, timeout_ms: u64) -> Result<bool, LlmError> {
-    let addr: SocketAddr = format!("{}:{}", ep.host, ep.port)
-        .parse()
-        .map_err(|e| LlmError::Http(format!("invalid address {}: {e}", ep.addr_str())))?;
+    let (status, _) = get_simple(ep, "/health", None, timeout_ms)?;
+    if status == 200 {
+        Ok(true)
+    } else if status == 503 {
+        Ok(false)
+    } else {
+        Err(LlmError::Http(format!("unexpected /health status HTTP {status}")))
+    }
+}
+
+/// Query `GET /v1/models` to verify OpenAI-compatible server readiness and discover the active model ID.
+pub fn get_first_model_id(
+    ep: &ParsedEndpoint,
+    api_key: Option<&str>,
+    timeout_ms: u64,
+) -> Result<Option<String>, LlmError> {
+    let (status, body) = get_simple(ep, "/v1/models", api_key, timeout_ms)?;
+    if status < 200 || status >= 300 {
+        return Err(LlmError::Http(format!("GET /v1/models returned HTTP {status}")));
+    }
+    let v: Value = serde_json::from_str(&body)
+        .map_err(|e| LlmError::InvalidOutput(format!("invalid /v1/models JSON: {e}")))?;
+    let id = v
+        .pointer("/data/0/id")
+        .or_else(|| v.pointer("/models/0/name"))
+        .and_then(|x| x.as_str())
+        .map(|s| s.to_string());
+    Ok(id)
+}
+
+/// Unified health probe supporting llama-server, SGLang, vLLM, Ollama, and LM Studio.
+/// Checks `/health` first, falling back to `/v1/models` if `/health` isn't implemented (404).
+pub fn probe_server_ready(
+    ep: &ParsedEndpoint,
+    api_key: Option<&str>,
+    timeout_ms: u64,
+) -> bool {
+    match get_health(ep, timeout_ms) {
+        Ok(true) => true,
+        Ok(false) => false,
+        Err(_) => get_first_model_id(ep, api_key, timeout_ms).is_ok(),
+    }
+}
+
+fn get_simple(
+    ep: &ParsedEndpoint,
+    rel_path: &str,
+    api_key: Option<&str>,
+    timeout_ms: u64,
+) -> Result<(u16, String), LlmError> {
+    let addr = ep.resolve_socket_addr()?;
     let mut stream = TcpStream::connect_timeout(&addr, Duration::from_millis(timeout_ms))
         .map_err(|e| LlmError::Http(format!("connect {}: {e}", ep.addr_str())))?;
     let _ = stream.set_read_timeout(Some(Duration::from_millis(timeout_ms)));
     let _ = stream.set_write_timeout(Some(Duration::from_millis(timeout_ms)));
 
+    let auth_hdr = api_key
+        .map(|k| format!("Authorization: Bearer {k}\r\n"))
+        .unwrap_or_default();
     let req = format!(
-        "GET {}/health HTTP/1.1\r\nHost: {}:{}\r\nConnection: close\r\n\r\n",
+        "GET {}{rel_path} HTTP/1.1\r\nHost: {}:{}\r\n{auth_hdr}Connection: close\r\n\r\n",
         ep.base_path, ep.host, ep.port
     );
     stream
         .write_all(req.as_bytes())
-        .map_err(|e| LlmError::Http(format!("health write failed: {e}")))?;
+        .map_err(|e| LlmError::Http(format!("GET {rel_path} write failed: {e}")))?;
 
-    let mut status_line = String::new();
     let mut reader = BufReader::new(stream);
+    let mut status_line = String::new();
     reader
         .read_line(&mut status_line)
-        .map_err(|e| LlmError::Http(format!("health read failed: {e}")))?;
+        .map_err(|e| LlmError::Http(format!("GET {rel_path} read failed: {e}")))?;
+    let status = status_line
+        .split_whitespace()
+        .nth(1)
+        .and_then(|s| s.parse::<u16>().ok())
+        .unwrap_or(0);
 
-    if status_line.contains(" 200 ") {
-        Ok(true)
-    } else if status_line.contains(" 503 ") {
-        Ok(false)
-    } else {
-        Err(LlmError::Http(format!(
-            "unexpected /health response: {}",
-            status_line.trim()
-        )))
+    let mut is_chunked = false;
+    loop {
+        let mut line = String::new();
+        if reader.read_line(&mut line).unwrap_or(0) == 0 {
+            break;
+        }
+        let tr = line.trim();
+        if tr.is_empty() {
+            break;
+        }
+        let lc = tr.to_ascii_lowercase();
+        if lc.starts_with("transfer-encoding:") && lc.contains("chunked") {
+            is_chunked = true;
+        }
     }
+
+    let deadline = Instant::now() + Duration::from_millis(timeout_ms.max(200));
+    let cancel = CancelHandle::never();
+    let body = read_body_text(&mut reader, is_chunked, &cancel, deadline).unwrap_or_default();
+    Ok((status, body))
 }
 
 /// Send `POST /v1/chat/completions` with `"stream": true` and poll cancellation every 50 ms.
-/// Dropping the TCP connection on cancellation aborts `llama-server` generation cleanly.
+/// Dropping the TCP connection on cancellation aborts generation cleanly on local servers.
 pub fn post_chat_completions_stream(
     ep: &ParsedEndpoint,
     body_json: &str,
+    cancel: &CancelHandle,
+    timeout: Duration,
+) -> Result<ChatStreamResult, LlmError> {
+    post_chat_completions_stream_auth(ep, body_json, None, cancel, timeout)
+}
+
+pub fn post_chat_completions_stream_auth(
+    ep: &ParsedEndpoint,
+    body_json: &str,
+    api_key: Option<&str>,
     cancel: &CancelHandle,
     timeout: Duration,
 ) -> Result<ChatStreamResult, LlmError> {
@@ -113,9 +218,7 @@ pub fn post_chat_completions_stream(
 
     let t0 = Instant::now();
     let deadline = t0 + timeout;
-    let addr: SocketAddr = format!("{}:{}", ep.host, ep.port)
-        .parse()
-        .map_err(|e| LlmError::Http(format!("invalid address {}: {e}", ep.addr_str())))?;
+    let addr = ep.resolve_socket_addr()?;
 
     let mut stream = TcpStream::connect_timeout(&addr, Duration::from_millis(2500))
         .map_err(|e| LlmError::Http(format!("connect {}: {e}", ep.addr_str())))?;
@@ -124,8 +227,11 @@ pub fn post_chat_completions_stream(
     let _ = stream.set_read_timeout(Some(Duration::from_millis(50)));
 
     let path = format!("{}/v1/chat/completions", ep.base_path);
+    let auth_hdr = api_key
+        .map(|k| format!("Authorization: Bearer {k}\r\n"))
+        .unwrap_or_default();
     let header = format!(
-        "POST {path} HTTP/1.1\r\nHost: {}:{}\r\nContent-Type: application/json\r\nAccept: text/event-stream\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+        "POST {path} HTTP/1.1\r\nHost: {}:{}\r\n{auth_hdr}Content-Type: application/json\r\nAccept: text/event-stream\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
         ep.host,
         ep.port,
         body_json.len()
@@ -165,7 +271,8 @@ pub fn post_chat_completions_stream(
     if status_code < 200 || status_code >= 300 {
         let err_body = read_body_text(&mut reader, is_chunked, cancel, deadline).unwrap_or_default();
         return Err(LlmError::Http(format!(
-            "HTTP {status_code} from llama-server: {}",
+            "HTTP {status_code} from {}: {}",
+            ep.url(),
             err_body.chars().take(600).collect::<String>()
         )));
     }
@@ -173,7 +280,6 @@ pub fn post_chat_completions_stream(
     let mut res = ChatStreamResult::default();
 
     if !is_sse {
-        // Handle non-streaming JSON fallback cleanly
         let body = read_body_text(&mut reader, is_chunked, cancel, deadline)?;
         let v: Value = serde_json::from_str(&body)
             .map_err(|e| LlmError::InvalidOutput(format!("non-SSE JSON parse error: {e}")))?;
@@ -187,12 +293,20 @@ pub fn post_chat_completions_stream(
         }
         extract_timings_and_usage(&v, &mut res);
         res.elapsed_ms = t0.elapsed().as_secs_f64() * 1000.0;
+        if res.decode_tok_s.is_none() {
+            if let Some(ct) = res.completion_tokens {
+                if ct > 0 && res.elapsed_ms > 1.0 {
+                    res.decode_tok_s = Some(ct as f64 / (res.elapsed_ms / 1000.0));
+                }
+            }
+        }
         return Ok(res);
     }
 
     // 2. Stream SSE events (either chunked transfer encoding or plain connection-close stream)
     let mut sse_buf = String::new();
     let mut done = false;
+    let mut first_token_at: Option<Instant> = None;
 
     while !done {
         if cancel.is_cancelled() {
@@ -231,9 +345,15 @@ pub fn post_chat_completions_stream(
                 if let Ok(v) = serde_json::from_str::<Value>(data) {
                     if let Some(delta) = v.pointer("/choices/0/delta") {
                         if let Some(c) = delta.get("content").and_then(|x| x.as_str()) {
+                            if !c.is_empty() && first_token_at.is_none() {
+                                first_token_at = Some(Instant::now());
+                            }
                             res.content.push_str(c);
                         }
                         if let Some(r) = delta.get("reasoning_content").and_then(|x| x.as_str()) {
+                            if !r.is_empty() && first_token_at.is_none() {
+                                first_token_at = Some(Instant::now());
+                            }
                             res.reasoning_content.push_str(r);
                         }
                     }
@@ -244,6 +364,18 @@ pub fn post_chat_completions_stream(
     }
 
     res.elapsed_ms = t0.elapsed().as_secs_f64() * 1000.0;
+    // Synthesize decode tok/s for OpenAI-compatible servers (SGLang/vLLM) that report `usage` without llama.cpp `timings`
+    if res.decode_tok_s.is_none() {
+        if let Some(ct) = res.completion_tokens {
+            if ct > 0 {
+                let gen_s = first_token_at
+                    .map(|ft| ft.elapsed().as_secs_f64())
+                    .unwrap_or_else(|| res.elapsed_ms / 1000.0)
+                    .max(0.005);
+                res.decode_tok_s = Some(ct as f64 / gen_s);
+            }
+        }
+    }
     Ok(res)
 }
 
@@ -264,7 +396,10 @@ fn extract_timings_and_usage(v: &Value, res: &mut ChatStreamResult) {
     }
     if let Some(u) = v.get("usage") {
         if res.prompt_tokens.is_none() {
-            res.prompt_tokens = u.get("prompt_tokens").and_then(|x| x.as_u64()).map(|n| n as u32);
+            res.prompt_tokens = u
+                .get("prompt_tokens")
+                .and_then(|x| x.as_u64())
+                .map(|n| n as u32);
         }
         if res.completion_tokens.is_none() {
             res.completion_tokens = u
@@ -386,5 +521,23 @@ fn read_body_text<R: BufRead>(
             }
         }
         Ok(String::from_utf8_lossy(&out).into_owned())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parsed_endpoint_strips_trailing_v1_cleanly() {
+        let ep = ParsedEndpoint::parse("http://127.0.0.1:8000/v1").unwrap();
+        assert_eq!(ep.host, "127.0.0.1");
+        assert_eq!(ep.port, 8000);
+        assert_eq!(ep.base_path, "");
+        assert_eq!(ep.url(), "http://127.0.0.1:8000");
+
+        let ep2 = ParsedEndpoint::parse("http://localhost:11434/v1/").unwrap();
+        assert_eq!(ep2.base_path, "");
+        assert_eq!(ep2.port, 11434);
     }
 }

@@ -17,6 +17,7 @@ pub mod methods {
     pub const HELLO: &str = "eh/hello";
     pub const STATUS: &str = "eh/status";
     pub const DOM_SNAPSHOT: &str = "eh/dom.snapshot";
+    pub const LIST_WINDOWS: &str = "eh/windows.list";
     pub const CAPTURE_FRAME: &str = "eh/capture.frame";
     pub const ACTION_EXECUTE: &str = "eh/action.execute";
     pub const MODE_SET_DRY_RUN: &str = "eh/mode.set_dry_run";
@@ -53,6 +54,7 @@ pub mod methods {
     pub const ACP_STATUS: &str = "eh/acp.status";
     pub const ACP_PROMPT: &str = "eh/acp.prompt";
     pub const ACP_PERMISSION: &str = "eh/acp.permission";
+    pub const ACP_SET_MODEL: &str = "eh/acp.set_model";
     pub const JEPA_STATUS: &str = "eh/jepa.status";
     pub const JEPA_INSPECT: &str = "eh/jepa.inspect";
     pub const JEPA_SET_DEPTH: &str = "eh/jepa.set_depth";
@@ -240,13 +242,18 @@ pub struct DomSnapshotParams {
     pub timeout_ms: Option<u64>,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct CaptureFrameParams {
     #[serde(default)]
     pub active_window_only: bool,
     #[serde(default)]
     pub since_hash: Option<u64>,
+    /// When true, also include a privacy-redacted downscaled PNG (base64) for MCP/ACP multimodal callers.
+    #[serde(default)]
+    pub include_image: bool,
+    #[serde(default)]
+    pub max_dim: Option<u32>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -260,6 +267,12 @@ pub struct CaptureFrameResponse {
     pub elapsed_ms: f64,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub visual_state: Option<JepaVisualSummary>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub image_png_base64: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub encoded_width: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub encoded_height: Option<u32>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -725,18 +738,45 @@ pub struct AcpPermissionOptionInfo {
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
+pub struct AcpModelOption {
+    pub id: String,
+    pub name: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
 pub struct AcpStatusResponse {
     pub enabled: bool,
     pub name: String,
+    #[serde(default)]
+    pub preset: String,
     pub command: String,
     pub connected: bool,
     pub busy: bool,
     pub pass_eh_mcp_server: bool,
     pub active_session_id: Option<String>,
+    #[serde(default)]
+    pub current_model: Option<String>,
+    #[serde(default)]
+    pub thought_level: Option<String>,
+    #[serde(default)]
+    pub available_models: Vec<AcpModelOption>,
+    #[serde(default)]
+    pub supports_image_input: bool,
+    #[serde(default)]
+    pub auth_required: bool,
     pub pending_permission: Option<AcpPermissionPrompt>,
     pub recent_updates: Vec<String>,
     pub last_result: Option<String>,
     pub error: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct AcpSetModelParams {
+    pub model: String,
+    #[serde(default)]
+    pub thought_level: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -895,6 +935,12 @@ pub struct UiStateResponse {
     pub tier2_vram_free_mb: Option<u64>,
     pub tier2_vram_total_mb: Option<u64>,
     pub tier3_enabled: bool,
+    #[serde(default)]
+    pub acp_enabled: bool,
+    #[serde(default)]
+    pub acp_model: Option<String>,
+    #[serde(default)]
+    pub primary_brain: String,
     pub recent_activity: Vec<UiActivityItem>,
 }
 

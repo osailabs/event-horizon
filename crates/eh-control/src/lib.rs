@@ -416,6 +416,12 @@ impl Controller {
             String::new()
         };
 
+        let primary_brain = match self.config.primary_brain {
+            eh_core::PrimaryBrain::Local => "local",
+            eh_core::PrimaryBrain::Tier3Api => "tier3_api",
+            eh_core::PrimaryBrain::Acp => "acp",
+        };
+
         UiStateResponse {
             ui_mood: ui_mood.into(),
             phase: self.phase,
@@ -450,6 +456,9 @@ impl Controller {
             tier2_vram_free_mb: tier2_st.vram_free_mb,
             tier2_vram_total_mb: tier2_st.vram_total_mb,
             tier3_enabled: self.config.tier3.enabled,
+            acp_enabled: self.config.acp.enabled,
+            acp_model: self.config.acp.model.clone(),
+            primary_brain: primary_brain.into(),
             recent_activity: self.recent_activity.iter().rev().take(15).cloned().collect(),
         }
     }
@@ -931,6 +940,10 @@ impl Controller {
         Ok(snap)
     }
 
+    pub fn list_windows(&self) -> Vec<WindowInfo> {
+        self.os.list_windows()
+    }
+
     pub fn capture_frame(
         &mut self,
         params: CaptureFrameParams,
@@ -941,7 +954,12 @@ impl Controller {
         } else {
             CaptureTarget::PrimaryScreen
         };
-        match self.os.capture_frame(target, params.since_hash)? {
+        let since = if params.include_image {
+            None
+        } else {
+            params.since_hash
+        };
+        match self.os.capture_frame(target, since)? {
             CaptureResult::Unchanged {
                 width,
                 height,
@@ -958,6 +976,9 @@ impl Controller {
                     .last_visual_state
                     .as_ref()
                     .map(ScreenVisualState::to_summary),
+                image_png_base64: None,
+                encoded_width: None,
+                encoded_height: None,
             }),
             CaptureResult::Changed(frame) => {
                 self.state_seq += 1;
@@ -976,6 +997,33 @@ impl Controller {
                 } else {
                     None
                 };
+                let (image_png_base64, encoded_width, encoded_height) = if params.include_image {
+                    let max_dim = params
+                        .max_dim
+                        .unwrap_or(self.config.tier2.vision_max_dim)
+                        .clamp(384, 1920);
+                    match eh_llama::som::prepare_vision_image(
+                        &frame,
+                        self.last_snapshot.as_ref(),
+                        eh_llama::som::VisionImageStyle::Clean,
+                        max_dim,
+                    ) {
+                        Ok(img) => {
+                            let b64 = img
+                                .data_uri
+                                .strip_prefix("data:image/png;base64,")
+                                .unwrap_or(&img.data_uri)
+                                .to_string();
+                            (Some(b64), Some(img.encoded_w), Some(img.encoded_h))
+                        }
+                        Err(e) => {
+                            tracing::warn!(error = %e, "Failed encoding redacted PNG for capture_frame");
+                            (None, None, None)
+                        }
+                    }
+                } else {
+                    (None, None, None)
+                };
                 Ok(CaptureFrameResponse {
                     changed: true,
                     width: frame.width,
@@ -984,6 +1032,9 @@ impl Controller {
                     dirty_mask: frame.dirty_mask,
                     elapsed_ms: frame.elapsed_ms,
                     visual_state,
+                    image_png_base64,
+                    encoded_width,
+                    encoded_height,
                 })
             }
         }

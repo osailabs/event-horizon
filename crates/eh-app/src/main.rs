@@ -76,6 +76,20 @@ fn main() {
     let gpu_info = eh_llama::vram::probe_nvidia_vram();
     let has_nvidia_gpu = gpu_info.is_some();
 
+    // On Linux Wayland sessions with XWayland (`DISPLAY` set), prefer X11 for GTK so the floating
+    // Command Pill gets true bottom-center positioning, always-on-top, skip-taskbar, and global
+    // hotkeys (`Ctrl+Shift+Space` / `Alt+Shift+Space`). Also disable WebKitGTK's DMA-BUF renderer
+    // on NVIDIA GPUs to prevent blank/black transparent WebViews.
+    #[cfg(target_os = "linux")]
+    {
+        if std::env::var_os("GDK_BACKEND").is_none() && std::env::var_os("DISPLAY").is_some() {
+            std::env::set_var("GDK_BACKEND", "x11");
+        }
+        if has_nvidia_gpu && std::env::var_os("WEBKIT_DISABLE_DMABUF_RENDERER").is_none() {
+            std::env::set_var("WEBKIT_DISABLE_DMABUF_RENDERER", "1");
+        }
+    }
+
     let daemon = Arc::new(DaemonClient::new(work_dir.clone()));
 
     let event_loop = EventLoopBuilder::<UserEvent>::with_user_event().build();
@@ -84,9 +98,11 @@ fn main() {
     // -------------------------------------------------------------------------
     // Window 1: Floating Skydive Command Pill (frameless, exact pill region, topmost)
     // -------------------------------------------------------------------------
-    let mut pill_builder = WindowBuilder::new()
+    let pill_builder = WindowBuilder::new()
         .with_title("Event Horizon Command Bar")
         .with_inner_size(LogicalSize::new(PILL_W, PILL_H))
+        .with_min_inner_size(LogicalSize::new(PILL_W, PILL_H))
+        .with_max_inner_size(LogicalSize::new(PILL_W, PILL_H))
         .with_decorations(false)
         .with_transparent(true)
         .with_always_on_top(true)
@@ -94,44 +110,98 @@ fn main() {
         .with_visible(false);
 
     #[cfg(windows)]
-    {
+    let pill_builder = {
         use tao::platform::windows::WindowBuilderExtWindows;
-        pill_builder = pill_builder
+        pill_builder
             .with_skip_taskbar(true)
-            .with_undecorated_shadow(false);
-    }
+            .with_undecorated_shadow(false)
+    };
+
+    #[cfg(target_os = "linux")]
+    let pill_builder = {
+        use tao::platform::unix::WindowBuilderExtUnix;
+        pill_builder.with_skip_taskbar(true)
+    };
 
     let pill_window = pill_builder
         .build(&event_loop)
         .expect("failed creating floating command pill window");
 
-    // Position bottom-center in exact physical pixels (works at 100%, 125%, 150%, 200% DPI!)
-    if let Some(mon) = pill_window.primary_monitor().or_else(|| pill_window.current_monitor()) {
-        let mon_pos = mon.position();
-        let mon_sz = mon.size();
-        let win_sz = pill_window.outer_size();
-        let margin_bottom = (64.0 * mon.scale_factor()).round() as i32;
-        let px = mon_pos.x + ((mon_sz.width as i32 - win_sz.width as i32) / 2).max(16);
-        let py = mon_pos.y + (mon_sz.height as i32 - win_sz.height as i32 - margin_bottom).max(24);
-        pill_window.set_outer_position(PhysicalPosition::new(px, py));
-    }
+    position_pill_bottom_center(&pill_window);
 
     let pill_hwnd = window_hwnd(&pill_window);
     apply_capture_exclusion(pill_hwnd);
     let init_sz = pill_window.inner_size();
     apply_pill_window_region(pill_hwnd, init_sz.width as i32, init_sz.height as i32);
-    pill_window.set_visible(true);
+
+    #[cfg(target_os = "linux")]
+    {
+        use gtk::prelude::GtkWindowExt;
+        use tao::platform::unix::WindowExtUnix;
+        let gtk_win = pill_window.gtk_window();
+        gtk_win.set_skip_taskbar_hint(true);
+        gtk_win.set_skip_pager_hint(true);
+        gtk_win.set_keep_above(true);
+        gtk_win.stick();
+    }
 
     let proxy_pill = proxy.clone();
-    let pill_webview = WebViewBuilder::new()
+    let pill_wv_builder = WebViewBuilder::new()
         .with_transparent(true)
         .with_background_color((0, 0, 0, 0))
+        .with_incognito(true)
         .with_html(PILL_HTML)
         .with_ipc_handler(move |req| {
             let _ = proxy_pill.send_event(UserEvent::PillIpc(req.body().to_string()));
-        })
+        });
+    #[cfg(target_os = "linux")]
+    let pill_webview = {
+        use gtk::prelude::{ContainerExt, GtkWindowExt, WidgetExt};
+        use tao::platform::unix::WindowExtUnix;
+        use wry::WebViewBuilderExtUnix;
+        let vbox = pill_window
+            .default_vbox()
+            .expect("GTK floating pill window missing default_vbox");
+        // WebKitGTK defaults to a 200px tall natural size request; wrap in a GtkFixed or
+        // constrain the GTK window + child directly so the pill stays an exact 604x64 stadium!
+        let wv = pill_wv_builder
+            .build_gtk(vbox)
+            .expect("failed creating floating pill WebView");
+        vbox.set_size_request(PILL_W as i32, PILL_H as i32);
+        for child in vbox.children() {
+            child.set_size_request(PILL_W as i32, PILL_H as i32);
+        }
+        let gtk_win = pill_window.gtk_window();
+        let geom = gtk::gdk::Geometry::new(
+            PILL_W as i32,
+            PILL_H as i32,
+            PILL_W as i32,
+            PILL_H as i32,
+            PILL_W as i32,
+            PILL_H as i32,
+            0,
+            0,
+            0.0,
+            0.0,
+            gtk::gdk::Gravity::Center,
+        );
+        gtk_win.set_geometry_hints(
+            None::<&gtk::Widget>,
+            Some(&geom),
+            gtk::gdk::WindowHints::MIN_SIZE | gtk::gdk::WindowHints::MAX_SIZE,
+        );
+        gtk_win.set_default_size(PILL_W as i32, PILL_H as i32);
+        gtk_win.resize(PILL_W as i32, PILL_H as i32);
+        wv
+    };
+    #[cfg(not(target_os = "linux"))]
+    let pill_webview = pill_wv_builder
         .build(&pill_window)
         .expect("failed creating floating pill WebView2");
+
+    pill_window.set_visible(true);
+    pill_window.set_inner_size(LogicalSize::new(PILL_W, PILL_H));
+    position_pill_bottom_center(&pill_window);
 
     // -------------------------------------------------------------------------
     // Window 2: First-Run Setup Wizard & Settings Hub
@@ -149,11 +219,23 @@ fn main() {
     let pill_window_id: WindowId = pill_window.id();
 
     let proxy_hub = proxy.clone();
-    let hub_webview = WebViewBuilder::new()
+    let hub_wv_builder = WebViewBuilder::new()
         .with_html(HUB_HTML)
         .with_ipc_handler(move |req| {
             let _ = proxy_hub.send_event(UserEvent::HubIpc(req.body().to_string()));
-        })
+        });
+    #[cfg(target_os = "linux")]
+    let hub_webview = {
+        use tao::platform::unix::WindowExtUnix;
+        use wry::WebViewBuilderExtUnix;
+        let vbox = hub_window
+            .default_vbox()
+            .expect("GTK hub window missing default_vbox");
+        hub_wv_builder.build_gtk(vbox)
+    }
+    .expect("failed creating setup/settings WebView");
+    #[cfg(not(target_os = "linux"))]
+    let hub_webview = hub_wv_builder
         .build(&hub_window)
         .expect("failed creating setup/settings WebView2");
 
@@ -571,6 +653,7 @@ fn main() {
                         }
                         "save_config" => {
                             let cfg_val = msg["config"].clone();
+                            let want_restart = msg["restart"].as_bool().unwrap_or(false);
                             let d = Arc::clone(&daemon);
                             let px = proxy.clone();
                             std::thread::spawn(move || {
@@ -582,8 +665,15 @@ fn main() {
                                         if let Ok(s) = serde_json::to_string(&saved) {
                                             let _ = px.send_event(UserEvent::ConfigLoaded(s));
                                         }
+                                        if want_restart {
+                                            let _ = d.restart();
+                                        }
                                         let _ = px.send_event(UserEvent::Toast(
-                                            "Settings saved and applied live!".into(),
+                                            if want_restart {
+                                                "Settings saved and runtime reloaded!".into()
+                                            } else {
+                                                "Settings saved and applied live!".into()
+                                            },
                                             false,
                                         ));
                                     }
@@ -747,7 +837,34 @@ fn bootstrap_hub_async(
     });
 }
 
-/// Generate a crisp 32x32 procedural RGBA Event Horizon orbital ring icon for the Windows System Tray.
+/// Position the floating command pill bottom-center in exact physical pixels.
+fn position_pill_bottom_center(pill_window: &tao::window::Window) {
+    if let Some(mon) = pill_window
+        .primary_monitor()
+        .or_else(|| pill_window.current_monitor())
+    {
+        let scale = mon.scale_factor();
+        let mon_pos = mon.position();
+        let mon_sz = mon.size();
+        let raw_win = pill_window.outer_size();
+        let win_w = if raw_win.width >= 100 {
+            raw_win.width as i32
+        } else {
+            (PILL_W * scale).round() as i32
+        };
+        let win_h = if raw_win.height >= 24 {
+            raw_win.height as i32
+        } else {
+            (PILL_H * scale).round() as i32
+        };
+        let margin_bottom = (64.0 * scale).round() as i32;
+        let px = mon_pos.x + ((mon_sz.width as i32 - win_w) / 2).max(16);
+        let py = mon_pos.y + (mon_sz.height as i32 - win_h - margin_bottom).max(24);
+        pill_window.set_outer_position(PhysicalPosition::new(px, py));
+    }
+}
+
+/// Generate a crisp 32x32 procedural RGBA Event Horizon orbital ring icon for the System Tray.
 fn make_tray_icon() -> Option<Icon> {
     let size = 32u32;
     let mut rgba = vec![0u8; (size * size * 4) as usize];
@@ -889,10 +1006,31 @@ fn acquire_single_instance_lock() -> Option<SingleInstanceGuard> {
     }
 }
 
-#[cfg(not(windows))]
+#[cfg(unix)]
+struct SingleInstanceGuard(#[allow(dead_code)] std::fs::File);
+
+#[cfg(unix)]
+fn acquire_single_instance_lock() -> Option<SingleInstanceGuard> {
+    use std::os::fd::AsRawFd;
+    let dir = std::env::var("XDG_RUNTIME_DIR").unwrap_or_else(|_| "/tmp".into());
+    let path = std::path::PathBuf::from(dir).join("event-horizon-app.lock");
+    let file = std::fs::OpenOptions::new()
+        .create(true)
+        .read(true)
+        .write(true)
+        .open(path)
+        .ok()?;
+    let rc = unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) };
+    if rc != 0 {
+        return None;
+    }
+    Some(SingleInstanceGuard(file))
+}
+
+#[cfg(not(any(windows, unix)))]
 struct SingleInstanceGuard;
 
-#[cfg(not(windows))]
+#[cfg(not(any(windows, unix)))]
 fn acquire_single_instance_lock() -> Option<SingleInstanceGuard> {
     Some(SingleInstanceGuard)
 }

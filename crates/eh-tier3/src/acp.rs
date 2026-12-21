@@ -1,14 +1,23 @@
 //! Agent Client Protocol (ACP) Client over UTF-8 line-delimited JSON-RPC 2.0 (`stdio`).
 //!
-//! Implements the full lifecycle from `docs/05-protocols-and-ipc.md`:
-//! 1. `initialize` -> negotiate protocol version & capabilities
-//! 2. `session/new` (or `session/resume`) -> pass `cwd` + approved MCP servers (including Event Horizon's
-//!    own `ehd --mcp-stdio` descriptor so the external agent executes GUI steps under `eh-safety`!)
-//! 3. `session/prompt` -> concurrently handles bidirectional `session/update` progress notifications
-//!    AND `session/request_permission` requests bridged directly into Event Horizon's `AwaitingConfirm` gate!
-//! 4. Cancellation / double-`Esc` -> polls `CancelHandle` every <= 40 ms and sends `session/cancel` immediately!
+//! Implements the full lifecycle from `docs/05-protocols-and-ipc.md` plus first-class presets for:
+//! - **Antigravity (`agy acp`)** — supports **Gemini Helium** (`gemini-helium`), Gemini Neon,
+//!   Gemini Carbon, Gemini Hydrogen, Claude, etc., with isolated `--app-data-dir` (matching T3 Code),
+//!   live `session/set_config_option` (`model`, `thought_level`), and multimodal PNG screenshots!
+//! - **Claude Code (`claude-agent-acp`)**
+//! - **Codex (`codex-acp`)**
+//! - **Custom ACP stdio agents**
+//!
+//! Lifecycle:
+//! 1. `initialize` -> negotiate protocol version & capabilities (`promptCapabilities.image`, auth)
+//! 2. `session/new` (or `session/resume`) -> pass `cwd` + Event Horizon's safety-gated `ehd --mcp-stdio`
+//! 3. Apply configured `model` & `thought_level` (`session/set_config_option` / `session/set_model`)
+//! 4. `session/prompt` -> stream text + optional redacted desktop PNG screenshot, bridging
+//!    `session/update` progress & `session/request_permission` into Event Horizon's `AwaitingConfirm`
+//! 5. Cancellation / double-`Esc` -> polls `CancelHandle` every <= 40 ms and sends `session/cancel` immediately!
 
 use std::io::{BufRead, BufReader, Write};
+use std::path::PathBuf;
 use std::process::{Child, ChildStdin, Command, Stdio};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{mpsc, Arc, Mutex};
@@ -16,7 +25,9 @@ use std::time::{Duration, Instant};
 
 use eh_core::{AcpAgentConfig, RiskClass};
 use eh_llama::CancelHandle;
-use eh_proto::{AcpPermissionOptionInfo, AcpPermissionPrompt, AcpStatusResponse};
+use eh_proto::{
+    AcpModelOption, AcpPermissionOptionInfo, AcpPermissionPrompt, AcpStatusResponse,
+};
 use serde_json::{json, Value};
 
 use crate::Tier3Error;
@@ -52,11 +63,17 @@ pub struct AcpControlHandle {
 struct AcpLiveState {
     enabled: bool,
     name: String,
+    preset: String,
     command: String,
     pass_eh_mcp_server: bool,
     connected: bool,
     busy: bool,
     active_session_id: Option<String>,
+    current_model: Option<String>,
+    thought_level: Option<String>,
+    available_models: Vec<AcpModelOption>,
+    supports_image_input: bool,
+    auth_required: bool,
     pending_permission: Option<(AcpPermissionPrompt, mpsc::Sender<AcpPermissionDecision>)>,
     recent_updates: Vec<String>,
     last_result: Option<String>,
@@ -69,11 +86,17 @@ impl AcpControlHandle {
         AcpStatusResponse {
             enabled: st.enabled,
             name: st.name.clone(),
+            preset: st.preset.clone(),
             command: st.command.clone(),
             connected: st.connected,
             busy: st.busy,
             pass_eh_mcp_server: st.pass_eh_mcp_server,
             active_session_id: st.active_session_id.clone(),
+            current_model: st.current_model.clone(),
+            thought_level: st.thought_level.clone(),
+            available_models: st.available_models.clone(),
+            supports_image_input: st.supports_image_input,
+            auth_required: st.auth_required,
             pending_permission: st.pending_permission.as_ref().map(|(p, _)| p.clone()),
             recent_updates: st.recent_updates.clone(),
             last_result: st.last_result.clone(),
@@ -103,6 +126,176 @@ impl AcpControlHandle {
     }
 }
 
+/// Resolve the default isolated Antigravity app-data-dir for Event Horizon (mirroring T3 Code).
+pub fn default_antigravity_data_dir() -> PathBuf {
+    let base = std::env::var("XDG_CONFIG_HOME")
+        .map(PathBuf::from)
+        .ok()
+        .or_else(|| {
+            std::env::var("HOME")
+                .ok()
+                .map(|h| PathBuf::from(h).join(".config"))
+        })
+        .or_else(|| std::env::var("APPDATA").ok().map(PathBuf::from))
+        .unwrap_or_else(|| PathBuf::from("."));
+    base.join("event-horizon").join("antigravity-acp")
+}
+
+/// Resolve `(command, args)` for an `AcpAgentConfig`, applying built-in presets (`antigravity`, `claude`, `codex`).
+pub fn resolve_acp_launch(cfg: &AcpAgentConfig) -> Result<(String, Vec<String>), Tier3Error> {
+    let preset = cfg.preset.trim().to_ascii_lowercase();
+    match preset.as_str() {
+        "antigravity" | "agy" => {
+            let bin = if !cfg.command.trim().is_empty() {
+                expand_tilde(cfg.command.trim())
+            } else {
+                find_binary(&["agy", "antigravity-acp"])
+                    .ok_or_else(|| {
+                        Tier3Error::Config(
+                            "Antigravity `agy` binary not found in PATH or ~/.local/bin/agy".into(),
+                        )
+                    })?
+                    .to_string_lossy()
+                    .into_owned()
+            };
+
+            let mut args = Vec::new();
+            let has_subcmd = cfg
+                .args
+                .first()
+                .map(|a| a == "acp")
+                .unwrap_or(false);
+            if !has_subcmd && !bin.to_ascii_lowercase().contains("antigravity-acp") {
+                args.push("acp".into());
+            }
+
+            let has_data_dir = cfg
+                .args
+                .iter()
+                .any(|a| a == "--app-data-dir" || a == "--app_data_dir");
+            let has_gemini_dir = cfg
+                .args
+                .iter()
+                .any(|a| a == "--gemini-dir" || a == "--gemini_dir");
+            if !has_data_dir {
+                let raw_dir = cfg
+                    .app_data_dir
+                    .as_deref()
+                    .map(|s| s.trim())
+                    .filter(|s| !s.is_empty())
+                    .map(expand_tilde)
+                    .unwrap_or_else(|| default_antigravity_data_dir().to_string_lossy().into_owned());
+                let path = PathBuf::from(&raw_dir);
+                // `agy acp --app-data-dir` requires a relative name under `--gemini-dir`
+                // (it rejects absolute paths with "must not be absolute"). When an absolute path
+                // is configured (including our isolated `~/.config/event-horizon/antigravity-acp`),
+                // split it cleanly into `--gemini-dir <parent> --app-data-dir <name>`.
+                if path.is_absolute() {
+                    if let (Some(parent), Some(name)) = (path.parent(), path.file_name()) {
+                        let _ = std::fs::create_dir_all(parent);
+                        if !has_gemini_dir {
+                            args.push("--gemini-dir".into());
+                            args.push(parent.to_string_lossy().into_owned());
+                        }
+                        args.push("--app-data-dir".into());
+                        args.push(name.to_string_lossy().into_owned());
+                    } else {
+                        args.push("--app-data-dir".into());
+                        args.push("event-horizon".into());
+                    }
+                } else {
+                    args.push("--app-data-dir".into());
+                    args.push(raw_dir);
+                }
+            }
+
+            args.extend(cfg.args.iter().cloned());
+            Ok((bin, args))
+        }
+        "claude" | "claude-code" => {
+            let bin = if !cfg.command.trim().is_empty() {
+                expand_tilde(cfg.command.trim())
+            } else {
+                find_binary(&["claude-agent-acp"])
+                    .ok_or_else(|| {
+                        Tier3Error::Config(
+                            "`claude-agent-acp` not found in PATH or ~/.local/bin".into(),
+                        )
+                    })?
+                    .to_string_lossy()
+                    .into_owned()
+            };
+            Ok((bin, cfg.args.clone()))
+        }
+        "codex" => {
+            let bin = if !cfg.command.trim().is_empty() {
+                expand_tilde(cfg.command.trim())
+            } else {
+                find_binary(&["codex-acp"])
+                    .ok_or_else(|| {
+                        Tier3Error::Config("`codex-acp` not found in PATH or ~/.local/bin".into())
+                    })?
+                    .to_string_lossy()
+                    .into_owned()
+            };
+            Ok((bin, cfg.args.clone()))
+        }
+        _ => {
+            if cfg.command.trim().is_empty() {
+                return Err(Tier3Error::Config(
+                    "ACP agent `command` is empty in configuration (set `preset = \"antigravity\"` or specify `command`)".into(),
+                ));
+            }
+            Ok((expand_tilde(cfg.command.trim()), cfg.args.clone()))
+        }
+    }
+}
+
+/// Build the interactive login command for Antigravity ACP (`agy acp --app-data-dir <dir> --login`).
+pub fn resolve_antigravity_login_command(
+    cfg: &AcpAgentConfig,
+) -> Result<(String, Vec<String>), Tier3Error> {
+    let mut agy_cfg = cfg.clone();
+    if agy_cfg.preset.trim().is_empty() || agy_cfg.preset == "custom" {
+        agy_cfg.preset = "antigravity".into();
+    }
+    let (bin, mut args) = resolve_acp_launch(&agy_cfg)?;
+    if !args.iter().any(|a| a == "--login") {
+        args.push("--login".into());
+    }
+    Ok((bin, args))
+}
+
+fn expand_tilde(raw: &str) -> String {
+    if let Some(rest) = raw.strip_prefix("~/") {
+        if let Ok(home) = std::env::var("HOME") {
+            return PathBuf::from(home).join(rest).to_string_lossy().into_owned();
+        }
+    }
+    raw.to_string()
+}
+
+fn find_binary(names: &[&str]) -> Option<PathBuf> {
+    let home = std::env::var("HOME").ok().map(PathBuf::from);
+    for &name in names {
+        if let Ok(path_var) = std::env::var("PATH") {
+            for dir in std::env::split_paths(&path_var) {
+                let p = dir.join(name);
+                if p.is_file() {
+                    return Some(p);
+                }
+            }
+        }
+        if let Some(ref h) = home {
+            let local = h.join(".local/bin").join(name);
+            if local.is_file() {
+                return Some(local);
+            }
+        }
+    }
+    None
+}
+
 /// Stateful ACP client owning the stdio child process and background stdout line reader.
 pub struct AcpClient {
     cfg: AcpAgentConfig,
@@ -116,15 +309,24 @@ pub struct AcpClient {
 
 impl AcpClient {
     pub fn new(cfg: AcpAgentConfig, eh_mcp_command: Option<(String, Vec<String>)>) -> Self {
+        let resolved_cmd = resolve_acp_launch(&cfg)
+            .map(|(c, _)| c)
+            .unwrap_or_else(|_| cfg.command.clone());
         let handle = AcpControlHandle {
             state: Arc::new(Mutex::new(AcpLiveState {
                 enabled: cfg.enabled,
                 name: cfg.name.clone(),
-                command: cfg.command.clone(),
+                preset: cfg.preset.clone(),
+                command: resolved_cmd,
                 pass_eh_mcp_server: cfg.pass_eh_mcp_server,
                 connected: false,
                 busy: false,
                 active_session_id: None,
+                current_model: cfg.model.clone(),
+                thought_level: cfg.thought_level.clone(),
+                available_models: Vec::new(),
+                supports_image_input: false,
+                auth_required: false,
                 pending_permission: None,
                 recent_updates: Vec::new(),
                 last_result: None,
@@ -166,19 +368,19 @@ impl AcpClient {
         if self.child.is_some() && self.stdin.is_some() && self.stdout_rx.is_some() {
             return Ok(());
         }
-        if self.cfg.command.trim().is_empty() {
-            return Err(Tier3Error::Config(
-                "ACP agent `command` is empty in configuration".into(),
-            ));
-        }
 
-        let mut cmd = Command::new(&self.cfg.command);
-        cmd.args(&self.cfg.args)
+        let (bin, args) = resolve_acp_launch(&self.cfg)?;
+
+        let mut cmd = Command::new(&bin);
+        cmd.args(&args)
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .stderr(Stdio::null());
         if let Some(ref cwd) = self.cfg.cwd {
-            cmd.current_dir(cwd);
+            cmd.current_dir(expand_tilde(cwd));
+        }
+        for (k, v) in &self.cfg.env {
+            cmd.env(k, v);
         }
         #[cfg(windows)]
         {
@@ -187,9 +389,17 @@ impl AcpClient {
             cmd.creation_flags(CREATE_NO_WINDOW);
         }
 
+        tracing::info!(
+            preset = %self.cfg.preset,
+            bin = %bin,
+            args = ?args,
+            model = ?self.cfg.model,
+            "Spawning ACP agent subprocess"
+        );
+
         let mut child = cmd
             .spawn()
-            .map_err(|e| Tier3Error::Acp(format!("failed spawning ACP agent '{}': {e}", self.cfg.command)))?;
+            .map_err(|e| Tier3Error::Acp(format!("failed spawning ACP agent '{bin}': {e}")))?;
         let stdin = child
             .stdin
             .take()
@@ -223,7 +433,7 @@ impl AcpClient {
         self.stdout_rx = Some(rx);
 
         // 1. ACP `initialize` handshake
-        let _init_res = self.request_with_pump(
+        let init_res = self.request_with_pump(
             "initialize",
             json!({
                 "protocolVersion": 1,
@@ -241,9 +451,16 @@ impl AcpClient {
             &NoopAcpObserver,
         )?;
 
+        let supports_image = init_res
+            .pointer("/agentCapabilities/promptCapabilities/image")
+            .and_then(|v| v.as_bool())
+            .unwrap_or(false);
+
         {
             let mut st = self.handle.state.lock().unwrap();
             st.connected = true;
+            st.command = bin;
+            st.supports_image_input = supports_image;
             st.error = None;
         }
         Ok(())
@@ -278,11 +495,41 @@ impl AcpClient {
         list
     }
 
-    /// Execute one full ACP prompt turn (`session/new` or `session/resume` -> `session/prompt`),
-    /// streaming `session/update` progress and bridging `session/request_permission` into `AwaitingConfirm`.
+    /// Live-switch the active ACP session's model and optional thought level (e.g. `gemini-helium`, `low`).
+    pub fn set_model(
+        &mut self,
+        model: &str,
+        thought_level: Option<&str>,
+        cancel: &CancelHandle,
+    ) -> Result<AcpStatusResponse, Tier3Error> {
+        self.cfg.model = Some(model.trim().to_string());
+        if let Some(tl) = thought_level {
+            self.cfg.thought_level = Some(tl.trim().to_string());
+        }
+
+        self.ensure_connected(cancel)?;
+        let sid = self.ensure_session(None, cancel, &NoopAcpObserver)?;
+        self.apply_session_model_and_options(&sid, cancel, &NoopAcpObserver)?;
+        Ok(self.status())
+    }
+
+    /// Execute one full ACP prompt turn (text only).
     pub fn run_prompt(
         &mut self,
         prompt_text: &str,
+        resume_session_id: Option<&str>,
+        cancel: &CancelHandle,
+        observer: &dyn AcpObserver,
+    ) -> Result<(String, String), Tier3Error> {
+        self.run_prompt_with_image(prompt_text, None, resume_session_id, cancel, observer)
+    }
+
+    /// Execute one full ACP prompt turn with optional redacted base64 PNG desktop screenshot
+    /// (for multimodal ACP agents such as Antigravity `agy acp` with Gemini Helium!).
+    pub fn run_prompt_with_image(
+        &mut self,
+        prompt_text: &str,
+        image_png_b64: Option<&str>,
         resume_session_id: Option<&str>,
         cancel: &CancelHandle,
         observer: &dyn AcpObserver,
@@ -295,7 +542,13 @@ impl AcpClient {
             st.error = None;
         }
 
-        let res = self.run_prompt_inner(prompt_text, resume_session_id, cancel, observer);
+        let res = self.run_prompt_inner(
+            prompt_text,
+            image_png_b64,
+            resume_session_id,
+            cancel,
+            observer,
+        );
 
         {
             let mut st = self.handle.state.lock().unwrap();
@@ -309,23 +562,21 @@ impl AcpClient {
         res
     }
 
-    fn run_prompt_inner(
+    fn ensure_session(
         &mut self,
-        prompt_text: &str,
         resume_session_id: Option<&str>,
         cancel: &CancelHandle,
         observer: &dyn AcpObserver,
-    ) -> Result<(String, String), Tier3Error> {
-        let cwd = self.cfg.cwd.clone().unwrap_or_else(|| {
+    ) -> Result<String, Tier3Error> {
+        let cwd = self.cfg.cwd.clone().map(|c| expand_tilde(&c)).unwrap_or_else(|| {
             std::env::current_dir()
                 .map(|p| p.to_string_lossy().into_owned())
                 .unwrap_or_else(|_| ".".into())
         });
         let mcp_servers = self.build_mcp_servers_param();
 
-        // 2. `session/new` or `session/resume`
-        let session_id = if let Some(sid) = resume_session_id {
-            let _ = self.request_with_pump(
+        if let Some(sid) = resume_session_id {
+            let res = self.request_with_pump(
                 "session/resume",
                 json!({
                     "sessionId": sid,
@@ -336,42 +587,245 @@ impl AcpClient {
                 cancel,
                 observer,
             )?;
-            sid.to_string()
-        } else {
-            let existing = self.handle.state.lock().unwrap().active_session_id.clone();
-            if let Some(sid) = existing {
-                sid
-            } else {
-                let new_res = self.request_with_pump(
-                    "session/new",
-                    json!({
-                        "cwd": cwd,
-                        "mcpServers": mcp_servers
-                    }),
-                    None,
-                    cancel,
-                    observer,
-                )?;
-                let sid = new_res
-                    .get("sessionId")
-                    .and_then(|v| v.as_str())
-                    .ok_or_else(|| {
-                        Tier3Error::InvalidOutput("ACP session/new missing sessionId".into())
-                    })?
-                    .to_string();
-                self.handle.state.lock().unwrap().active_session_id = Some(sid.clone());
-                sid
+            self.ingest_session_metadata(&res);
+            self.handle.state.lock().unwrap().active_session_id = Some(sid.to_string());
+            return Ok(sid.to_string());
+        }
+
+        let existing = self.handle.state.lock().unwrap().active_session_id.clone();
+        if let Some(sid) = existing {
+            return Ok(sid);
+        }
+
+        let new_res = match self.request_with_pump(
+            "session/new",
+            json!({
+                "cwd": cwd,
+                "mcpServers": mcp_servers
+            }),
+            None,
+            cancel,
+            observer,
+        ) {
+            Ok(v) => {
+                self.handle.state.lock().unwrap().auth_required = false;
+                v
             }
+            Err(Tier3Error::Acp(msg)) if msg.to_ascii_lowercase().contains("authentication") => {
+                self.handle.state.lock().unwrap().auth_required = true;
+                return Err(Tier3Error::Acp(format!(
+                    "{msg}. Run `eh-cli acp login` (or `agy acp --login`) to sign in, or configure `acp.app_data_dir` in event-horizon.toml."
+                )));
+            }
+            Err(e) => return Err(e),
         };
 
-        // 3. `session/prompt`
+        let sid = new_res
+            .get("sessionId")
+            .and_then(|v| v.as_str())
+            .ok_or_else(|| Tier3Error::InvalidOutput("ACP session/new missing sessionId".into()))?
+            .to_string();
+
+        self.ingest_session_metadata(&new_res);
+        self.handle.state.lock().unwrap().active_session_id = Some(sid.clone());
+        self.apply_session_model_and_options(&sid, cancel, observer)?;
+        Ok(sid)
+    }
+
+    fn ingest_session_metadata(&self, res: &Value) {
+        let mut models: Vec<AcpModelOption> = Vec::new();
+        let mut current_model: Option<String> = None;
+        let mut current_thought: Option<String> = None;
+
+        if let Some(m) = res.get("models") {
+            if let Some(cur) = m.get("currentModelId").and_then(|v| v.as_str()) {
+                current_model = Some(cur.to_string());
+            }
+            if let Some(arr) = m.get("availableModels").and_then(|v| v.as_array()) {
+                for item in arr {
+                    if let Some(id) = item
+                        .get("modelId")
+                        .or_else(|| item.get("id"))
+                        .and_then(|v| v.as_str())
+                    {
+                        let name = item
+                            .get("name")
+                            .and_then(|v| v.as_str())
+                            .unwrap_or(id)
+                            .to_string();
+                        models.push(AcpModelOption {
+                            id: id.to_string(),
+                            name,
+                        });
+                    }
+                }
+            }
+        }
+
+        // Also parse ACP `configOptions` (e.g. `model`, `thought_level`)
+        if let Some(opts) = res.get("configOptions").and_then(|v| v.as_array()) {
+            for opt in opts {
+                let id = opt.get("id").and_then(|v| v.as_str()).unwrap_or("");
+                let cur = opt.get("currentValue").and_then(|v| v.as_str());
+                if id == "model" {
+                    if let Some(c) = cur {
+                        current_model = Some(c.to_string());
+                    }
+                    if models.is_empty() {
+                        if let Some(choices) = opt.get("options").and_then(|v| v.as_array()) {
+                            for ch in choices {
+                                if let Some(val) = ch.get("value").and_then(|v| v.as_str()) {
+                                    let name = ch
+                                        .get("name")
+                                        .and_then(|v| v.as_str())
+                                        .unwrap_or(val)
+                                        .to_string();
+                                    models.push(AcpModelOption {
+                                        id: val.to_string(),
+                                        name,
+                                    });
+                                }
+                            }
+                        }
+                    }
+                } else if id == "thought_level" || id == "reasoning_effort" {
+                    if let Some(c) = cur {
+                        current_thought = Some(c.to_string());
+                    }
+                }
+            }
+        }
+
+        let mut st = self.handle.state.lock().unwrap();
+        if !models.is_empty() {
+            st.available_models = models;
+        }
+        if current_model.is_some() {
+            st.current_model = current_model;
+        }
+        if current_thought.is_some() {
+            st.thought_level = current_thought;
+        }
+    }
+
+    fn apply_session_model_and_options(
+        &mut self,
+        session_id: &str,
+        cancel: &CancelHandle,
+        observer: &dyn AcpObserver,
+    ) -> Result<(), Tier3Error> {
+        if let Some(model) = self.cfg.model.clone().filter(|s| !s.trim().is_empty()) {
+            let opt_res = self.request_with_pump(
+                "session/set_config_option",
+                json!({
+                    "sessionId": session_id,
+                    "configId": "model",
+                    "value": model
+                }),
+                Some(session_id),
+                cancel,
+                observer,
+            );
+            let applied = match opt_res {
+                Ok(v) => {
+                    self.ingest_session_metadata(&v);
+                    true
+                }
+                Err(_) => self
+                    .request_with_pump(
+                        "session/set_model",
+                        json!({
+                            "sessionId": session_id,
+                            "modelId": model
+                        }),
+                        Some(session_id),
+                        cancel,
+                        observer,
+                    )
+                    .is_ok(),
+            };
+            if applied {
+                self.handle.state.lock().unwrap().current_model = Some(model.clone());
+                self.record_update(format!("Model selected: {model}"));
+            } else {
+                tracing::warn!(model = %model, "ACP agent did not accept model override (continuing with default)");
+            }
+        }
+
+        if let Some(level) = self
+            .cfg
+            .thought_level
+            .clone()
+            .filter(|s| !s.trim().is_empty())
+        {
+            if let Ok(v) = self.request_with_pump(
+                "session/set_config_option",
+                json!({
+                    "sessionId": session_id,
+                    "configId": "thought_level",
+                    "value": level
+                }),
+                Some(session_id),
+                cancel,
+                observer,
+            ) {
+                self.ingest_session_metadata(&v);
+                self.handle.state.lock().unwrap().thought_level = Some(level);
+            }
+        }
+
+        let extra_opts: Vec<(String, String)> = self
+            .cfg
+            .config_options
+            .iter()
+            .map(|(k, v)| (k.clone(), v.clone()))
+            .collect();
+        for (k, v) in extra_opts {
+            let _ = self.request_with_pump(
+                "session/set_config_option",
+                json!({
+                    "sessionId": session_id,
+                    "configId": k,
+                    "value": v
+                }),
+                Some(session_id),
+                cancel,
+                observer,
+            );
+        }
+        Ok(())
+    }
+
+    fn run_prompt_inner(
+        &mut self,
+        prompt_text: &str,
+        image_png_b64: Option<&str>,
+        resume_session_id: Option<&str>,
+        cancel: &CancelHandle,
+        observer: &dyn AcpObserver,
+    ) -> Result<(String, String), Tier3Error> {
+        let session_id = self.ensure_session(resume_session_id, cancel, observer)?;
+
+        let mut prompt_blocks = vec![json!({ "type": "text", "text": prompt_text })];
+        let can_image = self.cfg.allow_screenshots
+            && self.handle.state.lock().unwrap().supports_image_input;
+        if can_image {
+            if let Some(b64) = image_png_b64 {
+                if !b64.is_empty() {
+                    prompt_blocks.push(json!({
+                        "type": "image",
+                        "mimeType": "image/png",
+                        "data": b64
+                    }));
+                }
+            }
+        }
+
         let prompt_res = self.request_with_pump(
             "session/prompt",
             json!({
                 "sessionId": session_id,
-                "prompt": [
-                    { "type": "text", "text": prompt_text }
-                ]
+                "prompt": prompt_blocks
             }),
             Some(&session_id),
             cancel,
@@ -457,7 +911,6 @@ impl AcpClient {
                                 observer,
                             )?;
                         } else {
-                            // Politely decline unsupported agent->client requests
                             let _ = self.send_raw(&json!({
                                 "jsonrpc": "2.0",
                                 "id": in_id,
@@ -570,8 +1023,6 @@ impl AcpClient {
 
         self.record_update(format!("PERMISSION [{risk:?}]: {title}"));
 
-        // Allow observer (e.g. Flow 1 locked TaskSpec) to auto-approve safe preapproved risks,
-        // or park on the live AwaitingConfirm channel until user approves/denies!
         let decision = if let Some(auto_dec) = observer.on_permission_requested(&prompt) {
             auto_dec
         } else {

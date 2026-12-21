@@ -9,8 +9,9 @@ use eh_core::{
     UiSnapshot, VisionFallbackMode,
 };
 use eh_proto::{
-    default_ipc_endpoint, methods, AcpPermissionParams, AcpPromptParams, AcpStatusResponse,
-    AutoAnswerParams, AutoApproveParams, AutoStartParams, CaptureFrameParams, CaptureFrameResponse,
+    default_ipc_endpoint, methods, AcpPermissionParams, AcpPromptParams, AcpSetModelParams,
+    AcpStatusResponse, AutoAnswerParams, AutoApproveParams, AutoStartParams, CaptureFrameParams,
+    CaptureFrameResponse,
     DomSnapshotParams, ExecuteActionParams, ExecuteActionResponse, HelloResponse,
     JepaInspectParams, JepaInspectResponse, JepaSetDepthParams, JepaStatusResponse,
     JepaVisualSummary, McpCallParams, McpCallResponse, McpServerStatusItem, McpToolDescriptor,
@@ -130,6 +131,9 @@ enum Command {
 
     /// Show current session phase, active window, dry-run mode, and abort epoch.
     Status,
+
+    /// List visible open top-level desktop windows.
+    Windows,
 
     /// Snapshot the active window's semantic accessibility DOM (#1..#N).
     InspectDom {
@@ -447,7 +451,7 @@ enum McpCmd {
 
 #[derive(Debug, Subcommand)]
 enum AcpCmd {
-    /// Show ACP agent connection state, active session, updates, and pending permission prompt.
+    /// Show ACP agent connection state, active session, available models, updates, and pending permission prompt.
     Status,
     /// Send a task brief to the configured ACP agent (`initialize` -> `session/new` -> `session/prompt`).
     Prompt {
@@ -457,6 +461,18 @@ enum AcpCmd {
         /// Wait synchronously for ACP completion instead of returning immediately.
         #[arg(long, default_value_t = false)]
         wait: bool,
+    },
+    /// Switch the active ACP session's model & optional thought level (e.g. `gemini-helium --thought-level low`).
+    SetModel {
+        model: String,
+        #[arg(long)]
+        thought_level: Option<String>,
+    },
+    /// Run interactive Antigravity ACP login (`agy acp --app-data-dir <dir> --login`).
+    Login {
+        /// Optional custom Antigravity app-data-dir (defaults to `~/.config/event-horizon/antigravity-acp`).
+        #[arg(long)]
+        app_data_dir: Option<String>,
     },
     /// Approve a pending ACP `session/request_permission` prompt.
     Approve {
@@ -469,11 +485,11 @@ enum AcpCmd {
 
 #[derive(Debug, Subcommand)]
 enum Tier2Cmd {
-    /// Inspect GPU VRAM budget, Bonsai 2.5 model format, MTP speculative decoding, vision projector, and tok/s.
+    /// Inspect GPU VRAM budget, active Tier 2 engine/model (Bonsai, Nanbeige, SGLang, vLLM, Ollama, GGUF), and tok/s.
     Status,
-    /// Start and warm up the managed `llama-server` sidecar (loads Bonsai 2.5 onto GPU).
+    /// Start and warm up the managed Tier 2 local model sidecar (or verify external endpoint health).
     Start,
-    /// Stop the managed `llama-server` sidecar and reclaim 100% GPU VRAM.
+    /// Stop the managed Tier 2 sidecar and reclaim GPU VRAM.
     Unload,
     /// Run a single-shot Tier 2 gap-fill / opaque-UI vision planning call on the active window.
     Plan {
@@ -863,9 +879,57 @@ async fn main() {
         return;
     }
 
+    if let Command::Acp {
+        action: AcpCmd::Login { app_data_dir },
+    } = &cli.cmd
+    {
+        let mut cfg = eh_core::AcpAgentConfig {
+            preset: "antigravity".into(),
+            app_data_dir: app_data_dir.clone(),
+            ..Default::default()
+        };
+        if cfg.app_data_dir.is_none() {
+            if let Ok(text) = std::fs::read_to_string("event-horizon.toml") {
+                if let Ok(parsed) = toml::from_str::<eh_core::EventHorizonConfig>(&text) {
+                    if parsed.acp.app_data_dir.is_some() {
+                        cfg.app_data_dir = parsed.acp.app_data_dir;
+                    }
+                    if !parsed.acp.command.trim().is_empty() {
+                        cfg.command = parsed.acp.command;
+                    }
+                }
+            }
+        }
+        match eh_tier3::acp::resolve_antigravity_login_command(&cfg) {
+            Ok((bin, args)) => {
+                println!("Running Antigravity ACP login: {bin} {}", args.join(" "));
+                let status = std::process::Command::new(&bin)
+                    .args(&args)
+                    .status();
+                match status {
+                    Ok(s) if s.success() => println!("Antigravity ACP login completed."),
+                    Ok(s) => {
+                        eprintln!("Antigravity login exited with {s}");
+                        std::process::exit(s.code().unwrap_or(1));
+                    }
+                    Err(e) => {
+                        eprintln!("Failed launching '{bin}': {e}");
+                        std::process::exit(1);
+                    }
+                }
+            }
+            Err(e) => {
+                eprintln!("Error: {e}");
+                std::process::exit(1);
+            }
+        }
+        return;
+    }
+
     let (method, params): (&str, Value) = match &cli.cmd {
         Command::Hello => (methods::HELLO, json!({})),
         Command::Status => (methods::STATUS, json!({})),
+        Command::Windows => (methods::LIST_WINDOWS, json!({})),
         Command::InspectDom {
             max,
             timeout_ms,
@@ -906,6 +970,7 @@ async fn main() {
                 serde_json::to_value(CaptureFrameParams {
                     active_window_only: *window,
                     since_hash: parsed_hash,
+                    ..Default::default()
                 })
                 .unwrap(),
             )
@@ -1176,7 +1241,7 @@ async fn main() {
         Command::Tier2 { action } => match action {
             Tier2Cmd::Status => (methods::TIER2_STATUS, json!({})),
             Tier2Cmd::Start => {
-                eprintln!("Starting Ternary Bonsai 2.5 27B sidecar (first cold GPU load takes ~10-25 s)...");
+                eprintln!("Starting Tier 2 local LLM sidecar (cold GPU load may take 10-45 s)...");
                 (methods::TIER2_START, json!({}))
             }
             Tier2Cmd::Unload => (methods::TIER2_UNLOAD, json!({})),
@@ -1409,6 +1474,18 @@ async fn main() {
                 })
                 .unwrap(),
             ),
+            AcpCmd::SetModel {
+                model,
+                thought_level,
+            } => (
+                methods::ACP_SET_MODEL,
+                serde_json::to_value(AcpSetModelParams {
+                    model: model.clone(),
+                    thought_level: thought_level.clone(),
+                })
+                .unwrap(),
+            ),
+            AcpCmd::Login { .. } => unreachable!(),
             AcpCmd::Approve { option } => (
                 methods::ACP_PERMISSION,
                 serde_json::to_value(AcpPermissionParams {
@@ -1485,6 +1562,31 @@ async fn main() {
                     );
                 } else {
                     println!("  Active Window:  <none>");
+                }
+            } else {
+                println!("{}", serde_json::to_string_pretty(&result).unwrap());
+            }
+        }
+
+        Command::Windows => {
+            if let Ok(wins) = serde_json::from_value::<Vec<eh_core::WindowInfo>>(result.clone()) {
+                if wins.is_empty() {
+                    println!("No open desktop windows reported.");
+                } else {
+                    println!("Open Desktop Windows ({}):", wins.len());
+                    for w in wins {
+                        println!(
+                            "  [{}] '{}' ({}x{} at {},{}) pid={} id={}",
+                            w.app,
+                            truncate_str(&w.title, 48),
+                            w.bounds.w,
+                            w.bounds.h,
+                            w.bounds.x,
+                            w.bounds.y,
+                            w.pid,
+                            w.id
+                        );
+                    }
                 }
             } else {
                 println!("{}", serde_json::to_string_pretty(&result).unwrap());
@@ -2030,13 +2132,14 @@ async fn main() {
         },
 
         Command::Acp { action } => match action {
-            AcpCmd::Status => {
+            AcpCmd::Status | AcpCmd::SetModel { .. } => {
                 if let Ok(st) = serde_json::from_value::<AcpStatusResponse>(result.clone()) {
                     print_acp_status(&st);
                 } else {
                     println!("{}", serde_json::to_string_pretty(&result).unwrap());
                 }
             }
+            AcpCmd::Login { .. } => unreachable!(),
             AcpCmd::Prompt { .. } | AcpCmd::Approve { .. } | AcpCmd::Deny => {
                 if let Some(msg) = result.get("message").and_then(|v| v.as_str()) {
                     println!("{msg}");
@@ -2123,9 +2226,31 @@ fn print_preflight_status(pf: &PreflightStatusResponse) {
 
 fn print_acp_status(st: &AcpStatusResponse) {
     println!(
-        "ACP Client ({}) | enabled={} connected={} busy={} eh_mcp={}",
-        st.name, st.enabled, st.connected, st.busy, st.pass_eh_mcp_server
+        "ACP Client ({}, preset={}) | enabled={} connected={} busy={} eh_mcp={} image={}",
+        st.name, st.preset, st.enabled, st.connected, st.busy, st.pass_eh_mcp_server, st.supports_image_input
     );
+    if !st.command.is_empty() {
+        println!("  Command:     {}", st.command);
+    }
+    if let Some(ref m) = st.current_model {
+        let tl = st
+            .thought_level
+            .as_deref()
+            .map(|t| format!(" (thought_level={t})"))
+            .unwrap_or_default();
+        println!("  Model:       {m}{tl}");
+    }
+    if st.auth_required {
+        println!("  AUTH NEEDED: Run `eh-cli acp login` to sign in.");
+    }
+    if !st.available_models.is_empty() {
+        let names: Vec<String> = st
+            .available_models
+            .iter()
+            .map(|m| format!("{} ({})", m.id, m.name))
+            .collect();
+        println!("  Models:      {}", names.join(", "));
+    }
     if let Some(ref sid) = st.active_session_id {
         println!("  Session:     {sid}");
     }

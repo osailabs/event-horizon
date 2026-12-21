@@ -17,6 +17,8 @@ pub fn trigger_global_abort(reason: &str) -> u64 {
     let next = ABORT_EPOCH.fetch_add(1, Ordering::SeqCst) + 1;
     #[cfg(windows)]
     eh_os::windows::input::release_all_inputs_raw();
+    #[cfg(target_os = "linux")]
+    eh_os::linux::release_all_inputs_raw();
     tracing::warn!(abort_epoch = next, reason, "GLOBAL KILL SWITCH TRIGGERED — released all inputs");
     next
 }
@@ -156,7 +158,11 @@ pub fn spawn_kill_switch_watchdog(window_ms: u64) -> Result<KillSwitchHandle, St
     {
         win_hook::spawn(window_ms)
     }
-    #[cfg(not(windows))]
+    #[cfg(target_os = "linux")]
+    {
+        linux_hook::spawn(window_ms)
+    }
+    #[cfg(not(any(windows, target_os = "linux")))]
     {
         let _ = window_ms;
         let handle = std::thread::Builder::new()
@@ -164,6 +170,189 @@ pub fn spawn_kill_switch_watchdog(window_ms: u64) -> Result<KillSwitchHandle, St
             .spawn(|| {})
             .map_err(|e| format!("failed spawning kill-switch thread: {e}"))?;
         Ok(KillSwitchHandle { _thread: handle })
+    }
+}
+
+#[cfg(target_os = "linux")]
+mod linux_hook {
+    use std::fs::File;
+    use std::io::Read;
+    use std::os::fd::AsRawFd;
+    use std::thread;
+    use std::time::{Duration, Instant};
+
+    use x11rb::connection::Connection;
+    use x11rb::protocol::xproto::ConnectionExt;
+    use x11rb::rust_connection::RustConnection;
+
+    use super::{trigger_global_abort, KillSwitchHandle};
+
+    // Linux `struct input_event` layout on 64-bit / 32-bit architectures
+    #[repr(C)]
+    #[derive(Clone, Copy, Default)]
+    struct RawInputEvent {
+        tv_sec: libc::time_t,
+        tv_usec: libc::suseconds_t,
+        type_: u16,
+        code: u16,
+        value: i32,
+    }
+
+    const EV_KEY: u16 = 1;
+    const KEY_ESC: u16 = 1;
+    const KEYSYM_ESCAPE: u32 = 0xff1b;
+
+    pub fn spawn(window_ms: u64) -> Result<KillSwitchHandle, String> {
+        let win = Duration::from_millis(window_ms.max(100));
+        let thread = thread::Builder::new()
+            .name("eh-killswitch-linux".into())
+            .spawn(move || {
+                // Primary: read `/dev/input/event*` directly if user belongs to `input` group (works globally on Wayland & X11!)
+                let evdev_files = open_readable_evdev_devices();
+                if !evdev_files.is_empty() {
+                    tracing::info!(
+                        devices = evdev_files.len(),
+                        window_ms,
+                        "Linux global double-Esc kill switch active via /dev/input evdev"
+                    );
+                    run_evdev_loop(evdev_files, win);
+                    return;
+                }
+
+                // Fallback: X11 QueryKeymap Escape transition watcher (works with zero extra permissions on X11 & XWayland)
+                if let Ok((conn, _)) = RustConnection::connect(None) {
+                    if let Some(esc_kc) = find_escape_keycode(&conn) {
+                        tracing::info!(
+                            keycode = esc_kc,
+                            window_ms,
+                            "Linux double-Esc kill switch active via X11 QueryKeymap"
+                        );
+                        run_x11_loop(conn, esc_kc, win);
+                        return;
+                    }
+                }
+
+                tracing::warn!(
+                    "Linux global double-Esc kill switch inactive (add user to `input` group for Wayland evdev, or ensure X11 DISPLAY is active)"
+                );
+            })
+            .map_err(|e| format!("failed spawning Linux kill-switch thread: {e}"))?;
+
+        Ok(KillSwitchHandle { _thread: thread })
+    }
+
+    fn open_readable_evdev_devices() -> Vec<File> {
+        let mut files = Vec::new();
+        let Ok(rd) = std::fs::read_dir("/dev/input") else {
+            return files;
+        };
+        for ent in rd.flatten() {
+            let name = ent.file_name();
+            if !name.to_string_lossy().starts_with("event") {
+                continue;
+            }
+            if let Ok(f) = std::fs::OpenOptions::new().read(true).open(ent.path()) {
+                unsafe {
+                    let fd = f.as_raw_fd();
+                    let flags = libc::fcntl(fd, libc::F_GETFL);
+                    if flags >= 0 {
+                        libc::fcntl(fd, libc::F_SETFL, flags | libc::O_NONBLOCK);
+                    }
+                }
+                files.push(f);
+            }
+        }
+        files
+    }
+
+    fn run_evdev_loop(mut files: Vec<File>, win: Duration) {
+        let mut pollfds: Vec<libc::pollfd> = files
+            .iter()
+            .map(|f| libc::pollfd {
+                fd: f.as_raw_fd(),
+                events: libc::POLLIN,
+                revents: 0,
+            })
+            .collect();
+        let mut last_esc: Option<Instant> = None;
+        let ev_size = std::mem::size_of::<RawInputEvent>();
+        let mut buf = vec![0u8; ev_size];
+
+        loop {
+            let rc = unsafe { libc::poll(pollfds.as_mut_ptr(), pollfds.len() as libc::nfds_t, 250) };
+            if rc <= 0 {
+                continue;
+            }
+            for (i, pfd) in pollfds.iter_mut().enumerate() {
+                if (pfd.revents & libc::POLLIN) == 0 {
+                    continue;
+                }
+                pfd.revents = 0;
+                while files[i].read_exact(&mut buf).is_ok() {
+                    let ev: RawInputEvent =
+                        unsafe { std::ptr::read_unaligned(buf.as_ptr() as *const RawInputEvent) };
+                    if ev.type_ == EV_KEY && ev.code == KEY_ESC && ev.value == 1 {
+                        let now = Instant::now();
+                        if let Some(prev) = last_esc {
+                            if now.duration_since(prev) <= win {
+                                last_esc = None;
+                                trigger_global_abort("double-Esc global kill switch (evdev)");
+                                continue;
+                            }
+                        }
+                        last_esc = Some(now);
+                    }
+                }
+            }
+        }
+    }
+
+    fn find_escape_keycode(conn: &RustConnection) -> Option<u8> {
+        let setup = conn.setup();
+        let min_kc = setup.min_keycode;
+        let count = setup.max_keycode.saturating_sub(min_kc).saturating_add(1);
+        let rep = conn.get_keyboard_mapping(min_kc, count).ok()?.reply().ok()?;
+        let per = rep.keysyms_per_keycode as usize;
+        if per == 0 {
+            return None;
+        }
+        for (i, chunk) in rep.keysyms.chunks(per).enumerate() {
+            if chunk.first().copied() == Some(KEYSYM_ESCAPE) {
+                return Some(min_kc.wrapping_add(i as u8));
+            }
+        }
+        None
+    }
+
+    fn run_x11_loop(conn: RustConnection, esc_kc: u8, win: Duration) {
+        let byte_idx = (esc_kc / 8) as usize;
+        let bit_mask = 1u8 << (esc_kc % 8);
+        let mut was_down = false;
+        let mut last_esc: Option<Instant> = None;
+
+        loop {
+            match conn.query_keymap().ok().and_then(|c| c.reply().ok()) {
+                Some(rep) => {
+                    let is_down = (rep.keys[byte_idx] & bit_mask) != 0;
+                    if is_down && !was_down {
+                        let now = Instant::now();
+                        if let Some(prev) = last_esc {
+                            if now.duration_since(prev) <= win {
+                                last_esc = None;
+                                trigger_global_abort("double-Esc global kill switch (x11)");
+                            } else {
+                                last_esc = Some(now);
+                            }
+                        } else {
+                            last_esc = Some(now);
+                        }
+                    }
+                    was_down = is_down;
+                }
+                None => break,
+            }
+            thread::sleep(Duration::from_millis(16));
+        }
     }
 }
 

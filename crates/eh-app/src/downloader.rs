@@ -1,9 +1,11 @@
-//! Pure-Rust 1-click model pack installer with streaming progress & zip extraction.
+//! Pure-Rust cross-platform 1-click model pack installer with streaming progress & archive extraction.
 //!
-//! Eliminates all developer CLI steps for non-technical users:
-//! - **Voice Pack (~55 MB, CPU):** Cactus 4.2.2 `libcactus.dll` + `whistle.cact` + `needle3.cact`
+//! Supports Windows (`x86_64`) and Linux (`x86_64` / `aarch64`):
+//! - **Voice Pack (~55 MB, CPU):** Cactus 4.2.2 (`libcactus.dll` / `libcactus.so`) + `whistle.cact` + `needle3.cact`
 //! - **SIAN Watchdog (~3.2 MB, CPU):** `OSAILABS/SIAN` INT8 screen-state & blocker sensor
-//! - **Local Brain (~7.5 GB, GPU):** PrismML `llama-server` CUDA + `Ternary-Bonsai-2.5-27B-PTQ1_0-mtp` + `mmproj-Q8_0`
+//! - **Local Brain (~7.5 GB, GPU):** PrismML `llama-server` + `Ternary-Bonsai-2.5-27B-PTQ1_0-mtp` + `mmproj-Q8_0`
+//! - Plus automatic detection of local models/servers (`Nanbeige4.3-3B-FP8`, `serve-nanbeige`, SGLang/vLLM/Ollama)
+//!   and installed ACP frontier agents (`agy` Antigravity, `claude-agent-acp`, `codex-acp`).
 
 use std::fs::{self, File};
 use std::io::{Read, Write};
@@ -16,6 +18,8 @@ use reqwest::blocking::Client;
 use serde::Serialize;
 
 const CACTUS_WHEEL_WIN64: &str = "https://huggingface.co/Cactus-Compute/cactus/resolve/main/releases/4.2.2/python/cactus_runtime-4.2.2-py3-none-win_amd64.whl";
+const CACTUS_WHEEL_LINUX_X64: &str = "https://huggingface.co/Cactus-Compute/cactus/resolve/main/releases/4.2.2/python/cactus_runtime-4.2.2-py3-none-manylinux2014_x86_64.whl";
+const CACTUS_WHEEL_LINUX_ARM64: &str = "https://huggingface.co/Cactus-Compute/cactus/resolve/main/releases/4.2.2/python/cactus_runtime-4.2.2-py3-none-manylinux2014_aarch64.whl";
 const WHISTLE_URL: &str = "https://huggingface.co/Cactus-Compute/whistle/resolve/main/whistle.cact";
 const NEEDLE3_URL: &str = "https://huggingface.co/Cactus-Compute/needle3/resolve/main/needle3.cact";
 const SIAN_URL: &str = "https://huggingface.co/OSAILABS/SIAN/resolve/main/weights/a1_gated_int8.sian";
@@ -35,11 +39,21 @@ pub struct PackStatus {
 
 #[derive(Debug, Clone, Serialize)]
 #[serde(rename_all = "camelCase")]
+pub struct DetectedRuntime {
+    pub id: String,
+    pub label: String,
+    pub available: bool,
+    pub detail: String,
+}
+
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
 pub struct ModelInventory {
     pub voice_ready: bool,
     pub sian_ready: bool,
     pub bonsai_ready: bool,
     pub packs: Vec<PackStatus>,
+    pub detected_runtimes: Vec<DetectedRuntime>,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -72,17 +86,42 @@ impl Default for DownloadProgress {
     }
 }
 
+fn cactus_lib_filename() -> &'static str {
+    if cfg!(windows) {
+        "libcactus.dll"
+    } else if cfg!(target_os = "macos") {
+        "libcactus.dylib"
+    } else {
+        "libcactus.so"
+    }
+}
+
+fn llama_server_filename() -> &'static str {
+    if cfg!(windows) {
+        "llama-server.exe"
+    } else {
+        "llama-server"
+    }
+}
+
 pub fn inspect_inventory(work_dir: &Path) -> ModelInventory {
     let cactus = work_dir.join("models").join("cactus");
-    let voice_ready = cactus.join("libcactus.dll").is_file()
+    let voice_ready = cactus.join(cactus_lib_filename()).is_file()
         && cactus.join("whistle.cact").is_file()
         && cactus.join("needle3.cact").is_file();
 
-    let sian_path = work_dir.join("models").join("sian").join("sian_a1_gui_int8.sian");
+    let sian_path = work_dir
+        .join("models")
+        .join("sian")
+        .join("sian_a1_gui_int8.sian");
     let sian_ready = sian_path.is_file();
 
     let bonsai_dir = work_dir.join("models").join("bonsai");
-    let has_server = bonsai_dir.join("bin").join("llama-server.exe").is_file();
+    let has_server = bonsai_dir
+        .join("bin")
+        .join(llama_server_filename())
+        .is_file()
+        || find_on_path(llama_server_filename()).is_some();
     let has_gguf = fs::read_dir(&bonsai_dir)
         .ok()
         .map(|rd| {
@@ -110,7 +149,8 @@ pub fn inspect_inventory(work_dir: &Path) -> ModelInventory {
             installed: voice_ready,
             size_label: "~55 MB (CPU)".into(),
             detail: if voice_ready {
-                "Installed — offline streaming speech & instant <150 ms command routing ready.".into()
+                "Installed — offline streaming speech & instant <150 ms command routing ready."
+                    .into()
             } else {
                 "Required for voice control. Runs 100% on CPU (0 GB GPU VRAM).".into()
             },
@@ -134,17 +174,104 @@ pub fn inspect_inventory(work_dir: &Path) -> ModelInventory {
             detail: if bonsai_ready {
                 "Installed — full offline multi-step agent & universal visual control ready.".into()
             } else {
-                "Recommended for 8–12 GB+ NVIDIA GPUs. Includes PrismML llama-server + vision projector.".into()
+                "Optional local 27B GGUF brain (or use Nanbeige / SGLang / vLLM / Ollama / AGY ACP in Settings).".into()
             },
         },
     ];
+
+    let detected_runtimes = detect_local_runtimes();
 
     ModelInventory {
         voice_ready,
         sian_ready,
         bonsai_ready,
         packs,
+        detected_runtimes,
     }
+}
+
+fn detect_local_runtimes() -> Vec<DetectedRuntime> {
+    let mut out = Vec::new();
+    let home = std::env::var("HOME").ok().map(PathBuf::from);
+
+    let nanbeige_weights = home
+        .as_ref()
+        .map(|h| h.join("Documents/models/Nanbeige4.3-3B-FP8"))
+        .filter(|p| p.is_dir());
+    let serve_nanbeige = find_on_path("serve-nanbeige").or_else(|| {
+        home.as_ref()
+            .map(|h| h.join(".local/bin/serve-nanbeige"))
+            .filter(|p| p.is_file())
+    });
+    out.push(DetectedRuntime {
+        id: "nanbeige".into(),
+        label: "Nanbeige4.3-3B-FP8 (SGLang)".into(),
+        available: nanbeige_weights.is_some() || serve_nanbeige.is_some(),
+        detail: match (&nanbeige_weights, &serve_nanbeige) {
+            (Some(w), Some(s)) => format!("Ready: {} via {}", w.display(), s.display()),
+            (Some(w), None) => format!("Weights found at {}", w.display()),
+            (None, Some(s)) => format!("Launcher found at {}", s.display()),
+            (None, None) => "Not detected (point Tier 2 to any SGLang/vLLM/Ollama endpoint)".into(),
+        },
+    });
+
+    let agy_bin = find_on_path("agy").or_else(|| {
+        home.as_ref()
+            .map(|h| h.join(".local/bin/agy"))
+            .filter(|p| p.is_file())
+    });
+    out.push(DetectedRuntime {
+        id: "antigravity".into(),
+        label: "Antigravity ACP (`agy acp` — Gemini Helium / Neon / Carbon)".into(),
+        available: agy_bin.is_some(),
+        detail: agy_bin
+            .as_ref()
+            .map(|p| format!("Found at {}", p.display()))
+            .unwrap_or_else(|| "Install `agy` CLI to use Gemini Helium over ACP".into()),
+    });
+
+    let claude_acp = find_on_path("claude-agent-acp").or_else(|| {
+        home.as_ref()
+            .map(|h| h.join(".local/bin/claude-agent-acp"))
+            .filter(|p| p.is_file())
+    });
+    out.push(DetectedRuntime {
+        id: "claude".into(),
+        label: "Claude Code ACP (`claude-agent-acp`)".into(),
+        available: claude_acp.is_some(),
+        detail: claude_acp
+            .as_ref()
+            .map(|p| format!("Found at {}", p.display()))
+            .unwrap_or_else(|| "Not installed".into()),
+    });
+
+    let codex_acp = find_on_path("codex-acp").or_else(|| {
+        home.as_ref()
+            .map(|h| h.join(".local/bin/codex-acp"))
+            .filter(|p| p.is_file())
+    });
+    out.push(DetectedRuntime {
+        id: "codex".into(),
+        label: "Codex ACP (`codex-acp`)".into(),
+        available: codex_acp.is_some(),
+        detail: codex_acp
+            .as_ref()
+            .map(|p| format!("Found at {}", p.display()))
+            .unwrap_or_else(|| "Not installed".into()),
+    });
+
+    out
+}
+
+fn find_on_path(bin: &str) -> Option<PathBuf> {
+    let path_var = std::env::var_os("PATH")?;
+    for dir in std::env::split_paths(&path_var) {
+        let p = dir.join(bin);
+        if p.is_file() {
+            return Some(p);
+        }
+    }
+    None
 }
 
 pub fn install_pack(
@@ -208,19 +335,27 @@ fn install_voice_pack(
     let dir = work_dir.join("models").join("cactus");
     fs::create_dir_all(&dir).map_err(|e| format!("mkdir failed: {e}"))?;
 
-    // 1. Download Cactus 4.2.2 Windows wheel & extract libcactus.dll
-    let dll_dest = dir.join("libcactus.dll");
-    if !dll_dest.is_file() {
+    // 1. Download Cactus 4.2.2 platform wheel & extract libcactus.{dll,so}
+    let lib_name = cactus_lib_filename();
+    let lib_dest = dir.join(lib_name);
+    if !lib_dest.is_file() {
+        let wheel_url = if cfg!(windows) {
+            CACTUS_WHEEL_WIN64
+        } else if cfg!(target_arch = "aarch64") {
+            CACTUS_WHEEL_LINUX_ARM64
+        } else {
+            CACTUS_WHEEL_LINUX_X64
+        };
         let tmp_whl = dir.join("cactus_runtime.whl.part");
         download_file(
             client,
-            CACTUS_WHEEL_WIN64,
+            wheel_url,
             &tmp_whl,
-            "1/3 Downloading Cactus 4.2.2 runtime...",
+            "1/3 Downloading Cactus 4.2.2 CPU runtime...",
             progress,
             cancel,
         )?;
-        extract_single_file_from_zip(&tmp_whl, "libcactus.dll", &dll_dest)?;
+        extract_single_file_from_zip(&tmp_whl, lib_name, &lib_dest)?;
         let _ = fs::remove_file(&tmp_whl);
     }
 
@@ -283,8 +418,8 @@ fn install_bonsai_pack(
     let bin_dir = dir.join("bin");
     fs::create_dir_all(&bin_dir).map_err(|e| format!("mkdir failed: {e}"))?;
 
-    // 1. Download PrismML llama-server Windows binaries (CUDA if NVIDIA GPU, else Vulkan/CPU)
-    if !bin_dir.join("llama-server.exe").is_file() {
+    let srv_bin = llama_server_filename();
+    if !bin_dir.join(srv_bin).is_file() {
         set_stage(progress, "1/4 Querying latest PrismML llama-server release...");
         let rel: serde_json::Value = client
             .get(PRISMML_RELEASE_API)
@@ -299,61 +434,105 @@ fn install_bonsai_pack(
             .as_array()
             .ok_or_else(|| "No release assets found in PrismML-Eng/llama.cpp".to_string())?;
 
-        let find_asset = |needle: &str| -> Option<String> {
-            assets.iter().find_map(|a| {
-                let name = a["name"].as_str()?;
-                let url = a["browser_download_url"].as_str()?;
-                if name.to_ascii_lowercase().contains(needle) && name.ends_with(".zip") {
-                    Some(url.to_string())
-                } else {
-                    None
-                }
-            })
-        };
-
-        let server_zip_url = if has_nvidia_gpu {
-            find_asset("win-cuda-12.4-x64")
-                .or_else(|| find_asset("win-cuda-13"))
-                .or_else(|| find_asset("win-vulkan-x64"))
-                .or_else(|| find_asset("win-cpu-x64"))
-        } else {
-            find_asset("win-vulkan-x64").or_else(|| find_asset("win-cpu-x64"))
-        }
-        .ok_or_else(|| "Could not find Windows llama-server zip in PrismML release".to_string())?;
-
-        let tmp_srv = dir.join("llama_server.zip.part");
-        download_file(
-            client,
-            &server_zip_url,
-            &tmp_srv,
-            "1/4 Downloading PrismML llama-server runtime...",
-            progress,
-            cancel,
-        )?;
-        set_stage(progress, "1/4 Extracting llama-server binaries...");
-        extract_flat_binaries(&tmp_srv, &bin_dir)?;
-        let _ = fs::remove_file(&tmp_srv);
-
-        if has_nvidia_gpu {
-            let cudart_needle = if server_zip_url.contains("cuda-13") {
-                "cudart-llama-bin-win-cuda-13"
-            } else {
-                "cudart-llama-bin-win-cuda-12.4"
+        #[cfg(windows)]
+        {
+            let find_zip = |needle: &str| -> Option<String> {
+                assets.iter().find_map(|a| {
+                    let name = a["name"].as_str()?;
+                    let url = a["browser_download_url"].as_str()?;
+                    if name.to_ascii_lowercase().contains(needle) && name.ends_with(".zip") {
+                        Some(url.to_string())
+                    } else {
+                        None
+                    }
+                })
             };
-            if let Some(cudart_url) = find_asset(cudart_needle) {
-                let tmp_cu = dir.join("cudart.zip.part");
-                download_file(
-                    client,
-                    &cudart_url,
-                    &tmp_cu,
-                    "2/4 Downloading CUDA runtime DLLs...",
-                    progress,
-                    cancel,
-                )?;
-                set_stage(progress, "2/4 Extracting CUDA DLLs...");
-                extract_flat_binaries(&tmp_cu, &bin_dir)?;
-                let _ = fs::remove_file(&tmp_cu);
+
+            let server_zip_url = if has_nvidia_gpu {
+                find_zip("win-cuda-12.4-x64")
+                    .or_else(|| find_zip("win-cuda-13"))
+                    .or_else(|| find_zip("win-vulkan-x64"))
+                    .or_else(|| find_zip("win-cpu-x64"))
+            } else {
+                find_zip("win-vulkan-x64").or_else(|| find_zip("win-cpu-x64"))
             }
+            .ok_or_else(|| "Could not find Windows llama-server zip in PrismML release".to_string())?;
+
+            let tmp_srv = dir.join("llama_server.zip.part");
+            download_file(
+                client,
+                &server_zip_url,
+                &tmp_srv,
+                "1/4 Downloading PrismML llama-server runtime...",
+                progress,
+                cancel,
+            )?;
+            set_stage(progress, "1/4 Extracting llama-server binaries...");
+            extract_flat_binaries_zip(&tmp_srv, &bin_dir)?;
+            let _ = fs::remove_file(&tmp_srv);
+
+            if has_nvidia_gpu {
+                let cudart_needle = if server_zip_url.contains("cuda-13") {
+                    "cudart-llama-bin-win-cuda-13"
+                } else {
+                    "cudart-llama-bin-win-cuda-12.4"
+                };
+                if let Some(cudart_url) = find_zip(cudart_needle) {
+                    let tmp_cu = dir.join("cudart.zip.part");
+                    download_file(
+                        client,
+                        &cudart_url,
+                        &tmp_cu,
+                        "2/4 Downloading CUDA runtime DLLs...",
+                        progress,
+                        cancel,
+                    )?;
+                    set_stage(progress, "2/4 Extracting CUDA DLLs...");
+                    extract_flat_binaries_zip(&tmp_cu, &bin_dir)?;
+                    let _ = fs::remove_file(&tmp_cu);
+                }
+            }
+        }
+
+        #[cfg(unix)]
+        {
+            let find_tgz = |needle: &str| -> Option<String> {
+                assets.iter().find_map(|a| {
+                    let name = a["name"].as_str()?;
+                    let url = a["browser_download_url"].as_str()?;
+                    if name.to_ascii_lowercase().contains(needle) && name.ends_with(".tar.gz") {
+                        Some(url.to_string())
+                    } else {
+                        None
+                    }
+                })
+            };
+
+            let server_tgz_url = if cfg!(target_arch = "aarch64") {
+                find_tgz("ubuntu-vulkan-arm64").or_else(|| find_tgz("ubuntu-arm64"))
+            } else if has_nvidia_gpu {
+                find_tgz("linux-cuda-12.8-x64")
+                    .or_else(|| find_tgz("linux-cuda-12.4-x64"))
+                    .or_else(|| find_tgz("linux-cuda-13"))
+                    .or_else(|| find_tgz("ubuntu-vulkan-x64"))
+                    .or_else(|| find_tgz("ubuntu-x64"))
+            } else {
+                find_tgz("ubuntu-vulkan-x64").or_else(|| find_tgz("ubuntu-x64"))
+            }
+            .ok_or_else(|| "Could not find Linux llama-server tar.gz in PrismML release".to_string())?;
+
+            let tmp_srv = dir.join("llama_server.tar.gz.part");
+            download_file(
+                client,
+                &server_tgz_url,
+                &tmp_srv,
+                "1/4 Downloading PrismML Linux llama-server runtime...",
+                progress,
+                cancel,
+            )?;
+            set_stage(progress, "1/4 Extracting Linux llama-server binaries...");
+            extract_flat_binaries_targz(&tmp_srv, &bin_dir)?;
+            let _ = fs::remove_file(&tmp_srv);
         }
     }
 
@@ -468,13 +647,19 @@ fn download_file(
     Ok(())
 }
 
-fn extract_single_file_from_zip(zip_path: &Path, target_filename: &str, dest: &Path) -> Result<(), String> {
+fn extract_single_file_from_zip(
+    zip_path: &Path,
+    target_filename: &str,
+    dest: &Path,
+) -> Result<(), String> {
     let f = File::open(zip_path).map_err(|e| format!("Open zip failed: {e}"))?;
     let mut archive = zip::ZipArchive::new(f).map_err(|e| format!("Invalid zip archive: {e}"))?;
     let target_lc = target_filename.to_ascii_lowercase();
 
     for i in 0..archive.len() {
-        let mut entry = archive.by_index(i).map_err(|e| format!("Zip entry error: {e}"))?;
+        let mut entry = archive
+            .by_index(i)
+            .map_err(|e| format!("Zip entry error: {e}"))?;
         let name = entry.name().replace('\\', "/");
         if name.to_ascii_lowercase().ends_with(&format!("/{target_lc}"))
             || name.to_ascii_lowercase() == target_lc
@@ -486,15 +671,20 @@ fn extract_single_file_from_zip(zip_path: &Path, target_filename: &str, dest: &P
             return Ok(());
         }
     }
-    Err(format!("'{target_filename}' not found inside downloaded archive"))
+    Err(format!(
+        "'{target_filename}' not found inside downloaded archive"
+    ))
 }
 
-fn extract_flat_binaries(zip_path: &Path, dest_dir: &Path) -> Result<(), String> {
+#[cfg(windows)]
+fn extract_flat_binaries_zip(zip_path: &Path, dest_dir: &Path) -> Result<(), String> {
     let f = File::open(zip_path).map_err(|e| format!("Open zip failed: {e}"))?;
     let mut archive = zip::ZipArchive::new(f).map_err(|e| format!("Invalid zip archive: {e}"))?;
 
     for i in 0..archive.len() {
-        let mut entry = archive.by_index(i).map_err(|e| format!("Zip entry error: {e}"))?;
+        let mut entry = archive
+            .by_index(i)
+            .map_err(|e| format!("Zip entry error: {e}"))?;
         if entry.is_dir() {
             continue;
         }
@@ -515,16 +705,59 @@ fn extract_flat_binaries(zip_path: &Path, dest_dir: &Path) -> Result<(), String>
     Ok(())
 }
 
+#[cfg(unix)]
+fn extract_flat_binaries_targz(tgz_path: &Path, dest_dir: &Path) -> Result<(), String> {
+    use std::os::unix::fs::PermissionsExt;
+
+    let f = File::open(tgz_path).map_err(|e| format!("Open tar.gz failed: {e}"))?;
+    let gz = flate2::read::GzDecoder::new(f);
+    let mut archive = tar::Archive::new(gz);
+
+    for item in archive
+        .entries()
+        .map_err(|e| format!("Invalid tar.gz entries: {e}"))?
+    {
+        let mut entry = item.map_err(|e| format!("Tar entry error: {e}"))?;
+        if !entry.header().entry_type().is_file() {
+            continue;
+        }
+        let file_name = {
+            let path = entry
+                .path()
+                .map_err(|e| format!("Tar path error: {e}"))?;
+            let Some(name) = path.file_name().and_then(|s| s.to_str()) else {
+                continue;
+            };
+            name.to_string()
+        };
+        let is_lib = file_name.contains(".so");
+        let is_bin = file_name == "llama-server" || file_name == "llama-cli";
+        if !is_lib && !is_bin {
+            continue;
+        }
+        let out_path = dest_dir.join(&file_name);
+        let mut out = File::create(&out_path)
+            .map_err(|e| format!("Failed creating {}: {e}", out_path.display()))?;
+        std::io::copy(&mut entry, &mut out)
+            .map_err(|e| format!("Failed extracting {file_name}: {e}"))?;
+        if is_bin {
+            let _ = fs::set_permissions(&out_path, fs::Permissions::from_mode(0o755));
+        }
+    }
+    Ok(())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
 
     #[test]
-    fn inventory_reports_all_three_packs() {
+    fn inventory_reports_all_three_packs_and_local_runtimes() {
         let inv = inspect_inventory(Path::new("."));
         assert_eq!(inv.packs.len(), 3);
         assert_eq!(inv.packs[0].id, "voice");
         assert_eq!(inv.packs[1].id, "sian");
         assert_eq!(inv.packs[2].id, "bonsai");
+        assert!(!inv.detected_runtimes.is_empty());
     }
 }

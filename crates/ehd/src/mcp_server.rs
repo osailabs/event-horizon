@@ -1,19 +1,17 @@
 //! Event Horizon MCP Server (`ehd --mcp-stdio`) speaking JSON-RPC 2.0 over stdin/stdout.
 //!
-//! Exposes `ui_snapshot`, `capture_frame`, `execute_action`, `steer_session`, `get_status`,
-//! `list_windows`, and `abort_session`—every single call gated by `eh-safety`, live UIA
-//! staleness checks, dry-run defaults, and the global double-`Esc` kill switch.
-//!
-//! Operates in two seamless modes:
-//! - **Daemon bridge (default):** forwards calls over the user-scoped Named Pipe / UDS to the
-//!   running `ehd` daemon so external MCP hosts share the live HUD overlay & voice session.
-//! - **Standalone (`--standalone` or `--mock`):** runs an embedded `Controller` in-process.
+//! Exposes `ui_snapshot`, `capture_frame` (with optional redacted PNG image output for multimodal
+//! frontier models like Gemini Helium over AGY ACP!), `execute_action`, `launch_app`,
+//! `window_control`, `steer_session`, `get_status`, `list_windows`, and `abort_session`—every
+//! single call gated by `eh-safety`, live accessibility staleness checks, dry-run mode, and the
+//! global double-`Esc` kill switch.
 
 use std::io::{BufRead, BufReader, Write};
+#[cfg(windows)]
 use std::time::Duration;
 
 use eh_control::Controller;
-use eh_core::EventHorizonConfig;
+use eh_core::{Action, EventHorizonConfig, WindowOp};
 use eh_os::OsBackend;
 use eh_proto::{
     methods, CaptureFrameParams, DomSnapshotParams, ExecuteActionParams, RpcRequest, RpcResponse,
@@ -53,12 +51,13 @@ fn dispatch_embedded(ctrl: &mut Controller, method: &str, params: Value) -> Resu
                 .map_err(|e| e.to_string())?;
             serde_json::to_value(snap).map_err(|e| e.to_string())
         }
+        methods::LIST_WINDOWS => {
+            let wins = ctrl.list_windows();
+            serde_json::to_value(wins).map_err(|e| e.to_string())
+        }
         methods::CAPTURE_FRAME => {
             let p: CaptureFrameParams = if params.is_null() {
-                CaptureFrameParams {
-                    active_window_only: false,
-                    since_hash: None,
-                }
+                CaptureFrameParams::default()
             } else {
                 serde_json::from_value(params).map_err(|e| format!("invalid params: {e}"))?
             };
@@ -178,18 +177,20 @@ fn mcp_tools_list() -> Value {
             },
             {
                 "name": "capture_frame",
-                "description": "Capture the active window or primary monitor and return frame metadata plus the SIAN-aligned 16x9 dirty-tile bitmask.",
+                "description": "Capture the active window or primary monitor. Set includeImage=true to receive a privacy-redacted PNG screenshot image block directly (great for visual grounding).",
                 "inputSchema": {
                     "type": "object",
                     "properties": {
-                        "activeWindowOnly": { "type": "boolean" },
-                        "sinceHash": { "type": "integer" }
+                        "activeWindowOnly": { "type": "boolean", "default": false },
+                        "sinceHash": { "type": "integer" },
+                        "includeImage": { "type": "boolean", "default": true },
+                        "maxDim": { "type": "integer", "minimum": 384, "maximum": 1920 }
                     }
                 }
             },
             {
                 "name": "execute_action",
-                "description": "Execute one canonical Event Horizon GUI action (press, set_value, pointer_click, pointer_move_rel, scroll, key_chord, type_text, focus_window, wait) gated by live UIA staleness checks, eh-safety risk classification, dry-run mode, and the double-Esc kill switch.",
+                "description": "Execute one canonical Event Horizon GUI action (press, set_value, pointer_click, pointer_move, pointer_move_rel, pointer_drag, scroll, key_chord, key_hold, type_text, focus_window, window_control, launch_app, wait) gated by staleness checks, eh-safety risk classification, dry-run mode, and the double-Esc kill switch.",
                 "inputSchema": {
                     "type": "object",
                     "required": ["action"],
@@ -199,6 +200,31 @@ fn mcp_tools_list() -> Value {
                         "confidence": { "type": "number", "default": 0.9 },
                         "confirmed": { "type": "boolean", "default": false },
                         "allowLive": { "type": "boolean", "default": false }
+                    }
+                }
+            },
+            {
+                "name": "launch_app",
+                "description": "Launch an installed desktop application natively by name (e.g. 'Settings', 'Firefox', 'Files', 'Calculator', 'VS Code', 'Terminal') without typing into a menu.",
+                "inputSchema": {
+                    "type": "object",
+                    "required": ["query"],
+                    "properties": {
+                        "query": { "type": "string" },
+                        "allowLive": { "type": "boolean", "default": true }
+                    }
+                }
+            },
+            {
+                "name": "window_control",
+                "description": "Focus, minimize, maximize, restore, or close the active window or a matching open desktop window by app/title.",
+                "inputSchema": {
+                    "type": "object",
+                    "required": ["op"],
+                    "properties": {
+                        "op": { "type": "string", "enum": ["focus", "minimize", "maximize", "restore", "close"] },
+                        "target": { "type": "string" },
+                        "allowLive": { "type": "boolean", "default": true }
                     }
                 }
             },
@@ -221,7 +247,7 @@ fn mcp_tools_list() -> Value {
             },
             {
                 "name": "list_windows",
-                "description": "Return the active foreground window metadata and platform capabilities.",
+                "description": "Return all visible open top-level desktop windows (app, title, pid, bounds) plus the active foreground window.",
                 "inputSchema": { "type": "object", "properties": {} }
             },
             {
@@ -245,9 +271,42 @@ fn handle_tool_call(backend: &mut McpBackend, params: &Value) -> Value {
         .cloned()
         .unwrap_or_else(|| json!({}));
 
+    if tool_name == "capture_frame" {
+        let mut p = args;
+        if let Some(obj) = p.as_object_mut() {
+            obj.entry("includeImage").or_insert_with(|| json!(true));
+        }
+        return match backend.invoke_eh_rpc(methods::CAPTURE_FRAME, p) {
+            Ok(mut val) => {
+                let img_b64 = val
+                    .as_object_mut()
+                    .and_then(|o| o.remove("imagePngBase64"))
+                    .and_then(|v| v.as_str().map(|s| s.to_string()));
+                let mut content = vec![json!({
+                    "type": "text",
+                    "text": serde_json::to_string_pretty(&val).unwrap_or_else(|_| val.to_string())
+                })];
+                if let Some(b64) = img_b64 {
+                    content.push(json!({
+                        "type": "image",
+                        "data": b64,
+                        "mimeType": "image/png"
+                    }));
+                }
+                json!({
+                    "content": content,
+                    "isError": false
+                })
+            }
+            Err(msg) => json!({
+                "content": [{ "type": "text", "text": msg }],
+                "isError": true
+            }),
+        };
+    }
+
     let res: Result<Value, String> = match tool_name {
         "ui_snapshot" => backend.invoke_eh_rpc(methods::DOM_SNAPSHOT, args),
-        "capture_frame" => backend.invoke_eh_rpc(methods::CAPTURE_FRAME, args),
         "execute_action" => {
             let mut p = args;
             if let Some(obj) = p.as_object_mut() {
@@ -256,21 +315,90 @@ fn handle_tool_call(backend: &mut McpBackend, params: &Value) -> Value {
             }
             backend.invoke_eh_rpc(methods::ACTION_EXECUTE, p)
         }
+        "launch_app" => {
+            let query = args
+                .get("query")
+                .and_then(|v| v.as_str())
+                .unwrap_or("")
+                .trim()
+                .to_string();
+            let allow_live = args
+                .get("allowLive")
+                .and_then(|v| v.as_bool())
+                .unwrap_or(true);
+            if query.is_empty() {
+                Err("launch_app requires non-empty 'query'".into())
+            } else {
+                let p = serde_json::to_value(ExecuteActionParams {
+                    action: Action::LaunchApp { query },
+                    tier: 3,
+                    confidence: 0.95,
+                    confirmed: false,
+                    allow_live,
+                })
+                .unwrap();
+                backend.invoke_eh_rpc(methods::ACTION_EXECUTE, p)
+            }
+        }
+        "window_control" => {
+            let op_str = args
+                .get("op")
+                .and_then(|v| v.as_str())
+                .unwrap_or("")
+                .to_ascii_lowercase();
+            let op = match op_str.as_str() {
+                "focus" => Ok(WindowOp::Focus),
+                "minimize" => Ok(WindowOp::Minimize),
+                "maximize" => Ok(WindowOp::Maximize),
+                "restore" => Ok(WindowOp::Restore),
+                "close" => Ok(WindowOp::Close),
+                other => Err(format!("invalid window_control op: '{other}'")),
+            };
+            match op {
+                Ok(op) => {
+                    let target = args
+                        .get("target")
+                        .and_then(|v| v.as_str())
+                        .map(|s| s.to_string())
+                        .filter(|s| !s.is_empty());
+                    let allow_live = args
+                        .get("allowLive")
+                        .and_then(|v| v.as_bool())
+                        .unwrap_or(true);
+                    let p = serde_json::to_value(ExecuteActionParams {
+                        action: Action::WindowControl { op, target },
+                        tier: 3,
+                        confidence: 0.95,
+                        confirmed: false,
+                        allow_live,
+                    })
+                    .unwrap();
+                    backend.invoke_eh_rpc(methods::ACTION_EXECUTE, p)
+                }
+                Err(e) => Err(e),
+            }
+        }
         "steer_session" => backend.invoke_eh_rpc(methods::SESSION_STEER, args),
         "get_status" => {
             let st = backend.invoke_eh_rpc(methods::STATUS, json!({}));
             let stats = backend.invoke_eh_rpc(methods::STATS, json!({})).ok();
             st.map(|s| json!({ "status": s, "stats": stats }))
         }
-        "list_windows" => backend.invoke_eh_rpc(methods::STATUS, json!({})).map(|s| {
-            let active = s.get("activeWindow").cloned().unwrap_or(Value::Null);
-            let windows = if active.is_null() {
-                vec![]
-            } else {
-                vec![active]
-            };
-            json!({ "windows": windows })
-        }),
+        "list_windows" => {
+            let wins = backend.invoke_eh_rpc(methods::LIST_WINDOWS, json!({}));
+            let active = backend
+                .invoke_eh_rpc(methods::STATUS, json!({}))
+                .ok()
+                .and_then(|s| s.get("activeWindow").cloned())
+                .unwrap_or(Value::Null);
+            match wins {
+                Ok(list) => Ok(json!({ "activeWindow": active, "windows": list })),
+                Err(_) => Ok(json!({
+                    "activeWindow": active,
+                    "windows": if active.is_null() { vec![] } else { vec![active] }
+                })),
+            }
+        }
         "abort_session" => backend.invoke_eh_rpc(methods::SESSION_ABORT, args),
         other => Err(format!("unknown Event Horizon MCP tool: '{other}'")),
     };
@@ -357,7 +485,6 @@ pub fn run_mcp_stdio_server(
         };
 
         let Some(id) = msg.get("id").cloned() else {
-            // Notification (e.g. `notifications/initialized`) — no reply per JSON-RPC 2.0
             continue;
         };
         let method = msg.get("method").and_then(|v| v.as_str()).unwrap_or("");

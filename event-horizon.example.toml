@@ -1,5 +1,11 @@
-# Event Horizon — Default Configuration ("Feel" & Safety Knobs)
-# Copy to event-horizon.toml and hot-reload via `eh-cli config-reload`.
+# Event Horizon — Default Configuration ("Feel", Multi-Model Tier 2, Tier 3 API & ACP)
+# Copy to `event-horizon.toml` (auto-loaded by `ehd`).
+
+# Primary planning brain used after Tier 0/1 local reflexes & voice routing:
+# - "local"     : Tier 2 local LLM (Ternary Bonsai 2.5, Nanbeige4.3-3B-FP8 via SGLang, vLLM, Ollama, or any GGUF)
+# - "tier3_api" : Direct OpenAI-compatible external API ([tier3])
+# - "acp"       : Direct ACP frontier agent ([acp] — e.g. Antigravity `agy acp` with Gemini Helium!)
+primary_brain = "local"
 
 [safety]
 # Live control by default (no dry-run or permission popups). Set true to preview actions on HUD only.
@@ -28,7 +34,7 @@ max_elements = 200
 post_action_settle_ms = 100
 
 [feel]
-vad_endpoint_ms = 240
+vad_endpoint_ms = 750
 barge_in_enabled = true
 t0_embed_threshold = 0.84
 t1_confidence_threshold = 0.55
@@ -63,37 +69,49 @@ exit_depth = 4
 threads = 4
 flag_threshold = 0.50
 blocker_threshold = 0.65
-# Optional: auto-pause Flow 1/2 runs when SIAN flags UAC/CAPTCHA/login (default: false = advisory [VIS] tag only).
 auto_pause_on_blocker = false
-# Run SIAN BitBlt + H1/H2 on DOM-rich Tier 2 steps even when vision isn't needed (default: false for lowest latency).
 run_on_dom_steps = false
 
 [tier2]
-# Tier 2 local gap-filler & vision fallback (Ternary Bonsai 2.5 27B via PrismML llama-server).
+# Multi-model Tier 2 local intelligence engine:
+#   engine = "auto"            -> auto-detect from external_base_url / server_bin / model_dir
+#   engine = "llama_server"    -> managed llama-server for ANY GGUF (Bonsai 2.5, Qwen, Nanbeige GGUF, etc.)
+#   engine = "openai_compat"   -> attach to an already-running local SGLang / vLLM / Ollama / LM Studio server
+#   engine = "managed_command" -> spawn & manage a custom local serve script (e.g. `serve-nanbeige`, `vllm serve`)
 enabled = true
+engine = "auto"
+# preset = "bonsai"
 model_dir = "models/bonsai"
-# Loopback port for the managed llama-server sidecar (avoids clashing with 8080).
 port = 18421
-# Context window (0 = auto-selected 4096 with Q8_0/Q4_0 KV cache to prevent VRAM spillover and stay 120+ tok/s).
 n_ctx = 0
-# Enable Multi-Token Prediction speculative decoding automatically when an -mtp.gguf model is found.
 mtp_enabled = true
-# Max vision tokens per screenshot (640 = fast crisp desktop sweet spot; 0 = uncapped).
 image_max_tokens = 640
-# Max screenshot edge (px) before encoding (896 = ~2x faster vision turns; raise to 1280 for tiny text).
 vision_max_dim = 896
-# Reasoning budget per Tier 2 step (0 = fast non-thinking JSON action mode; >0 = bounded CoT tokens).
+# 0 = fast non-thinking JSON action mode (works with Bonsai, Nanbeige4.3-3B-FP8, Qwen3)
 reasoning_budget = 0
 max_tokens = 512
-# Vision fallback mode: "auto" (only when dom_opaque == true), "clean", "som" (#N Set-of-Mark), or "off".
 vision_mode = "auto"
-# When vision_mode = "auto" triggers on an opaque/canvas UI, use Set-of-Mark (true) vs Clean 0..1000 screenshot (false, recommended).
 opaque_use_som = false
-# Automatically escalate low-confidence Tier 1 voice commands to Tier 2.
 auto_escalate_voice = true
-# Pre-warm Bonsai 2.5 in the background on `ehd` boot for sub-second TTFA (set true to keep idle VRAM = 0 MB until first call).
 lazy_start = false
 request_timeout_ms = 45000
+
+# --- Example: Local Nanbeige4.3-3B-FP8 via SGLang (`serve-nanbeige` on Linux RTX GPU) ---
+# engine = "managed_command"   # or "openai_compat" if you start `serve-nanbeige` yourself
+# preset = "nanbeige"
+# server_bin = "serve-nanbeige"
+# external_base_url = "http://127.0.0.1:8000/v1"
+# model = "Nanbeige4.3-3B-FP8"
+# supports_vision = false
+# reasoning_budget = 0
+# lazy_start = true
+
+# --- Example: Local Ollama / vLLM / LM Studio ---
+# engine = "openai_compat"
+# preset = "ollama"
+# external_base_url = "http://127.0.0.1:11434/v1"
+# model = "qwen2.5:7b"
+# supports_vision = false
 
 [privacy]
 # Strict opt-in before any non-local Tier 3 API provider may receive desktop screenshots.
@@ -110,18 +128,32 @@ api_key_env = "OPENAI_API_KEY"
 model = "gpt-4.1-mini"
 supports_vision = true
 supports_json_schema = true
-# Per-provider screenshot opt-in (for cloud URLs, requires privacy.allow_cloud_screenshots = true as well).
 allow_screenshots = false
 timeout_ms = 60000
 max_tokens = 1024
 
 [acp]
-# Optional external Agent Client Protocol (ACP) stdio agent (e.g. Claude Code / Codex / custom ACP agent).
+# Frontier model access via Agent Client Protocol (ACP) stdio agents!
+# Built-in presets: "antigravity" (`agy acp`), "claude" (`claude-agent-acp`), "codex" (`codex-acp`), "custom".
+#
+# Quickstart for Antigravity + Gemini Helium (fast & smart PC control, just like T3 Code):
+#   1. Run `eh-cli acp login` once to authenticate with Google / Gemini API key
+#   2. Set `primary_brain = "acp"` above, and uncomment the Antigravity settings below!
 enabled = false
-name = "acp-agent"
+name = "antigravity"
+preset = "antigravity"
+# Leave `command` empty to auto-discover `agy` in PATH / ~/.local/bin/agy
 command = ""
 args = []
-# Pass Event Horizon's own safety-gated `ehd --mcp-stdio` tool server into ACP `session/new`.
+# Recommended for fast & smart PC control: "gemini-helium" (or "gemini-4-neon", "gemini-4-carbon", "gemini-4-hydrogen")
+model = "gemini-helium"
+# "low" for snappy low-latency desktop actions, or "medium" / "high" for deep planning
+thought_level = "low"
+# Optional isolated AGY state dir (defaults to ~/.config/event-horizon/antigravity-acp)
+# app_data_dir = "~/.config/event-horizon/antigravity-acp"
+# Attach redacted PNG desktop screenshots directly to multimodal ACP agents like Gemini Helium
+allow_screenshots = true
+# Pass Event Horizon's own safety-gated `ehd --mcp-stdio` tool server into ACP `session/new`
 pass_eh_mcp_server = true
 timeout_ms = 120000
 
@@ -131,11 +163,9 @@ timeout_ms = 120000
 # enabled = true
 # transport = "stdio"
 # command = "npx"
-# args = ["-y", "@modelcontextprotocol/server-filesystem", "Z:/event-horizon"]
+# args = ["-y", "@modelcontextprotocol/server-filesystem", "/home/devbox/projects"]
 # default_risk = "sensitive"
 
 [telemetry]
-# Local ring buffer capacity (in-memory only by default).
 ring_capacity = 512
-# Opt-in local JSONL trace persistence (off by default for privacy).
 persist_jsonl = false

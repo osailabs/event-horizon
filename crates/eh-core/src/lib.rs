@@ -442,10 +442,41 @@ pub struct TaskSpec {
     pub locked_at_unix_ms: u64,
 }
 
+/// Which planning intelligence drives multi-step & complex requests beyond Tier 0/1 local reflexes.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum PrimaryBrain {
+    /// Local Tier 2 backend (llama-server GGUF, SGLang/vLLM/Ollama OpenAI-compat, or managed command).
+    #[default]
+    Local,
+    /// External OpenAI-compatible HTTP/HTTPS Tier 3 API directly as primary planner.
+    Tier3Api,
+    /// External ACP agent (e.g. Antigravity `agy acp` with Gemini Helium, Claude Code, Codex) directly.
+    Acp,
+}
+
+/// Engine mode for Tier 2 local / self-hosted intelligence (`[tier2]`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Tier2Engine {
+    /// Auto-detect: uses `OpenAiCompat` if `external_base_url` is set, `ManagedCommand` if
+    /// `server_args` is non-empty or `server_bin` is not `llama-server`, else `LlamaServer`.
+    #[default]
+    Auto,
+    /// Managed `llama-server` sidecar for any GGUF model (Ternary Bonsai 2.5, Qwen, Nanbeige GGUF, etc.).
+    LlamaServer,
+    /// Connect to any OpenAI-compatible inference server (SGLang, vLLM, Ollama, LM Studio, llama-server).
+    OpenAiCompat,
+    /// Spawn & manage a custom local serving command (e.g. `serve-nanbeige`, `sglang serve`, `vllm serve`).
+    ManagedCommand,
+}
+
 /// Top-level Event Horizon configuration (`event-horizon.toml`).
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(default)]
 pub struct EventHorizonConfig {
+    /// Which intelligence tier acts as primary planner after Tier 0/1 local reflexes.
+    pub primary_brain: PrimaryBrain,
     pub safety: SafetyConfig,
     pub os: OsConfig,
     pub feel: FeelConfig,
@@ -464,6 +495,7 @@ pub struct EventHorizonConfig {
 impl Default for EventHorizonConfig {
     fn default() -> Self {
         Self {
+            primary_brain: PrimaryBrain::Local,
             safety: SafetyConfig::default(),
             os: OsConfig::default(),
             feel: FeelConfig::default(),
@@ -546,7 +578,7 @@ pub struct FeelConfig {
 impl Default for FeelConfig {
     fn default() -> Self {
         Self {
-            vad_endpoint_ms: 240,
+            vad_endpoint_ms: 750,
             barge_in_enabled: true,
             t0_embed_threshold: 0.84,
             t1_confidence_threshold: 0.55,
@@ -658,21 +690,37 @@ impl Default for JepaConfig {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(default)]
 pub struct Tier2Config {
-    /// Enable Tier 2 local LLM backend (Ternary Bonsai 2.5 27B).
+    /// Enable Tier 2 local LLM backend (any GGUF via llama-server, or Nanbeige/Qwen/Llama via SGLang/vLLM/Ollama).
     pub enabled: bool,
-    /// Directory containing Bonsai GGUF weights (`PTQ1_0-mtp`, `mmproj`, and optional `bin/llama-server`).
+    /// Backend engine selector (`auto`, `llama_server`, `openai_compat`, `managed_command`).
+    pub engine: Tier2Engine,
+    /// Optional human-readable preset name (`bonsai`, `nanbeige`, `sglang`, `vllm`, `ollama`, `custom`).
+    pub preset: Option<String>,
+    /// Explicit OpenAI-compatible `"model"` identifier (e.g. `"Nanbeige4.3-3B-FP8"`).
+    /// When `None` in `openai_compat` / `managed_command` mode, auto-discovered via `GET /v1/models`.
+    pub model: Option<String>,
+    /// Directory containing GGUF weights (e.g. `models/bonsai` or any custom GGUF folder).
     pub model_dir: String,
     /// Optional explicit GGUF model path (auto-discovered inside `model_dir` if `None`).
     pub model_path: Option<String>,
     /// Optional explicit multimodal projector `mmproj*.gguf` path (auto-discovered if `None`).
     pub mmproj_path: Option<String>,
-    /// Optional explicit `llama-server` executable path (auto-discovered in `model_dir/bin` or PATH).
+    /// Optional explicit server executable path (`llama-server`, `serve-nanbeige`, `vllm`, `sglang`, etc.).
     pub server_bin: Option<String>,
-    /// Optional pre-running OpenAI-compatible loopback URL (e.g. `http://127.0.0.1:8080`).
+    /// Optional CLI arguments passed to `server_bin` in `managed_command` mode (or extra args for `llama-server`).
+    #[serde(default)]
+    pub server_args: Vec<String>,
+    /// Optional pre-running OpenAI-compatible URL (e.g. `http://127.0.0.1:8000/v1` for SGLang/vLLM/Ollama).
     pub external_base_url: Option<String>,
-    /// Loopback port used by managed `llama-server` sidecar.
+    /// Optional environment variable holding a Bearer API key for `external_base_url`.
+    pub api_key_env: Option<String>,
+    /// Explicit vision capability override (`None` = auto from `mmproj_path` for llama-server, false for text-only servers).
+    pub supports_vision: Option<bool>,
+    /// Whether to request `response_format: { type: "json_object" }` (default `true`; auto-falls back on HTTP 400).
+    pub use_json_mode: Option<bool>,
+    /// Loopback port used by managed local server sidecar.
     pub port: u16,
-    /// Context window override (`0` = auto-select from free VRAM: 16384 on >=11 GB, 8192 on 8-10 GB).
+    /// Context window override (`0` = auto-select from free VRAM).
     pub n_ctx: u32,
     /// Enable MTP speculative decoding automatically when an `-mtp.gguf` model is loaded.
     pub mtp_enabled: bool,
@@ -694,7 +742,7 @@ pub struct Tier2Config {
     pub opaque_use_som: bool,
     /// Automatically escalate low-confidence Tier 1 voice commands to Tier 2.
     pub auto_escalate_voice: bool,
-    /// Start managed `llama-server` lazily on first Tier 2 call (keeps idle VRAM = 0 MB).
+    /// Start managed sidecar lazily on first Tier 2 call (keeps idle VRAM = 0 MB).
     pub lazy_start: bool,
     /// Per-request HTTP timeout in milliseconds.
     pub request_timeout_ms: u64,
@@ -704,11 +752,18 @@ impl Default for Tier2Config {
     fn default() -> Self {
         Self {
             enabled: true,
+            engine: Tier2Engine::Auto,
+            preset: None,
+            model: None,
             model_dir: "models/bonsai".into(),
             model_path: None,
             mmproj_path: None,
             server_bin: None,
+            server_args: Vec::new(),
             external_base_url: None,
+            api_key_env: None,
+            supports_vision: None,
+            use_json_mode: None,
             port: 18421,
             n_ctx: 0,
             mtp_enabled: true,
@@ -815,14 +870,31 @@ impl Default for McpServerConfig {
 }
 
 /// External ACP (Agent Client Protocol) stdio agent configuration (`[acp]`).
+/// Supports built-in presets (`antigravity` with Gemini Helium/Neon/Carbon, `claude`, `codex`, or `custom`).
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(default)]
 pub struct AcpAgentConfig {
     pub enabled: bool,
     pub name: String,
+    /// Optional preset: `"custom"` | `"antigravity"` | `"claude"` | `"codex"`.
+    pub preset: String,
     pub command: String,
     #[serde(default)]
     pub args: Vec<String>,
+    /// Optional model slug to select after `session/new` (e.g. `"gemini-helium"`, `"gemini-4-neon"`).
+    pub model: Option<String>,
+    /// Optional reasoning/thought level (`"low"` for fast Gemini Helium PC control, `"medium"`, `"high"`, `"xhigh"`).
+    pub thought_level: Option<String>,
+    /// Optional isolated `--app-data-dir` for Antigravity (`agy acp`), mirroring T3 Code's AGY setup.
+    pub app_data_dir: Option<String>,
+    /// Optional extra ACP `session/set_config_option` key/value pairs.
+    #[serde(default)]
+    pub config_options: BTreeMap<String, String>,
+    /// Optional extra environment variables passed to the ACP child process.
+    #[serde(default)]
+    pub env: BTreeMap<String, String>,
+    /// Allow attaching redacted desktop screenshots directly to ACP prompts when the agent supports image input.
+    pub allow_screenshots: bool,
     pub cwd: Option<String>,
     /// Pass Event Horizon's own `ehd --mcp-stdio` tool server into ACP `session/new`.
     pub pass_eh_mcp_server: bool,
@@ -834,8 +906,15 @@ impl Default for AcpAgentConfig {
         Self {
             enabled: false,
             name: "acp-agent".into(),
+            preset: "custom".into(),
             command: String::new(),
             args: Vec::new(),
+            model: None,
+            thought_level: None,
+            app_data_dir: None,
+            config_options: BTreeMap::new(),
+            env: BTreeMap::new(),
+            allow_screenshots: false,
             cwd: None,
             pass_eh_mcp_server: true,
             timeout_ms: 120_000,

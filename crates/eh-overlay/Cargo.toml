@@ -11,3 +11,9 @@ tracing.workspace = true
 
 [target.'cfg(windows)'.dependencies]
 windows.workspace = true
+
+[target.'cfg(target_os = "linux")'.dependencies]
+cairo = { package = "cairo-rs", version = "0.22" }
+gdk = "0.19"
+glib = "0.22"
+gtk = "0.19"

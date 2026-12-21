@@ -1,4 +1,5 @@
-//! Background `ehd` daemon lifecycle management and low-latency local Named Pipe JSON-RPC client.
+//! Background `ehd` daemon lifecycle management and low-latency local IPC JSON-RPC client
+//! (Windows Named Pipe on Windows, Unix Domain Socket on Linux/macOS).
 
 use std::io::{BufRead, BufReader, Write};
 use std::path::{Path, PathBuf};
@@ -12,7 +13,7 @@ use serde_json::{json, Value};
 
 static NEXT_RPC_ID: AtomicU64 = AtomicU64::new(1);
 
-/// Owns an optional auto-spawned background `ehd.exe` child process and talks to `ehd` over IPC.
+/// Owns an optional auto-spawned background `ehd` child process and talks to `ehd` over local IPC.
 pub struct DaemonClient {
     pipe_name: String,
     work_dir: PathBuf,
@@ -32,20 +33,38 @@ impl DaemonClient {
         self.call(methods::HELLO, json!({})).is_ok()
     }
 
-    /// Ensure `ehd` is reachable; if not already running, launch `ehd.exe` silently with no console window.
+    /// Ensure `ehd` is reachable; if not already running, launch `ehd` silently in the background.
     pub fn ensure_started(&self) -> Result<(), String> {
         if self.is_healthy() {
             return Ok(());
         }
-        let bin = find_ehd_binary(&self.work_dir)
-            .ok_or_else(|| "Could not locate `ehd.exe` alongside `event-horizon.exe` or in target/.".to_string())?;
+        let bin = find_ehd_binary(&self.work_dir).ok_or_else(|| {
+            format!(
+                "Could not locate `{}` alongside the desktop app or in target/.",
+                ehd_bin_name()
+            )
+        })?;
 
         tracing::info!(bin = %bin.display(), cwd = %self.work_dir.display(), "Launching background ehd daemon");
         let mut cmd = Command::new(&bin);
+        #[cfg(unix)]
+        let (stdout_cfg, stderr_cfg) = {
+            let log_dir = std::env::var("XDG_RUNTIME_DIR").unwrap_or_else(|_| "/tmp".into());
+            let log_path = PathBuf::from(log_dir).join("event-horizon-ehd.log");
+            match std::fs::File::create(&log_path) {
+                Ok(f) => {
+                    let f2 = f.try_clone().map(Stdio::from).unwrap_or_else(|_| Stdio::null());
+                    (Stdio::from(f), f2)
+                }
+                Err(_) => (Stdio::null(), Stdio::null()),
+            }
+        };
+        #[cfg(not(unix))]
+        let (stdout_cfg, stderr_cfg) = (Stdio::null(), Stdio::null());
         cmd.current_dir(&self.work_dir)
             .stdin(Stdio::null())
-            .stdout(Stdio::null())
-            .stderr(Stdio::null());
+            .stdout(stdout_cfg)
+            .stderr(stderr_cfg);
 
         #[cfg(windows)]
         {
@@ -70,14 +89,14 @@ impl DaemonClient {
         Err("Timed out waiting for background Event Horizon daemon (`ehd`) to initialize".into())
     }
 
-    /// Restart the managed `ehd.exe` process (used after installing new model packs).
+    /// Restart the managed `ehd` process (used after installing new model packs or changing engine settings).
     pub fn restart(&self) -> Result<(), String> {
         self.stop_managed();
         std::thread::sleep(Duration::from_millis(250));
         self.ensure_started()
     }
 
-    /// Cleanly stop our managed `ehd.exe` child (if we spawned it), unloading Tier 2 GPU VRAM first.
+    /// Cleanly stop our managed `ehd` child (if we spawned it), unloading Tier 2 GPU VRAM first.
     pub fn stop_managed(&self) {
         if self.managed_child.lock().unwrap().is_some() {
             let _ = self.call(methods::TIER2_UNLOAD, json!({}));
@@ -88,7 +107,7 @@ impl DaemonClient {
         }
     }
 
-    /// Send one synchronous JSON-RPC 2.0 request over the local Windows Named Pipe (`< 0.3 ms`).
+    /// Send one synchronous JSON-RPC 2.0 request over local IPC (`< 0.3 ms`).
     pub fn call(&self, method: &str, params: Value) -> Result<Value, String> {
         let id = NEXT_RPC_ID.fetch_add(1, Ordering::Relaxed);
         let req = RpcRequest {
@@ -115,7 +134,6 @@ impl DaemonClient {
                     Err(e) => {
                         last_err = e.to_string();
                         if e.raw_os_error() == Some(231) {
-                            // ERROR_PIPE_BUSY: wait briefly for next pipe instance
                             std::thread::sleep(Duration::from_millis(12));
                             continue;
                         }
@@ -135,23 +153,45 @@ impl DaemonClient {
             reader
                 .read_line(&mut resp_line)
                 .map_err(|e| format!("Pipe read failed: {e}"))?;
-            if resp_line.trim().is_empty() {
-                return Err("Empty response from Event Horizon daemon".into());
-            }
-            let resp: RpcResponse = serde_json::from_str(&resp_line)
-                .map_err(|e| format!("Invalid daemon JSON: {e}"))?;
-            if let Some(err) = resp.error {
-                return Err(err.message);
-            }
-            Ok(resp.result.unwrap_or(Value::Null))
+            parse_rpc_response(&resp_line)
         }
 
-        #[cfg(not(windows))]
+        #[cfg(unix)]
         {
-            let _ = line;
-            Err("Local pipe client is implemented for Windows".into())
+            use std::os::unix::net::UnixStream;
+
+            let mut stream = UnixStream::connect(&self.pipe_name)
+                .map_err(|e| format!("Daemon offline ({}): {e}", self.pipe_name))?;
+            let _ = stream.set_read_timeout(Some(Duration::from_secs(30)));
+            let _ = stream.set_write_timeout(Some(Duration::from_secs(5)));
+
+            stream
+                .write_all(line.as_bytes())
+                .map_err(|e| format!("Socket write failed: {e}"))?;
+            stream
+                .flush()
+                .map_err(|e| format!("Socket flush failed: {e}"))?;
+
+            let mut reader = BufReader::new(stream);
+            let mut resp_line = String::new();
+            reader
+                .read_line(&mut resp_line)
+                .map_err(|e| format!("Socket read failed: {e}"))?;
+            parse_rpc_response(&resp_line)
         }
     }
+}
+
+fn parse_rpc_response(resp_line: &str) -> Result<Value, String> {
+    if resp_line.trim().is_empty() {
+        return Err("Empty response from Event Horizon daemon".into());
+    }
+    let resp: RpcResponse = serde_json::from_str(resp_line)
+        .map_err(|e| format!("Invalid daemon JSON: {e}"))?;
+    if let Some(err) = resp.error {
+        return Err(err.message);
+    }
+    Ok(resp.result.unwrap_or(Value::Null))
 }
 
 impl Drop for DaemonClient {
@@ -160,18 +200,27 @@ impl Drop for DaemonClient {
     }
 }
 
+fn ehd_bin_name() -> &'static str {
+    if cfg!(windows) {
+        "ehd.exe"
+    } else {
+        "ehd"
+    }
+}
+
 /// Resolve the workspace/portable root directory holding `models/` and `event-horizon.toml`.
 pub fn resolve_work_dir() -> PathBuf {
     if let Ok(cwd) = std::env::current_dir() {
-        if cwd.join("models").is_dir() || cwd.join("event-horizon.example.toml").is_file() {
+        if cwd.join("models").is_dir()
+            || cwd.join("event-horizon.example.toml").is_file()
+            || cwd.join("event-horizon.toml").is_file()
+        {
             return cwd;
         }
     }
     if let Ok(exe) = std::env::current_exe() {
         if let Some(dir) = exe.parent() {
-            // Portable release folder: `event-horizon.exe`, `ehd.exe`, and `models/` side-by-side
-            if dir.join("models").is_dir() || dir.join("ehd.exe").is_file() {
-                // If running inside `target/release` or `target/debug`, step up to repo root if it has `models/`
+            if dir.join("models").is_dir() || dir.join(ehd_bin_name()).is_file() {
                 if let Some(parent) = dir.parent().and_then(|p| p.parent()) {
                     if parent.join("models").is_dir() || parent.join("Cargo.toml").is_file() {
                         return parent.to_path_buf();
@@ -185,15 +234,16 @@ pub fn resolve_work_dir() -> PathBuf {
 }
 
 fn find_ehd_binary(work_dir: &Path) -> Option<PathBuf> {
+    let bin = ehd_bin_name();
     let mut candidates = Vec::new();
     if let Ok(exe) = std::env::current_exe() {
         if let Some(dir) = exe.parent() {
-            candidates.push(dir.join("ehd.exe"));
+            candidates.push(dir.join(bin));
         }
     }
-    candidates.push(work_dir.join("ehd.exe"));
-    candidates.push(work_dir.join("target").join("release").join("ehd.exe"));
-    candidates.push(work_dir.join("target").join("debug").join("ehd.exe"));
+    candidates.push(work_dir.join(bin));
+    candidates.push(work_dir.join("target").join("release").join(bin));
+    candidates.push(work_dir.join("target").join("debug").join(bin));
 
     candidates.into_iter().find(|p| p.is_file())
 }

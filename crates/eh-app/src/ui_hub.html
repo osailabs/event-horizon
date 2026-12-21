@@ -384,7 +384,7 @@
           </div>
           <div class="hw-tile">
             <div class="label">Active Microphone</div>
-            <div id="hwMic" class="val">Default Windows Mic</div>
+            <div id="hwMic" class="val">System Default Mic</div>
           </div>
           <div class="hw-tile">
             <div class="label">Voice Engine</div>
@@ -413,6 +413,14 @@
           </div>
           <div id="dlErr" style="color:#fca5a5;font-size:12px;margin-top:6px;"></div>
         </div>
+      </div>
+
+      <div class="card">
+        <div class="card-title">
+          <h2>Detected Local Models &amp; ACP Frontier Agents</h2>
+          <span class="muted">Use Nanbeige, SGLang/vLLM/Ollama, or Antigravity (Gemini Helium)</span>
+        </div>
+        <div id="runtimeList"><div class="muted">Scanning local runtimes…</div></div>
       </div>
 
       <div class="card">
@@ -449,8 +457,8 @@
             </select>
           </div>
           <div class="field">
-            <label>End-of-Speech Pause: <strong id="lblEndpoint">240 ms</strong></label>
-            <input id="cfgEndpoint" type="range" min="150" max="450" step="10" value="240" />
+            <label>End-of-Speech Pause: <strong id="lblEndpoint">750 ms</strong></label>
+            <input id="cfgEndpoint" type="range" min="200" max="2000" step="50" value="750" />
           </div>
           <div class="field">
             <label>Mic Noise Threshold: <strong id="lblRms">0.012</strong></label>
@@ -478,6 +486,108 @@
             <div class="muted">Hand multi-step spoken goals (“open settings and enable dark mode”) straight to Tier 2 AI</div>
           </div>
           <input id="cfgAutoEsc" type="checkbox" checked />
+        </div>
+      </div>
+
+      <div class="card">
+        <div class="card-title">
+          <h2>AI Brain &amp; Multi-Model Configuration</h2>
+          <span class="badge info">Local GGUF • SGLang / Nanbeige • ACP (AGY / Gemini Helium)</span>
+        </div>
+        <div class="form-grid" style="margin-bottom:12px;">
+          <div class="field">
+            <label for="cfgPrimaryBrain">Primary Brain (after Tier 0/1 local reflexes)</label>
+            <select id="cfgPrimaryBrain">
+              <option value="local">Local Tier 2 Model (Bonsai / Nanbeige / vLLM / Ollama)</option>
+              <option value="acp">Frontier ACP Agent (Antigravity Gemini Helium / Claude / Codex)</option>
+              <option value="tier3_api">Cloud / External OpenAI-Compatible API (Tier 3)</option>
+            </select>
+          </div>
+          <div class="field">
+            <label for="cfgT2Engine">Local Tier 2 Engine</label>
+            <select id="cfgT2Engine">
+              <option value="auto">Auto-Detect</option>
+              <option value="llama_server">Managed llama-server (Any GGUF / Bonsai)</option>
+              <option value="openai_compat">OpenAI-Compatible Server (SGLang / vLLM / Ollama)</option>
+              <option value="managed_command">Managed Local Command (e.g. serve-nanbeige)</option>
+            </select>
+          </div>
+          <div class="field">
+            <label for="cfgT2Url">Local Server URL (for SGLang / vLLM / Ollama)</label>
+            <input id="cfgT2Url" type="text" placeholder="http://127.0.0.1:8000/v1" />
+          </div>
+          <div class="field">
+            <label for="cfgT2Model">Local Model Name (optional; auto-discovered from /v1/models)</label>
+            <input id="cfgT2Model" type="text" placeholder="Nanbeige4.3-3B-FP8" />
+          </div>
+          <div class="field">
+            <label for="cfgT2Bin">Managed Server Command / Binary (optional)</label>
+            <input id="cfgT2Bin" type="text" placeholder="serve-nanbeige or llama-server" />
+          </div>
+          <div class="field" style="justify-content:center;">
+            <label style="display:flex;align-items:center;gap:8px;cursor:pointer;margin-top:14px;">
+              <input id="cfgT2Vision" type="checkbox" />
+              <span>Local Tier 2 model supports image vision input</span>
+            </label>
+          </div>
+        </div>
+        <div style="display:flex;gap:8px;flex-wrap:wrap;">
+          <button id="presetNanbeigeBtn" class="btn">Preset: Nanbeige4.3-3B-FP8 (SGLang)</button>
+          <button id="presetBonsaiBtn" class="btn">Preset: Ternary Bonsai 2.5 (GGUF)</button>
+          <button id="presetAgyHeliumBtn" class="btn primary">Preset: Antigravity ACP + Gemini Helium</button>
+        </div>
+      </div>
+
+      <div class="card">
+        <div class="card-title">
+          <h2>ACP Frontier Agent (Antigravity / Claude / Codex)</h2>
+          <span class="badge ok">Fast &amp; Smart PC Control via MCP + Vision</span>
+        </div>
+        <div class="field-row" style="padding-top:0;">
+          <div>
+            <strong>Enable ACP Agent</strong>
+            <div class="muted">Attaches Event Horizon’s safety-gated MCP desktop tools directly to the ACP agent</div>
+          </div>
+          <input id="cfgAcpEnabled" type="checkbox" />
+        </div>
+        <div class="form-grid" style="margin-top:10px;">
+          <div class="field">
+            <label for="cfgAcpPreset">ACP Agent Preset</label>
+            <select id="cfgAcpPreset">
+              <option value="antigravity">Antigravity (`agy acp` — Gemini Helium / Neon / Carbon)</option>
+              <option value="claude">Claude Code (`claude-agent-acp`)</option>
+              <option value="codex">Codex (`codex-acp`)</option>
+              <option value="custom">Custom ACP Command</option>
+            </select>
+          </div>
+          <div class="field">
+            <label for="cfgAcpModel">ACP Model Slug</label>
+            <input id="cfgAcpModel" type="text" placeholder="gemini-helium" />
+          </div>
+          <div class="field">
+            <label for="cfgAcpThought">Thinking / Thought Level</label>
+            <select id="cfgAcpThought">
+              <option value="">Agent Default</option>
+              <option value="low">Low (Fastest PC Control)</option>
+              <option value="medium">Medium (Balanced)</option>
+              <option value="high">High (Complex Planning)</option>
+              <option value="xhigh">Extra (Max Reasoning)</option>
+            </select>
+          </div>
+          <div class="field">
+            <label for="cfgAcpDataDir">Antigravity Data Dir (optional)</label>
+            <input id="cfgAcpDataDir" type="text" placeholder="~/.config/event-horizon/antigravity-acp" />
+          </div>
+          <div class="field">
+            <label for="cfgAcpCmd">Custom ACP Binary (optional; blank = auto-detect)</label>
+            <input id="cfgAcpCmd" type="text" placeholder="agy" />
+          </div>
+          <div class="field" style="justify-content:center;">
+            <label style="display:flex;align-items:center;gap:8px;cursor:pointer;margin-top:14px;">
+              <input id="cfgAcpShots" type="checkbox" checked />
+              <span>Allow sending redacted desktop screenshots to ACP agent</span>
+            </label>
+          </div>
         </div>
       </div>
 
@@ -636,9 +746,40 @@
     showToast("Emergency Stop triggered — all inputs released.", true);
   });
 
+  document.getElementById("presetNanbeigeBtn").addEventListener("click", () => {
+    document.getElementById("cfgPrimaryBrain").value = "local";
+    document.getElementById("cfgT2Engine").value = "managed_command";
+    document.getElementById("cfgT2Url").value = "http://127.0.0.1:8000/v1";
+    document.getElementById("cfgT2Model").value = "Nanbeige4.3-3B-FP8";
+    document.getElementById("cfgT2Bin").value = "serve-nanbeige";
+    document.getElementById("cfgT2Vision").checked = false;
+    showToast("Loaded Nanbeige4.3-3B-FP8 preset — click Save & Apply Settings.");
+  });
+
+  document.getElementById("presetBonsaiBtn").addEventListener("click", () => {
+    document.getElementById("cfgPrimaryBrain").value = "local";
+    document.getElementById("cfgT2Engine").value = "llama_server";
+    document.getElementById("cfgT2Url").value = "";
+    document.getElementById("cfgT2Model").value = "";
+    document.getElementById("cfgT2Bin").value = "";
+    document.getElementById("cfgT2Vision").checked = true;
+    showToast("Loaded Ternary Bonsai 2.5 GGUF preset — click Save & Apply Settings.");
+  });
+
+  document.getElementById("presetAgyHeliumBtn").addEventListener("click", () => {
+    document.getElementById("cfgPrimaryBrain").value = "acp";
+    document.getElementById("cfgAcpEnabled").checked = true;
+    document.getElementById("cfgAcpPreset").value = "antigravity";
+    document.getElementById("cfgAcpModel").value = "gemini-helium";
+    document.getElementById("cfgAcpThought").value = "low";
+    document.getElementById("cfgAcpShots").checked = true;
+    showToast("Loaded Antigravity ACP + Gemini Helium (fast) preset — click Save & Apply Settings.");
+  });
+
   document.getElementById("saveCfgBtn").addEventListener("click", () => {
     if (!lastConfig) return;
     const cfg = JSON.parse(JSON.stringify(lastConfig));
+    cfg.primary_brain = document.getElementById("cfgPrimaryBrain").value || "local";
     const micVal = document.getElementById("cfgMic").value;
     cfg.voice.input_device = micVal ? micVal : null;
     cfg.voice.vad_min_rms = parseFloat(cfgRms.value);
@@ -647,6 +788,25 @@
     cfg.safety.dry_run = document.getElementById("cfgDryRun").checked;
     cfg.tier2.vision_mode = document.getElementById("cfgVisionMode").value;
     cfg.tier2.auto_escalate_voice = document.getElementById("cfgAutoEsc").checked;
+    cfg.tier2.engine = document.getElementById("cfgT2Engine").value || "auto";
+    const t2Url = document.getElementById("cfgT2Url").value.trim();
+    cfg.tier2.external_base_url = t2Url || null;
+    const t2Model = document.getElementById("cfgT2Model").value.trim();
+    cfg.tier2.model = t2Model || null;
+    const t2Bin = document.getElementById("cfgT2Bin").value.trim();
+    cfg.tier2.server_bin = t2Bin || null;
+    cfg.tier2.supports_vision = document.getElementById("cfgT2Vision").checked;
+    cfg.acp.enabled = document.getElementById("cfgAcpEnabled").checked;
+    cfg.acp.preset = document.getElementById("cfgAcpPreset").value || "antigravity";
+    cfg.acp.name = cfg.acp.preset;
+    const acpModel = document.getElementById("cfgAcpModel").value.trim();
+    cfg.acp.model = acpModel || null;
+    const acpThought = document.getElementById("cfgAcpThought").value.trim();
+    cfg.acp.thought_level = acpThought || null;
+    const acpDataDir = document.getElementById("cfgAcpDataDir").value.trim();
+    cfg.acp.app_data_dir = acpDataDir || null;
+    cfg.acp.command = document.getElementById("cfgAcpCmd").value.trim();
+    cfg.acp.allow_screenshots = document.getElementById("cfgAcpShots").checked;
     cfg.tier3.enabled = document.getElementById("cfgT3Enabled").checked;
     cfg.tier3.base_url = document.getElementById("cfgT3Url").value.trim() || cfg.tier3.base_url;
     cfg.tier3.model = document.getElementById("cfgT3Model").value.trim() || cfg.tier3.model;
@@ -654,7 +814,7 @@
     const allowShots = document.getElementById("cfgT3Shots").checked;
     cfg.tier3.allow_screenshots = allowShots;
     cfg.privacy.allow_cloud_screenshots = allowShots;
-    post({ cmd: "save_config", config: cfg });
+    post({ cmd: "save_config", config: cfg, restart: true });
   });
 
   function populateMicSelects(selected) {
@@ -705,6 +865,26 @@
         </div>
       `;
     }).join("");
+
+    const rtEl = document.getElementById("runtimeList");
+    if (rtEl && Array.isArray(inv.detectedRuntimes)) {
+      rtEl.innerHTML = inv.detectedRuntimes.map((r) => {
+        const badge = r.available
+          ? `<span class="badge ok">Detected ✓</span>`
+          : `<span class="badge">Not Found</span>`;
+        return `
+          <div class="pack">
+            <div class="pack-info">
+              <div class="pack-head">
+                <span class="pack-name">${escapeHtml(r.label)}</span>
+              </div>
+              <div class="pack-desc">${escapeHtml(r.detail)}</div>
+            </div>
+            <div>${badge}</div>
+          </div>
+        `;
+      }).join("");
+    }
   }
 
   window.__ehInstall = function(packId) {
@@ -744,10 +924,23 @@
       cfgRms.value = cfg.voice.vad_min_rms;
       document.getElementById("lblRms").textContent = Number(cfg.voice.vad_min_rms).toFixed(3);
     }
+    document.getElementById("cfgPrimaryBrain").value = cfg.primary_brain || "local";
     document.getElementById("cfgOverlay").checked = !!(cfg.overlay && cfg.overlay.enabled);
     document.getElementById("cfgDryRun").checked = !!(cfg.safety && cfg.safety.dry_run);
     document.getElementById("cfgVisionMode").value = (cfg.tier2 && cfg.tier2.vision_mode) || "auto";
     document.getElementById("cfgAutoEsc").checked = !!(cfg.tier2 && cfg.tier2.auto_escalate_voice);
+    document.getElementById("cfgT2Engine").value = (cfg.tier2 && cfg.tier2.engine) || "auto";
+    document.getElementById("cfgT2Url").value = (cfg.tier2 && cfg.tier2.external_base_url) || "";
+    document.getElementById("cfgT2Model").value = (cfg.tier2 && cfg.tier2.model) || "";
+    document.getElementById("cfgT2Bin").value = (cfg.tier2 && cfg.tier2.server_bin) || "";
+    document.getElementById("cfgT2Vision").checked = !!(cfg.tier2 && cfg.tier2.supports_vision);
+    document.getElementById("cfgAcpEnabled").checked = !!(cfg.acp && cfg.acp.enabled);
+    document.getElementById("cfgAcpPreset").value = (cfg.acp && cfg.acp.preset) || "antigravity";
+    document.getElementById("cfgAcpModel").value = (cfg.acp && cfg.acp.model) || "gemini-helium";
+    document.getElementById("cfgAcpThought").value = (cfg.acp && cfg.acp.thought_level) || "";
+    document.getElementById("cfgAcpDataDir").value = (cfg.acp && cfg.acp.app_data_dir) || "";
+    document.getElementById("cfgAcpCmd").value = (cfg.acp && cfg.acp.command) || "";
+    document.getElementById("cfgAcpShots").checked = !!(cfg.acp && cfg.acp.allow_screenshots);
     document.getElementById("cfgT3Enabled").checked = !!(cfg.tier3 && cfg.tier3.enabled);
     document.getElementById("cfgT3Url").value = (cfg.tier3 && cfg.tier3.base_url) || "";
     document.getElementById("cfgT3Model").value = (cfg.tier3 && cfg.tier3.model) || "";

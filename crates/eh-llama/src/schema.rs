@@ -128,33 +128,83 @@ pub const TIER2_SYSTEM_PROMPT: &str = concat!(
     "5. Obey CONSTRAINTS and never undo RECENT USER STEERING. Use decision=\"complete\" ONLY when the goal is ALREADY done (or game over)."
 );
 
-/// Tiny 1-token warmup request sent right after `llama-server` boots to pre-fill the static
-/// `TIER2_SYSTEM_PROMPT` into slot 0's GPU KV cache and warm CUDA graphs before TTFA.
-pub fn build_warmup_request_body(reasoning_budget: i32) -> Value {
-    let enable_thinking = reasoning_budget != 0;
-    json!({
-        "messages": [
-            { "role": "system", "content": TIER2_SYSTEM_PROMPT },
-            { "role": "user", "content": "GOAL: warmup\nJSON:" }
-        ],
-        "stream": true,
-        "cache_prompt": true,
-        "id_slot": 0,
-        "temperature": 0.0,
-        "max_tokens": 1,
-        "chat_template_kwargs": {
-            "enable_thinking": enable_thinking
-        },
-        "response_format": { "type": "json_object" }
-    })
+/// Engine-specific serialization options for `/v1/chat/completions` so `eh-llama` works seamlessly
+/// across `llama-server`, SGLang (e.g. `Nanbeige4.3-3B-FP8`), vLLM, Ollama, and LM Studio.
+#[derive(Debug, Clone)]
+pub struct ChatPayloadOptions<'a> {
+    pub model: Option<&'a str>,
+    pub is_llama_cpp: bool,
+    pub use_json_mode: bool,
+    pub reasoning_budget: i32,
+    pub max_tokens: u32,
 }
 
-/// Build the OpenAI-compatible `/v1/chat/completions` JSON request body for `llama-server`.
+/// Tiny 1-token warmup request sent right after a local server boots to pre-fill the static
+/// `TIER2_SYSTEM_PROMPT` into KV cache and warm CUDA graphs before TTFA.
+pub fn build_warmup_request_body(reasoning_budget: i32) -> Value {
+    build_warmup_request_body_with_opts(None, true, reasoning_budget)
+}
+
+pub fn build_warmup_request_body_with_opts(
+    model: Option<&str>,
+    is_llama_cpp: bool,
+    reasoning_budget: i32,
+) -> Value {
+    let enable_thinking = reasoning_budget != 0;
+    let mut obj = serde_json::Map::new();
+    if let Some(m) = model {
+        if !m.trim().is_empty() {
+            obj.insert("model".into(), json!(m));
+        }
+    }
+    obj.insert(
+        "messages".into(),
+        json!([
+            { "role": "system", "content": TIER2_SYSTEM_PROMPT },
+            { "role": "user", "content": "GOAL: warmup\nJSON:" }
+        ]),
+    );
+    obj.insert("stream".into(), json!(true));
+    obj.insert("temperature".into(), json!(0.0));
+    obj.insert("max_tokens".into(), json!(1));
+    obj.insert(
+        "chat_template_kwargs".into(),
+        json!({ "enable_thinking": enable_thinking }),
+    );
+    if is_llama_cpp {
+        obj.insert("cache_prompt".into(), json!(true));
+        obj.insert("id_slot".into(), json!(0));
+        obj.insert("response_format".into(), json!({ "type": "json_object" }));
+    }
+    Value::Object(obj)
+}
+
+/// Build the OpenAI-compatible `/v1/chat/completions` JSON request body (llama-server defaults).
 pub fn build_chat_request_body(
     req: &LlmActionRequest,
     vision: Option<&PreparedVisionImage>,
     reasoning_budget: i32,
     max_tokens: u32,
+) -> Value {
+    build_chat_request_body_with_opts(
+        req,
+        vision,
+        &ChatPayloadOptions {
+            model: None,
+            is_llama_cpp: true,
+            use_json_mode: true,
+            reasoning_budget,
+            max_tokens,
+        },
+    )
+}
+
+/// Build a portable `/v1/chat/completions` request body tailored to either `llama-server`
+/// or standard OpenAI-compatible servers (SGLang / vLLM / Ollama / LM Studio).
+pub fn build_chat_request_body_with_opts(
+    req: &LlmActionRequest,
+    vision: Option<&PreparedVisionImage>,
+    opts: &ChatPayloadOptions<'_>,
 ) -> Value {
     let (static_prefix, dynamic_tail) = format_user_context_parts(req, vision);
 
@@ -179,9 +229,9 @@ pub fn build_chat_request_body(
         json!(format!("{static_prefix}{dynamic_tail}"))
     };
 
-    let enable_thinking = reasoning_budget != 0;
+    let enable_thinking = opts.reasoning_budget != 0;
     let (temp, top_p, presence_penalty) = if enable_thinking {
-        (1.0, 0.95, 0.0)
+        (0.7, 0.95, 0.0)
     } else if req.retry_temp_bump >= 2 {
         (0.75, 0.92, 0.0)
     } else if !req.failed_actions.is_empty() || req.retry_temp_bump == 1 {
@@ -190,26 +240,39 @@ pub fn build_chat_request_body(
         (0.2, 0.80, 0.0)
     };
 
-    json!({
-        "messages": [
+    let mut obj = serde_json::Map::new();
+    if let Some(m) = opts.model {
+        if !m.trim().is_empty() {
+            obj.insert("model".into(), json!(m));
+        }
+    }
+    obj.insert(
+        "messages".into(),
+        json!([
             { "role": "system", "content": TIER2_SYSTEM_PROMPT },
             { "role": "user", "content": user_content }
-        ],
-        "stream": true,
-        "stream_options": { "include_usage": true },
-        "cache_prompt": true,
-        "id_slot": 0,
-        "temperature": temp,
-        "top_p": top_p,
-        "top_k": 20,
-        "min_p": 0.0,
-        "presence_penalty": presence_penalty,
-        "max_tokens": max_tokens.max(128),
-        "chat_template_kwargs": {
-            "enable_thinking": enable_thinking
-        },
-        "response_format": { "type": "json_object" }
-    })
+        ]),
+    );
+    obj.insert("stream".into(), json!(true));
+    obj.insert("stream_options".into(), json!({ "include_usage": true }));
+    obj.insert("temperature".into(), json!(temp));
+    obj.insert("top_p".into(), json!(top_p));
+    obj.insert("presence_penalty".into(), json!(presence_penalty));
+    obj.insert("max_tokens".into(), json!(opts.max_tokens.max(128)));
+    obj.insert(
+        "chat_template_kwargs".into(),
+        json!({ "enable_thinking": enable_thinking }),
+    );
+    if opts.is_llama_cpp {
+        obj.insert("cache_prompt".into(), json!(true));
+        obj.insert("id_slot".into(), json!(0));
+        obj.insert("top_k".into(), json!(20));
+        obj.insert("min_p".into(), json!(0.0));
+    }
+    if opts.use_json_mode {
+        obj.insert("response_format".into(), json!({ "type": "json_object" }));
+    }
+    Value::Object(obj)
 }
 
 fn format_user_context_parts(
@@ -498,7 +561,7 @@ struct RawTier2Action {
     modifiers: Option<Vec<String>>,
     #[serde(default)]
     query: Option<String>,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "de_opt_button")]
     button: Option<String>,
     #[serde(default, deserialize_with = "de_opt_u8")]
     count: Option<u8>,
@@ -516,6 +579,31 @@ struct RawTier2Action {
     target: Option<String>,
     #[serde(default, deserialize_with = "de_opt_u32")]
     ms: Option<u32>,
+}
+
+fn de_opt_button<'de, D>(de: D) -> Result<Option<String>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    let opt = Option::<Value>::deserialize(de)?;
+    let Some(val) = opt else {
+        return Ok(None);
+    };
+    match val {
+        Value::Null => Ok(None),
+        Value::String(s) => Ok(Some(s)),
+        Value::Number(n) => match n.as_u64() {
+            Some(0) => Ok(Some("left".into())),
+            Some(1) => Ok(Some("middle".into())),
+            Some(2) => Ok(Some("right".into())),
+            other => Err(serde::de::Error::custom(format!(
+                "invalid mouse button code {other:?}; expected left/right/middle or 0/1/2"
+            ))),
+        },
+        other => Err(serde::de::Error::custom(format!(
+            "expected button string or 0/1/2, got {other}"
+        ))),
+    }
 }
 
 fn de_opt_u32<'de, D>(de: D) -> Result<Option<u32>, D::Error>
@@ -888,8 +976,10 @@ fn split_chord_keys(raw_keys: Vec<String>) -> Result<Vec<String>, LlmError> {
 
 fn extract_json_object(raw: &str) -> Option<&str> {
     let mut s = raw.trim();
-    if let Some(end_think) = s.rfind("</think>") {
-        s = s[end_think + "</think>".len()..].trim();
+    for tag in ["</think>", "</thought>"] {
+        if let Some(end_think) = s.rfind(tag) {
+            s = s[end_think + tag.len()..].trim();
+        }
     }
     let start = s.find('{')?;
     let end = s.rfind('}')?;
@@ -987,6 +1077,30 @@ mod tests {
             plan_combo.actions[1],
             Action::KeyChord {
                 keys: vec!["Ctrl".into(), "Shift".into(), "T".into()]
+            }
+        );
+    }
+
+    #[test]
+    fn parses_numeric_mouse_buttons_from_small_models() {
+        let raw = r#"{"decision":"actions","confidence":0.95,"rationale":"click Settings button","actions":[{"kind":"pointer_click","x":500,"y":500,"button":0},{"kind":"pointer_click","x":120,"y":240,"button":2}]}"#;
+        let plan = parse_tier2_output(raw, None, None).unwrap();
+        assert_eq!(
+            plan.actions[0],
+            Action::PointerClick {
+                x: 500,
+                y: 500,
+                button: MouseButton::Left,
+                count: 1,
+            }
+        );
+        assert_eq!(
+            plan.actions[1],
+            Action::PointerClick {
+                x: 120,
+                y: 240,
+                button: MouseButton::Right,
+                count: 1,
             }
         );
     }
