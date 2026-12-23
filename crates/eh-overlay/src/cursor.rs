@@ -163,7 +163,7 @@ impl AgentCursorState {
             self.vel = (0.0, 0.0);
             self.heading_rad = REST_ANGLE_RAD;
             self.fade_start_at = None;
-            self.next_patrol_at = Some(now + Duration::from_millis(2400));
+            self.next_patrol_at = None;
             self.last_tick = now;
         }
     }
@@ -178,24 +178,15 @@ impl AgentCursorState {
         self.work_region = region.filter(|(_, _, w, h)| *w >= 120.0 && *h >= 90.0);
     }
 
-    /// Instant kinetic wake reaction when the user begins speaking — brightens and glides
-    /// attentively toward the active workspace focal region so the cursor feels immediately alive!
+    /// Subtle in-place wake reaction when the user begins speaking — livens the orbital hover
+    /// right where the cursor rests without darting randomly across the screen!
     pub fn wake_speaking(&mut self) {
         let now = Instant::now();
-        self.speaking_until = Some(now + Duration::from_millis(2800));
+        self.speaking_until = Some(now + Duration::from_millis(2400));
         self.fade_start_at = None;
         self.active = true;
         if self.mood == AgentCursorMood::Hidden {
             self.mood = AgentCursorMood::Listening;
-        }
-        // Only launch an attentive lean-in glide if we're currently relaxed/idle (don't interrupt Acting)
-        if self.mood == AgentCursorMood::Listening && self.flight.is_none() {
-            let target = self.pick_attentive_point();
-            let dist = hypot(target.0 - self.pos.0, target.1 - self.pos.1);
-            if dist > 42.0 {
-                self.launch_flight_paced(target, false, now, false, 1.35);
-            }
-            self.next_patrol_at = Some(now + Duration::from_millis(2200));
         }
         self.last_tick = now;
     }
@@ -211,14 +202,14 @@ impl AgentCursorState {
         self.label = label;
         if self.flight.is_some() && self.mood == AgentCursorMood::Acting {
             self.after_flight = Some((AgentCursorMood::Thinking, self.label.clone()));
-            self.next_patrol_at = Some(now + Duration::from_millis(520));
+            self.next_patrol_at = Some(now + Duration::from_millis(750));
             self.last_tick = now;
             return;
         }
         self.mood = AgentCursorMood::Thinking;
         let target = self.pick_scan_waypoint();
-        self.launch_flight_paced(target, false, now, false, 1.55);
-        self.next_patrol_at = Some(now + Duration::from_millis(920));
+        self.launch_flight_paced(target, false, now, false, 1.95);
+        self.next_patrol_at = Some(now + Duration::from_millis(1280));
         self.last_tick = now;
     }
 
@@ -263,7 +254,6 @@ impl AgentCursorState {
     /// Relax back to calm ambient hover when persistent, or hide completely when non-persistent.
     pub fn relax_or_hide(&mut self) {
         if self.persistent {
-            let now = Instant::now();
             self.flight = None;
             self.after_flight = None;
             self.demo_queue.clear();
@@ -273,7 +263,7 @@ impl AgentCursorState {
             self.active = true;
             self.mood = AgentCursorMood::Listening;
             self.anchor = self.pos;
-            self.next_patrol_at = Some(now + Duration::from_millis(2600));
+            self.next_patrol_at = None;
         } else {
             self.hide();
         }
@@ -334,23 +324,6 @@ impl AgentCursorState {
             cand = self.clamp_to_monitor(bx + bw * chosen.0, by + bh * chosen.1);
         }
         cand
-    }
-
-    fn pick_idle_perch(&mut self) -> (f32, f32) {
-        let (mx, my, mw, mh) = self.monitor_bounds.unwrap_or((0.0, 0.0, 1920.0, 1080.0));
-        // Calm, non-obstructive living companion perches around the lower/side workspace margins
-        const PERCHES: &[(f32, f32)] = &[
-            (0.76, 0.72),
-            (0.84, 0.44),
-            (0.68, 0.78),
-            (0.24, 0.74),
-            (0.80, 0.28),
-            (0.32, 0.78),
-        ];
-        let idx = (self.patrol_step as usize) % PERCHES.len();
-        self.patrol_step = self.patrol_step.wrapping_add(1);
-        let (fx, fy) = PERCHES[idx];
-        self.clamp_to_monitor(mx + mw * fx, my + mh * fy)
     }
 
     /// Start floating gently around `anchor` (e.g., while AI is thinking or listening).
@@ -635,28 +608,17 @@ impl AgentCursorState {
             }
         }
 
-        // Autonomous Skydive/Freefall kinetic patrol:
-        // - While `Thinking`: smooth exploratory curved swoops across the active workspace every ~850 ms
-        // - While `Listening` (persistent): gentle unhurried companion drifts every ~4.2 s so it feels alive
-        if self.flight.is_none() && self.demo_queue.is_empty() {
-            match self.mood {
-                AgentCursorMood::Thinking => {
-                    let due = self.next_patrol_at.map(|t| now >= t).unwrap_or(true);
-                    if due {
-                        let next_pt = self.pick_scan_waypoint();
-                        self.launch_flight_paced(next_pt, false, now, false, 1.65);
-                        self.next_patrol_at = Some(now + Duration::from_millis(980));
-                    }
-                }
-                AgentCursorMood::Listening if self.persistent => {
-                    let due = self.next_patrol_at.map(|t| now >= t).unwrap_or(false);
-                    if due {
-                        let next_pt = self.pick_idle_perch();
-                        self.launch_flight_paced(next_pt, false, now, false, 2.55);
-                        self.next_patrol_at = Some(now + Duration::from_millis(4400));
-                    }
-                }
-                _ => {}
+        // Purposeful Skydive/Freefall kinetic scanning ONLY while actively `Thinking`:
+        // Never jump randomly across the screen when idle/listening!
+        if self.flight.is_none()
+            && self.demo_queue.is_empty()
+            && self.mood == AgentCursorMood::Thinking
+        {
+            let due = self.next_patrol_at.map(|t| now >= t).unwrap_or(true);
+            if due {
+                let next_pt = self.pick_scan_waypoint();
+                self.launch_flight_paced(next_pt, false, now, false, 2.0);
+                self.next_patrol_at = Some(now + Duration::from_millis(1300));
             }
         }
 
@@ -664,12 +626,12 @@ impl AgentCursorState {
         let opacity = if let Some(fade_start) = self.fade_start_at {
             if now >= fade_start {
                 if self.persistent {
-                    // Stay continuously on screen: relax seamlessly into calm ambient drift!
+                    // Stay continuously on screen: relax calmly right where we settled!
                     self.fade_start_at = None;
                     self.label = None;
                     self.mood = AgentCursorMood::Listening;
                     self.anchor = self.pos;
-                    self.next_patrol_at = Some(now + Duration::from_millis(3200));
+                    self.next_patrol_at = None;
                     0.94
                 } else {
                     let fade_ms = now.duration_since(fade_start).as_secs_f32() * 1000.0;
@@ -753,20 +715,20 @@ impl AgentCursorState {
                 .unwrap_or(false);
             let (dx, dy) = match self.mood {
                 AgentCursorMood::Thinking => (
-                    32.0 * (t_total * 1.9).sin() + 11.0 * (t_total * 3.1 + 0.8).cos(),
-                    22.0 * (t_total * 1.45 + 0.3).cos() + 8.0 * (t_total * 2.5).sin(),
+                    24.0 * (t_total * 1.8).sin() + 8.0 * (t_total * 2.9 + 0.8).cos(),
+                    16.0 * (t_total * 1.4 + 0.3).cos() + 6.0 * (t_total * 2.4).sin(),
                 ),
                 AgentCursorMood::Listening if is_speaking_awake => (
-                    26.0 * (t_total * 2.2).sin(),
-                    18.0 * (t_total * 1.7 + 0.5).cos(),
+                    14.0 * (t_total * 2.0).sin(),
+                    10.0 * (t_total * 1.6 + 0.5).cos(),
                 ),
                 AgentCursorMood::Listening => (
-                    22.0 * (t_total * 1.15).sin() + 7.0 * (t_total * 0.65).cos(),
-                    15.0 * (t_total * 0.88 + 0.5).cos() + 5.0 * (t_total * 1.4).sin(),
+                    9.5 * (t_total * 1.05).sin(),
+                    6.5 * (t_total * 0.82 + 0.5).cos(),
                 ),
                 AgentCursorMood::Acting | AgentCursorMood::Done => (
-                    4.5 * (t_total * 1.8).sin(),
-                    3.5 * (t_total * 1.4).cos(),
+                    3.5 * (t_total * 1.7).sin(),
+                    2.8 * (t_total * 1.35).cos(),
                 ),
                 AgentCursorMood::Abort | AgentCursorMood::Hidden => (0.0, 0.0),
             };
@@ -1061,5 +1023,24 @@ mod tests {
         st.flick_scroll(0, 5, Some((600, 500)), 320);
         let f2 = st.tick(base + Duration::from_millis(260)).expect("scroll flick frame");
         assert!(f2.y > before_y - 200.0);
+    }
+
+    #[test]
+    fn idle_persistent_cursor_stays_settled_without_random_jumps() {
+        let mut st = AgentCursorState::default();
+        st.set_monitor_bounds(0.0, 0.0, 1920.0, 1200.0);
+        st.enable_persistent((1200.0, 820.0));
+
+        let base = Instant::now();
+        for step in 1..=300 {
+            let f = st
+                .tick(base + Duration::from_millis(step * 50))
+                .expect("persistent idle cursor stays visible");
+            let drift = hypot(f.x - 1200.0, f.y - 820.0);
+            assert!(
+                drift < 24.0,
+                "idle cursor should stay calmly settled near anchor, drifted {drift}px at step {step}"
+            );
+        }
     }
 }
