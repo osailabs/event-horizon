@@ -1335,6 +1335,12 @@ fn dispatch_rpc(
                     }
                 }
             };
+            let status = ctrl.voice_status(false, None);
+            if !status.tinyasr_loaded {
+                let msg = status.error.unwrap_or_else(|| "TinyASR is not installed".into());
+                let _ = reply.send(RpcResponse::err(id, -32010, msg));
+                return;
+            }
             if let Some(mut old) = voice_session.take() {
                 old.stop_now();
             }
@@ -1364,6 +1370,7 @@ fn dispatch_rpc(
             if let Some(mut s) = voice_session.take() {
                 s.stop_now();
             }
+            ctrl.reset_voice_stream();
             ctrl.set_voice_hud(None, None);
             let st = ctrl.voice_status(false, None);
             RpcResponse::ok(id, serde_json::to_value(st).unwrap_or(json!({})))
@@ -1559,12 +1566,20 @@ fn dispatch_rpc(
             let old = ctrl.config();
             let restart_mic = voice_session.is_some()
                 && (old.voice.input_device != params.config.voice.input_device
+                    || old.voice.language != params.config.voice.language
+                    || old.voice.tinyasr_dir != params.config.voice.tinyasr_dir
+                    || old.voice.threads != params.config.voice.threads
                     || old.feel.vad_endpoint_ms != params.config.feel.vad_endpoint_ms
                     || old.voice.vad_min_rms != params.config.voice.vad_min_rms);
             ctrl.apply_user_config(params.config);
             if restart_mic {
                 if let Some(mut old) = voice_session.take() {
                     old.stop_now();
+                }
+                if !ctrl.voice_status(false, None).tinyasr_loaded {
+                    ctrl.set_voice_hud(Some("Install TinyASR in Voice control".into()), Some(3500));
+                    let _ = reply.send(RpcResponse::ok(id, serde_json::to_value(ctrl.config()).unwrap_or(json!({}))));
+                    return;
                 }
                 let dev_hint = ctrl.config().voice.input_device.as_deref();
                 let vad_cfg = VadConfig {
@@ -1810,6 +1825,7 @@ fn spawn_os_worker(
                 platform = %caps.platform,
                 dry_run = ctrl.config().safety.dry_run,
                 overlay_backend = %ov_status.backend,
+                tinyasr_loaded = voice_st.tinyasr_loaded,
                 whistle_loaded = voice_st.whistle_loaded,
                 needle_loaded = voice_st.needle_loaded,
                 jepa_loaded = jepa_st.loaded,

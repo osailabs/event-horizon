@@ -13,7 +13,7 @@ pub const SAMPLE_RATE: usize = 16_000;
 const FRAME_SAMPLES: usize = 320; // 20 ms at 16 kHz
 const PREROLL_FRAMES: usize = 12; // 240 ms lookback so soft initial consonants ("f", "s", "th") never clip
 const KEEP_TRAILING_SILENCE_FRAMES: usize = 10; // Keep ~200 ms trailing padding for ASR
-const STREAM_CHUNK_SAMPLES: usize = 3_840; // 240 ms incremental streaming chunk for live Whistle transcript
+const STREAM_CHUNK_SAMPLES: usize = 3_840; // 240 ms incremental streaming chunk for live TinyASR transcript
 const MAX_UTTERANCE_SAMPLES: usize = SAMPLE_RATE * 30; // 30 s hard cap
 
 #[derive(Debug, Clone)]
@@ -223,7 +223,7 @@ fn frame_rms(frame: &[f32]) -> f32 {
 }
 
 /// Remove DC offset and gently normalize low-gain microphone speech up toward a clean `-4 dBFS`
-/// target peak (capped at `8x` gain) so Whistle ASR receives consistent SNR without amplifying silence.
+/// target peak (capped at `8x` gain) so TinyASR receives consistent SNR without amplifying silence.
 fn normalize_speech_gain(pcm: &mut [f32]) {
     if pcm.is_empty() {
         return;

@@ -120,7 +120,7 @@
     $("micBtn").hidden = hasDraft && !mic;
     $("micBtn").disabled = !online;
     $("micBtn").setAttribute("aria-pressed", String(!!mic));
-    $("micBtn").title = (mic ? "Mute microphone" : s.whistleLoaded === false ? "Set up voice control" : "Turn on microphone") + " (Alt+Shift+Space)";
+    $("micBtn").title = (mic ? "Mute microphone" : s.tinyasrLoaded === false ? "Set up voice control" : "Turn on microphone") + " (Alt+Shift+Space)";
     $("stopBtn").hidden = !running;
     $("wave").hidden = !mic || editing;
     if (!$("wave").hidden) {
@@ -227,7 +227,7 @@
   input.onblur = () => { if (editing && !input.value.trim()) closeEditor(); };
   $("sendBtn").onclick = submit;
   $("micBtn").onclick = () => {
-    if (!state.listening && state.whistleLoaded === false) post("open_hub",{tab:"overview"});
+    if (!state.listening && state.tinyasrLoaded === false) post("open_hub",{tab:"overview"});
     else post("toggle_mic");
   };
   $("stopBtn").onclick = () => post("abort");

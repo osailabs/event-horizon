@@ -277,7 +277,7 @@ enum Command {
         timeout_ms: Option<u64>,
     },
 
-    /// Tier 0/1 local voice-to-intent (`Whistle` + `Needle 3` + 16 kHz mic VAD).
+    /// Tier 0/1 local voice-to-intent (`TinyASR` + `Needle 3` + 16 kHz mic VAD).
     Voice {
         #[command(subcommand)]
         action: VoiceCmd,
@@ -561,7 +561,7 @@ enum GuideCmd {
 
 #[derive(Debug, Subcommand)]
 enum VoiceCmd {
-    /// Show Whistle, Needle 3, microphone listening state, and enrolled reflexes.
+    /// Show TinyASR, Needle 3, microphone listening state, and enrolled reflexes.
     Status,
     /// List available local audio input microphones (does not require `ehd`).
     Devices,
@@ -582,7 +582,7 @@ enum VoiceCmd {
         #[arg(long, default_value_t = false)]
         live: bool,
     },
-    /// Start live 16 kHz microphone listening + VAD + Whistle/Needle voice driving.
+    /// Start live 16 kHz microphone listening + VAD + TinyASR/Needle voice driving.
     Start {
         /// Optional microphone name substring (defaults to OS default input device).
         #[arg(long)]
@@ -1771,8 +1771,8 @@ async fn main() {
             VoiceCmd::Status | VoiceCmd::Start { .. } | VoiceCmd::Stop => {
                 if let Ok(st) = serde_json::from_value::<VoiceStatusResponse>(result.clone()) {
                     println!(
-                        "Voice Engine (Cactus) | available={} whistle={} needle={} listening={}",
-                        st.cactus_available, st.whistle_loaded, st.needle_loaded, st.listening
+                        "Voice | TinyASR={} Needle={} Whistle embeddings={} listening={}",
+                        st.tinyasr_loaded, st.needle_loaded, st.whistle_loaded, st.listening
                     );
                     if let Some(dev) = st.mic_device {
                         println!("  Mic Device:        {dev}");

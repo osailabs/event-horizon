@@ -7,6 +7,9 @@ license.workspace = true
 [dependencies]
 eh-cactus.workspace = true
 eh-core.workspace = true
+flate2 = "1"
+self_cell = "1"
+tinyasr = { path = "../../external/tinyasr" }
 serde.workspace = true
 toml.workspace = true
 tracing.workspace = true

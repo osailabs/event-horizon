@@ -14,13 +14,13 @@ Build order prioritizes **getting a real, fast, tactile loop under your fingers 
 - [x] Dry-run default + `eh-cli inspect-dom`, `eh-cli action ...`, `eh-cli stats`, and lightweight `#N` capture-excluded HUD overlay (`WDA_EXCLUDEFROMCAPTURE`).
 - **Exit gate:** Click/focus/type/scroll by `#N` from CLI reliably across Explorer, browser, terminal, and VS Code; double-`Esc` kills stuck input in `< 15 ms` p95; idle CPU `< 1%`, RAM `< 60 MB`.
 
-## Phase 1 — Tier 0 & Tier 1 Voice-to-Intent (Whistle + Needle)
+## Phase 1 — Tier 0 & Tier 1 Voice-to-Intent (TinyASR + Needle)
 
 *Goal:* Feel real local CPU-only voice driving before ever spinning up a GPU model.
 
 - [x] Verify upstream `cactus-compute/cactus` C ABI (`libcactus.dll` 4.2.2) and implement dynamic `eh-cactus` FFI bindings.
 - [x] `eh-audio` 16 kHz capture + lock-free SPSC ring buffer + adaptive VAD with pre-roll and barge-in.
-- [x] Whistle streaming transcription + **dynamic keyword biasing** from active `#N` UI labels.
+- [x] TinyASR streaming transcription + **dynamic keyword biasing** from active `#N` UI labels.
 - [x] Whistle 80 ms speech-embedding matcher (`ReflexLibrary`, banded cosine DTW) for Tier 0 reflex commands ("back", "down", "enter", "stop", "click").
 - [x] Needle 3 / SAN router mapping `(utterance, compact DOM)` → canonical `Action` or clean `escalate`.
 - [ ] Live tuning pass on `vad_endpoint_ms`, `t0_embed_threshold`, `t1_confidence_threshold`, earcon/HUD feedback.
@@ -63,14 +63,14 @@ Build order prioritizes **getting a real, fast, tactile loop under your fingers 
 - [ ] Build repeatable benchmark suite on held-out unseen apps/themes: command WER, Tier 0/1 exact-action accuracy, escalation precision/recall, end-to-end task completion, p50/p95 latency, plus head-to-head comparison against **OmniParser v2**, **ShowUI-2B**, and **UI-TARS** (see [08-screen-jepa.md](08-screen-jepa.md)).
 - [x] Develop **SIAN / EH-JEPA** v0.1 in standalone repo [osailabs/SIAN](https://github.com/osailabs/SIAN.git) (A0–A3 ablation ladder, LeJEPA + SIGReg, Matryoshka `4L`/`8L`/`12L`, `H1`/`P_dyn`+`H2`/`H3`/`H4` heads) and wire into Event Horizon as git submodule (`external/SIAN`) + `eh-jepa` crate (`sian-rt` INT8 CPU runtime, 1:1 `16x9` `DirtyTileMask` cache, live safety-blocker watchdog, `eh-cli jepa` commands).
 - [ ] Scale SIAN pretraining onto real multi-app Playwright/OSWorld desktop trajectories (`(frame_t, action_a, frame_{t+1})`) to boost real-world desktop `H1`/`H2`/`H3` accuracy beyond synthetic unseen-theme v0.1.
-- [ ] Fine-tune **Whistle** LoRA + custom `--tokens` on computer-use phrasing, shortcuts, and dev jargon.
+- [ ] Evaluate TinyASR fine-tuning for computer-use phrasing, shortcuts and developer terminology.
 - [ ] Fine-tune **Needle / SAN** LoRA on `#N` + `EH-JEPA` state-tag routing and explicit `escalate` calibration (highest ROI alongside `EH-JEPA`).
 - [ ] Evaluate zero-shot **Ternary Bonsai 2.5 27B** failure modes; only then run PrismML-compatible QAT/STE adapter training if the gain justifies complexity.
 
 ## Open Questions to Settle by Feel (Phase 0–2)
 
 1. **Open-mic VAD vs push-to-talk vs hybrid toggle** in Full Voice Drive—which feels fastest without accidental triggers?
-2. **80 ms embedding reflex commands**—do they feel crisp and predictable, or too twitchy compared to full Whistle streaming + Needle?
+2. **80 ms embedding reflex commands**—do they feel crisp and predictable, or too twitchy compared to full TinyASR streaming + Needle?
 3. **In-process `eh-llama` vs managed sidecar**—does VRAM unloading / crash isolation outweigh the tiny loopback hop in practice?
 4. **Set-of-Mark (`#N` badges drawn on screenshots)** vs clean screenshots for Ternary Bonsai 2.5 vision grounding.
 5. **Overlay style:** Always-visible subtle HUD vs appear-on-voice/hotkey `#N` badges vs pure audio earcons.

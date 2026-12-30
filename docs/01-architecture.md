@@ -22,8 +22,9 @@ flowchart TB
         IPC["Local IPC Server (WS / Named Pipe / UDS) + MCP Server"]
     end
 
-    subgraph Engines["In-Process C/C++ Engines (FFI)"]
-        Cactus["Cactus C++ Engine (whistle.cact + needle.cact)"]
+    subgraph Engines["Local inference engines"]
+        Speech["Telegram TinyASR + Silero VAD"]
+        Cactus["Cactus (Whistle embeddings + Needle 3 routing)"]
         Jepa["SIAN / EH-JEPA Runtime (FFN-Free Dirty-Tile Encoder + Probes)"]
         Llama["llama.cpp / PrismML Backend (Ternary Bonsai 2.5 27B)"]
     end
@@ -34,7 +35,8 @@ flowchart TB
         MCP["External MCP Tool Servers"]
     end
 
-    Mic --> Audio --> Cactus
+    Mic --> Audio --> Speech --> Router
+    Audio --> Cactus
     Keys --> Safety
     Keys --> State
     ExtClient <--> IPC <--> State
@@ -55,7 +57,7 @@ flowchart TB
 
 ### Design Rule: Separate Process Option for Tier 2
 
-Whistle and Needle live **in-process** with `ehd` inside a single Cactus C++ engine instance (~50 MB combined RSS, zero IPC hop). **Tier 2 (`llama.cpp` / Ternary Bonsai 2.5 27B)** runs behind the `LocalLlmBackend` trait and supports **two hosting modes**:
+The daemon runs TinyASR in Rust for streaming and final transcripts. It uses Cactus for Whistle embeddings and Needle 3 routing. **Tier 2 (`llama.cpp` / Ternary Bonsai 2.5 27B)** runs behind the `LocalLlmBackend` trait and supports **two hosting modes**:
 
 1. **In-process FFI** (default for lowest latency and single-binary deployment once GPU memory handling is stable).
 2. **Managed sidecar process** (localhost socket / pipe) — isolates GPU driver faults, lets `ehd` restart or unload the 27B model cleanly to reclaim VRAM, and lets users point at an existing PrismML `llama-server` or MLX server.
@@ -77,7 +79,8 @@ event-horizon/
 │   │   └── macos/              # AXUIElement, ScreenCaptureKit, CGEvent, global event tap
 │   ├── eh-audio/               # Low-latency 16 kHz capture (cpal/native), ring buffer, VAD
 │   ├── eh-cactus-sys/          # Raw C ABI bindgen wrapper over Cactus C++ engine (build.rs / CMake)
-│   ├── eh-cactus/              # Safe Rust wrappers: WhistleStream, WhistleEmbedder, NeedleRouter
+│   ├── eh-cactus/              # Whistle embeddings and Needle 3 routing
+│   ├── eh-router/              # TinyASR, bias phrases and command routing
 │   ├── eh-jepa/                # Thin Event Horizon adapter over osailabs/SIAN (submodule/crate) for state/blocker probes & verifier
 │   ├── eh-llama/               # LocalLlmBackend trait (in-process llama.cpp FFI + sidecar HTTP/WS)
 │   ├── eh-providers/           # Tier 3: OpenAI-compatible HTTP, MCP client/server, ACP client
@@ -87,7 +90,7 @@ event-horizon/
 │   └── eh-overlay/             # Optional minimal native HUD (#N tags, active tier, mute, kill state)
 ├── native/
 │   └── cactus-shim/            # Thin stable C ABI shim if upstream Cactus headers expose C++ only
-└── training/                   # Offline Python only: Whistle/Needle LoRA, evals, Bonsai QAT experiments
+└── training/                   # Offline Python only: TinyASR/Needle, evals, Bonsai QAT experiments
 ```
 
 ## Threading & Runtime Model
@@ -98,7 +101,7 @@ Never block the kill switch, audio capture, or UI event loop on inference.
 | :--- | :--- | :--- | :--- |
 | **Kill Switch Watchdog** | Dedicated OS thread (`std::thread`) | High / real-time-friendly | Watches low-level hook / raw input for double-`Esc`, flips atomic `ABORT_EPOCH`, immediately fires OS release-all-inputs without awaiting Tokio |
 | **Audio Callback** | OS audio thread | Real-time | Copies 16 kHz PCM into lock-free SPSC ring buffer; zero allocations, zero mutexes |
-| **Cactus Inference Worker** | Dedicated pinned worker thread(s) | Above normal | Drains PCM chunks for Whistle streaming/embeddings and executes Needle/SAN routing (never runs on async executor) |
+| **Voice inference** | Daemon OS worker and model CPU threads | Normal | Runs TinyASR, Whistle shortcut matching and Needle 3 routing outside the async executor |
 | **OS Capture & DOM Worker** | Dedicated OS thread (COM STA on Windows) | Normal | UIA/AT-SPI2/AX queries require thread-affinity guarantees; owns platform handles cleanly |
 | **Control & IPC Orchestrator** | `tokio` multi-thread (small, e.g. 2–4 threads) | Normal | State machine, IPC sockets, Tier 2/3 async I/O, timers, confirmation prompts |
 | **Overlay Renderer** | Dedicated UI thread (optional) | Normal | Lightweight GPU/2D HUD rendering `#N` labels and live transcript/tier state |
@@ -116,7 +119,7 @@ These are **starting targets** to validate and retune during Phase 0–2 feel te
 | **Tier 0 speech-embedding nudge** | End of short utterance → Whistle encoder (80 ms frames) → cosine match → inject | `< 120 ms` | `< 200 ms` |
 | **UI DOM snapshot (focused window)** | Cache hit / incremental event update / cold walk | `2 / 15 / 60 ms` | `5 / 40 / 150 ms` |
 | **EH-JEPA screen encode + verify** | Dirty-tile incremental / cold frame (CPU INT8) | `8 / 30 ms` | `15 / 50 ms` |
-| **Tier 1 voice-to-intent (Whistle + Needle)** | Speech endpoint → transcript + Needle tool call + bounds re-check → inject | `< 180 ms` | `< 350 ms` |
+| **Tier 1 voice-to-intent (TinyASR + Needle)** | Speech endpoint → transcript + Needle tool call + bounds re-check → inject | `< 180 ms` | `< 350 ms` |
 | **Tier 2 local gap-fill (Bonsai 2.5 27B + MTP, text/DOM)** | Prompt prefill + short JSON action decode | `< 900 ms` | `< 2.5 s` |
 | **Tier 2 vision fallback (Bonsai 2.5 + vision tower)** | Screenshot resize + encode + action decode | `< 1.8 s` | `< 4.5 s` |
 | **Tier 3 external escalation** | Network RTT + frontier model TTFT + action | `1.5–5 s` | Variable |
@@ -126,6 +129,7 @@ These are **starting targets** to validate and retune during Phase 0–2 feel te
 | Component | Location | Target Footprint |
 | :--- | :--- | :--- |
 | `ehd` + OS shims + frame-delta buffers | System RAM | `30–80 MB` |
+| TinyASR + Silero VAD | CPU / System RAM | ~35 MB English download, expanded at load time |
 | Whistle (`whistle.cact`) | CPU / System RAM | `~17 MB` weights + `< 40 MB` scratch/KV |
 | Needle / SAN (`needle*.cact`) | CPU / System RAM | `~15–30 MB` weights + `< 50 MB` scratch |
 | **SIAN / EH-JEPA (`H1`/`H2`/`H3`)** | CPU RAM (or optional `< 128 MB` VRAM) | `2.4–7 MB` INT8 + `< 32 MB` tile cache & scratch |
@@ -135,7 +139,7 @@ These are **starting targets** to validate and retune during Phase 0–2 feel te
 | Bonsai KV cache (capped context on 8 GB vs 12 GB) | GPU VRAM | `0.4–0.9 GB` (8 GB) / `1.0–2.5 GB` (12 GB) |
 | Bonsai vision tower (on-demand or resident on 12 GB+) | GPU VRAM or CPU RAM | `~0.4–0.9 GB` (verify exact release size) |
 
-> **8 GB VRAM rule:** Never leave the OS desktop compositor starving. On 8 GB cards, keep Whistle & Needle 100% on CPU, cap Bonsai context length aggressively, keep vision tower offloaded/lazy-loaded if needed, and expose a single `vram_budget_mb` config knob.
+> **8 GB VRAM rule:** Never leave the OS desktop compositor starving. On 8 GB cards, keep TinyASR, Whistle & Needle 100% on CPU, cap Bonsai context length aggressively, keep vision tower offloaded/lazy-loaded if needed, and expose a single `vram_budget_mb` config knob.
 
 ## Cross-Cutting Failure Modes
 

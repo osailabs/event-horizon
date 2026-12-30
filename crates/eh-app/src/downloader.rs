@@ -1,7 +1,7 @@
 //! Pure-Rust cross-platform 1-click model pack installer with streaming progress & archive extraction.
 //!
 //! Supports Windows (`x86_64`) and Linux (`x86_64` / `aarch64`):
-//! - **Voice Pack (~55 MB, CPU):** Cactus 4.2.2 (`libcactus.dll` / `libcactus.so`) + `whistle.cact` + `needle3.cact`
+//! - **Voice Pack (CPU):** Telegram TinyASR + Silero VAD, Needle 3 and Whistle reflex embeddings.
 //! - **SIAN Watchdog (~3.2 MB, CPU):** `OSAILABS/SIAN` INT8 screen-state & blocker sensor
 //! - **Local Brain (~7.5 GB, GPU):** PrismML `llama-server` + `Ternary-Bonsai-2.5-27B-PTQ1_0-mtp` + `mmproj-Q8_0`
 //! - Plus automatic detection of local models/servers (`Nanbeige4.3-3B-FP8`, `serve-nanbeige`, SGLang/vLLM/Ollama)
@@ -14,6 +14,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Instant;
 
+use eh_core::{tinyasr, EventHorizonConfig, VoiceConfig};
 use eh_tier3::acp::{find_agent_binary, find_antigravity_binary};
 use reqwest::blocking::Client;
 use serde::Serialize;
@@ -105,11 +106,31 @@ fn llama_server_filename() -> &'static str {
     }
 }
 
-pub fn inspect_inventory(work_dir: &Path) -> ModelInventory {
-    let cactus = work_dir.join("models").join("cactus");
-    let voice_ready = cactus.join(cactus_lib_filename()).is_file()
+fn voice_config(work_dir: &Path) -> VoiceConfig {
+    fs::read_to_string(work_dir.join("event-horizon.toml"))
+        .ok()
+        .and_then(|text| toml::from_str::<EventHorizonConfig>(&text).ok())
+        .unwrap_or_default()
+        .voice
+}
+
+fn voice_ready(work_dir: &Path, cfg: &VoiceConfig) -> bool {
+    let Ok((pack, _)) = tinyasr::resolve(&cfg.language) else {
+        return false;
+    };
+    let cactus = work_dir.join(&cfg.cactus_dir);
+    let speech = work_dir.join(&cfg.tinyasr_dir);
+    cactus.join(cactus_lib_filename()).is_file()
         && cactus.join("whistle.cact").is_file()
-        && cactus.join("needle3.cact").is_file();
+        && cactus.join("needle3.cact").is_file()
+        && [pack, tinyasr::VAD]
+            .iter()
+            .all(|asset| asset.read_verified(&speech.join(asset.name)).is_ok())
+}
+
+pub fn inspect_inventory(work_dir: &Path) -> ModelInventory {
+    let cfg = voice_config(work_dir);
+    let voice_ready = voice_ready(work_dir, &cfg);
 
     let sian_path = work_dir
         .join("models")
@@ -146,14 +167,14 @@ pub fn inspect_inventory(work_dir: &Path) -> ModelInventory {
     let packs = vec![
         PackStatus {
             id: "voice".into(),
-            name: "Core Voice Pack (Whistle + Needle 3)".into(),
+            name: "Core Voice Pack (TinyASR + Needle 3)".into(),
             installed: voice_ready,
-            size_label: "~55 MB (CPU)".into(),
-            detail: if voice_ready {
-                "Installed — offline streaming speech & instant <150 ms command routing ready."
-                    .into()
-            } else {
-                "Required for voice control. Runs 100% on CPU (0 GB GPU VRAM).".into()
+            size_label: tinyasr::resolve(&cfg.language)
+                .map(|(pack, _)| format!("~{} MB (CPU)", 54 + (pack.size + tinyasr::VAD.size) / 1_000_000))
+                .unwrap_or_default(),
+            detail: match tinyasr::resolve(&cfg.language) {
+                Ok((_, language)) => format!("Telegram TinyASR ({language}) for speech and Needle 3 for commands"),
+                Err(err) => err,
             },
         },
         PackStatus {
@@ -321,10 +342,32 @@ fn install_voice_pack(
     progress: &Arc<Mutex<DownloadProgress>>,
     cancel: &Arc<AtomicBool>,
 ) -> Result<(), String> {
-    let dir = work_dir.join("models").join("cactus");
+    let cfg = voice_config(work_dir);
+    let (pack, _) = tinyasr::resolve(&cfg.language)?;
+    let speech = work_dir.join(&cfg.tinyasr_dir);
+    fs::create_dir_all(&speech).map_err(|e| format!("Cannot create {}: {e}", speech.display()))?;
+    for (asset, stage) in [
+        (pack, "1/5 Downloading Telegram TinyASR..."),
+        (tinyasr::VAD, "2/5 Downloading Silero voice activity detector..."),
+    ] {
+        let dest = speech.join(asset.name);
+        if asset.read_verified(&dest).is_ok() {
+            continue;
+        }
+        let temp = speech.join(format!("{}.download", asset.name));
+        let url = format!("{}/{}", tinyasr::MODEL_URL, asset.name);
+        download_file(client, &url, &temp, stage, progress, cancel)?;
+        if let Err(err) = asset.read_verified(&temp) {
+            let _ = fs::remove_file(&temp);
+            return Err(err);
+        }
+        fs::rename(&temp, &dest).map_err(|e| format!("Failed installing {}: {e}", asset.name))?;
+    }
+
+    let dir = work_dir.join(&cfg.cactus_dir);
     fs::create_dir_all(&dir).map_err(|e| format!("mkdir failed: {e}"))?;
 
-    // 1. Download Cactus 4.2.2 platform wheel & extract libcactus.{dll,so}
+    // Download Cactus 4.2.2 platform wheel & extract libcactus.{dll,so}
     let lib_name = cactus_lib_filename();
     let lib_dest = dir.join(lib_name);
     if !lib_dest.is_file() {
@@ -340,7 +383,7 @@ fn install_voice_pack(
             client,
             wheel_url,
             &tmp_whl,
-            "1/3 Downloading Cactus 4.2.2 CPU runtime...",
+            "3/5 Downloading Cactus 4.2.2 CPU runtime...",
             progress,
             cancel,
         )?;
@@ -348,27 +391,27 @@ fn install_voice_pack(
         let _ = fs::remove_file(&tmp_whl);
     }
 
-    // 2. Download Whistle ASR model (16.9 MB)
+    // Whistle supplies frame embeddings for enrolled shortcuts only.
     let whistle_dest = dir.join("whistle.cact");
     if !whistle_dest.is_file() {
         download_file(
             client,
             WHISTLE_URL,
             &whistle_dest,
-            "2/3 Downloading Whistle speech model (16.9 MB)...",
+            "4/5 Downloading Whistle shortcut embeddings (16.9 MB)...",
             progress,
             cancel,
         )?;
     }
 
-    // 3. Download Needle 3 fast command router (35.3 MB)
+    // Download Needle 3 fast command router (35.3 MB)
     let needle_dest = dir.join("needle3.cact");
     if !needle_dest.is_file() {
         download_file(
             client,
             NEEDLE3_URL,
             &needle_dest,
-            "3/3 Downloading Needle 3 voice router (35.3 MB)...",
+            "5/5 Downloading Needle 3 voice router (35.3 MB)...",
             progress,
             cancel,
         )?;
@@ -739,6 +782,35 @@ fn extract_flat_binaries_targz(tgz_path: &Path, dest_dir: &Path) -> Result<(), S
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn legacy_voice_pack_needs_tinyasr() {
+        let root = std::env::temp_dir().join(format!("eh-legacy-voice-{}", std::process::id()));
+        fs::create_dir(&root).unwrap();
+        let cfg = VoiceConfig::default();
+        let dir = root.join(&cfg.cactus_dir);
+        fs::create_dir_all(&dir).unwrap();
+        for name in [cactus_lib_filename(), "whistle.cact", "needle3.cact"] {
+            fs::write(dir.join(name), []).unwrap();
+        }
+        assert!(!voice_ready(&root, &cfg));
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    #[ignore = "downloads voice models into the workspace"]
+    fn install_and_verify_voice_pack() {
+        let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
+        install_pack(
+            &root,
+            "voice",
+            false,
+            Arc::new(Mutex::new(DownloadProgress::default())),
+            Arc::new(AtomicBool::new(false)),
+        )
+        .unwrap();
+        assert!(inspect_inventory(&root).voice_ready);
+    }
 
     #[test]
     fn inventory_reports_all_three_packs_and_local_runtimes() {

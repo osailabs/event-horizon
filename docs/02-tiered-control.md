@@ -7,7 +7,7 @@ The goal is **"speed of thought"**: the human provides directional intent quickl
 | Tier | Name | Engine | Input | Output | Escalates When |
 | :--- | :--- | :--- | :--- | :--- | :--- |
 | **Tier 0** | Reflex | Native Rust rules, hotkeys, Whistle 80 ms speech embeddings, frame diff | Raw key/hotkey, audio frame, cached UI tree | Direct primitive (`click`, `scroll`, `nudge`, `focus`, `press_hotkey`, `cancel`, `confirm`) | Utterance doesn't match high-confidence command template or target isn't unique |
-| **Tier 1** | Voice-to-Intent Router | Whistle streaming transcript + Needle / SAN (`.cact`, CPU) + `EH-JEPA` tags | Utterance + compact UI DOM (`#1..#N`) + `EH-JEPA` state tags + recent 3 actions | Typed single action (or short 2–3 step macro) + confidence score | Confidence `< T1_THRESHOLD`, target missing from DOM (opaque canvas), multi-step goal, or repeated failure |
+| **Tier 1** | Voice-to-Intent Router | TinyASR streaming transcript + Needle / SAN (`.cact`, CPU) + `EH-JEPA` tags | Utterance + compact UI DOM (`#1..#N`) + `EH-JEPA` state tags + recent 3 actions | Typed single action (or short 2–3 step macro) + confidence score | Confidence `< T1_THRESHOLD`, target missing from DOM (opaque canvas), multi-step goal, or repeated failure |
 | **Tier 1.5** | Latent Action Scorer | `EH-JEPA` (`H3`, GUI-JEPA style, decoder-free) | Screen latent `z_t` + candidate `(action, ROI)` set + instruction embedding | Single batched `argmax` candidate action + calibrated score (0 tokens decoded) | Ambiguous top-2 margin, opaque multi-step task, or free-form text generation needed |
 | **Tier 2** | Local Gap-Filler | Ternary Bonsai 2.5 27B (GPU, optional vision tower) | User goal + utterance/history + DOM (or screenshot crop if opaque) | Next action / short plan / clarifying question / escalation request | Confidence `< T2_THRESHOLD`, `N` consecutive failed steps, or task exceeds local horizon |
 | **Tier 3** | External Intelligence | OpenAI-compatible API, MCP tool server, or ACP agent | Full task brief + sanitized state / screenshot / sub-goal | Structured plan, clarifying Q&A, complex tool execution, or direct action batch | Returns control to Tiers 0–2 as soon as the sub-plan is concrete |
@@ -89,7 +89,7 @@ stateDiagram-v2
 
 **Use case:** Hands-free rapid PC driving directly from voice (optionally paired with mouse hover/eye-position/cursor anchor or keyboard modifiers).
 
-1. **Continuous or Push-to-Talk listening** via Whistle (streaming chunks + keyword biasing populated dynamically from the focused app's visible UI element labels!).
+1. **Continuous or Push-to-Talk listening** via TinyASR (streaming chunks + keyword biasing populated dynamically from the focused app's visible UI element labels!).
 2. **Cursor & focus awareness:** Deictic phrases ("click this", "scroll here", "delete that word", "tab right") resolve against current cursor coordinates, focused element, and recent selection.
 3. **Two-speed dispatch:**
    - Short directional commands ("left", "down three", "next tab", "enter", "escape", "undo") match Tier 0 speech embeddings or hot-word grammar immediately (`< 120 ms`).
@@ -99,9 +99,7 @@ stateDiagram-v2
 
 ## Dynamic Keyword Biasing Loop
 
-A signature speed/accuracy multiplier for Whistle:
-- Every time the focused window or top-level `#N` UI DOM changes significantly, `eh-control` extracts a small deduplicated vocabulary (app name, tab titles, button labels, menu items, user-defined aliases; capped e.g. 64–128 terms) and pushes it to Whistle's keyword-biasing list.
-- This sharply cuts ASR errors on jargon, repo names, contacts, and toolbar labels without waiting for fine-tuning.
+The router collects user vocabulary, installed app names and visible UI labels, skipping sensitive fields. TinyASR uses the deduplicated phrases during full-context updates to live captions and when decoding the final utterance. The fast streaming pass may revise a word as more audio arrives.
 
 ## "Feel" Tuning Knobs (To Calibrate Live)
 
@@ -115,5 +113,5 @@ All exposed in config (`event-horizon.toml`) and hot-reloadable without restart:
 - `nudge_step_px` / `scroll_step_lines` / `repeat_rate_ms`: physical feel of directional nudges.
 - `post_action_settle_ms`: wait time before verifying UI state after an injection (app-overridable).
 - `same_state_loop_limit`: consecutive identical frame+DOM hashes before halting/escalating.
-- `dynamic_bias_max_terms`: max UI labels fed into Whistle keyword biasing.
+- `dynamic_bias_max_terms`: max UI labels fed into TinyASR keyword biasing.
 - `feedback_mode`: `none` | `hud_minimal` | `earcon` | `both`.

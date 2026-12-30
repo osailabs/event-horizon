@@ -310,9 +310,7 @@ impl Controller {
     /// Feed a live ~240 ms PCM chunk while speaking so the floating pill renders real-time words.
     pub fn handle_voice_stream_chunk(&mut self, pcm_16k: &[f32]) {
         if let Some((confirmed, pending)) = self.router.stream_transcribe_chunk(pcm_16k) {
-            if !confirmed.is_empty() {
-                self.live_transcript = confirmed;
-            }
+            self.live_transcript = confirmed;
             self.live_pending = pending;
 
             // Instant voice abort reflex when the user explicitly says "stop"/"abort"/"cancel"
@@ -417,6 +415,14 @@ impl Controller {
             cursor: Some(cfg.overlay.cursor),
         });
         let installed_apps = self.os.installed_app_names();
+        if cfg.voice.language != self.config.voice.language
+            || cfg.voice.tinyasr_dir != self.config.voice.tinyasr_dir
+            || cfg.voice.threads != self.config.voice.threads
+        {
+            self.router.load_speech(&cfg.voice);
+            self.live_transcript.clear();
+            self.live_pending.clear();
+        }
         self.router.set_vocabulary_context(
             cfg.voice.custom_vocabulary.clone(),
             installed_apps,
@@ -518,6 +524,7 @@ impl Controller {
             overlay_enabled: self.config.overlay.enabled,
             mic_device,
             abort_epoch: abort_epoch(),
+            tinyasr_loaded: self.router.tinyasr_loaded(),
             whistle_loaded: self.router.whistle_loaded(),
             needle_loaded: self.router.needle_loaded(),
             jepa_loaded: self.jepa.is_loaded(),
@@ -538,6 +545,7 @@ impl Controller {
     pub fn voice_status(&self, listening: bool, mic_device: Option<String>) -> VoiceStatusResponse {
         VoiceStatusResponse {
             cactus_available: self.router.cactus_available(),
+            tinyasr_loaded: self.router.tinyasr_loaded(),
             whistle_loaded: self.router.whistle_loaded(),
             needle_loaded: self.router.needle_loaded(),
             listening,
@@ -601,17 +609,16 @@ impl Controller {
         self.apply_route_decision(decision, params.execute, params.confirmed, params.allow_live)
     }
 
-    /// Transcribe 16 kHz spoken audio using Whistle with dynamic `#N` UI biasing
+    /// Transcribe 16 kHz spoken audio using TinyASR with dynamic `#N` UI biasing
     /// (used when steering an active Flow 2 Guided Session by voice).
     pub fn transcribe_voice_audio(&mut self, pcm_16k: &[f32]) -> Result<String, String> {
         let snap = self.last_snapshot.clone();
         let max_terms = self.config.voice.dynamic_bias_max_terms;
         self.router
             .transcribe_audio(pcm_16k, snap.as_ref(), max_terms)
-            .map_err(|e| e.to_string())
     }
 
-    /// Route a finalized 16 kHz mono spoken utterance (Whistle 80 ms embed -> Whistle ASR ->
+    /// Route a finalized 16 kHz mono spoken utterance (Whistle 80 ms embed -> TinyASR ->
     /// zero-DOM active-app profile / Tier 0 -> lazy UIA DOM walk -> Tier 1) and execute it.
     pub fn process_voice_audio(
         &mut self,
@@ -631,24 +638,21 @@ impl Controller {
         {
             // Fast Path A: Direct 80ms Whistle speech-embedding reflex (ZERO DOM walk, ZERO ASR)
             dec
-        } else if self.router.whistle_loaded() {
+        } else {
             // Fast Path B: Transcribe first, then try zero-DOM active-app profile + Tier 0 reflexes!
             // Avoids 50-150ms of UIA tree walking during games, NLE editing, painting, and chords.
-            let text = self
-                .router
-                .transcribe_audio(pcm_16k, None, max_terms)
-                .map_err(|e| e.to_string())?;
+            let text = self.router.transcribe_audio(pcm_16k, None, max_terms)?;
             if text.is_empty() {
                 RouteDecision {
                     transcript: String::new(),
                     tier: 0,
-                    engine: "whistle_empty".into(),
+                    engine: "tinyasr_empty".into(),
                     confidence: 0.0,
                     route_ms: round2(t_voice.elapsed().as_secs_f64() * 1000.0),
                     actions: vec![],
                     special: None,
                     escalated: false,
-                    rationale: "Whistle decoded empty/silence".into(),
+                    rationale: "TinyASR decoded empty/silence".into(),
                 }
             } else if let Some(mut fast_dec) =
                 self.router
@@ -665,14 +669,6 @@ impl Controller {
                 dec.route_ms = round2(t_voice.elapsed().as_secs_f64() * 1000.0);
                 dec
             }
-        } else {
-            if self.pending_confirm.is_none() {
-                let _ = self.snapshot_dom(None, None);
-            }
-            let snap = self.last_snapshot.clone();
-            self.router
-                .route_audio(pcm_16k, snap.as_ref(), &feel, max_terms)
-                .map_err(|e| e.to_string())?
         };
 
         if decision.transcript.is_empty() && decision.special.is_none() && decision.actions.is_empty() {

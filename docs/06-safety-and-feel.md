@@ -6,7 +6,7 @@ Fast computer control only feels magical if the user trusts it completely. Safet
 
 ### 1. Dry-Run Default
 - Fresh installs and new CLI sessions default to `dry_run = true` until the user explicitly switches to live mode.
-- In dry-run mode, Whistle, Needle, Bonsai, UI DOM snapshotting, staleness checks, and risk classification all run normally—and the overlay/CLI highlights the exact `#N` element or coordinates and event that *would* fire—without calling `OsBackend::inject`.
+- In dry-run mode, TinyASR, Whistle embeddings, Needle, Bonsai, UI DOM snapshotting, staleness checks, and risk classification all run normally—and the overlay/CLI highlights the exact `#N` element or coordinates and event that *would* fire—without calling `OsBackend::inject`.
 
 ### 2. Global Kill Switch (Double-`Esc`)
 - Lives on its own dedicated OS thread in `eh-safety` (`std::thread`), completely decoupled from `tokio`, C++ inference, and IPC.

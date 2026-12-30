@@ -6,4 +6,6 @@ license.workspace = true
 
 [dependencies]
 serde.workspace = true
+hex = "0.4"
+sha2 = "0.11"
 toml.workspace = true

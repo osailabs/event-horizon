@@ -6,7 +6,8 @@ All local models sit behind clean Rust traits so weights, quant formats, and run
 
 | Model | Role | Footprint | Device | Runtime |
 | :--- | :--- | :--- | :--- | :--- |
-| **Whistle** (`whistle.cact`) | Streaming ASR, word timestamps, keyword biasing, **80 ms speech embeddings** | ~16.9 MB | CPU | Cactus C++ engine (`eh-cactus`) |
+| **Telegram TinyASR + Silero VAD** | Live captions, full-context transcripts and keyword biasing | ~35 MB English download | CPU | Native Rust in `eh-router` |
+| **Whistle** (`whistle.cact`) | 80 ms speech embeddings for enrolled shortcuts | ~16.9 MB | CPU | Cactus C++ engine (`eh-cactus`) |
 | **Needle / SAN** (`needle*.cact`) | Fast structured voice-to-intent & `#N` UI-DOM tool-call router | ~9–29 MB (model-dependent) | CPU | Cactus C++ engine (`eh-cactus`, shared runtime) |
 | **SIAN / EH-JEPA** ([osailabs/SIAN](https://github.com/osailabs/SIAN.git), [08-screen-jepa.md](08-screen-jepa.md)) | FFN-free Simple Image Attention Network (standalone repo / optional submodule): dirty-tile screen encoder, state/blocker classifier, action verifier & decoder-free candidate scorer | ~2.4–7 MB INT8 (CPU) / ~5–14 MB FP16 | CPU (or optional `< 128 MB` VRAM) | `sian-rt` SIMD kernels / `ggml` / ORT (`eh-jepa`) |
 | **Ternary Bonsai 2.5 27B** | Local gap-filling, multi-step planning, ambiguity resolution, vision fallback | ~5.9–7.2 GB (`~1.76 bpw`) | GPU (8–12 GB VRAM) or Apple Silicon | `llama.cpp` / PrismML backend (`eh-llama`) |
@@ -15,16 +16,12 @@ All local models sit behind clean Rust traits so weights, quant formats, and run
 > **Critical architectural clarity on SANs (Simple Attention Networks):**
 > Because SANs drop feed-forward (MLP) sublayers, they excel at **retrieval-and-assembly over structured inputs**—turning `(utterance + compact #1..#N UI tree + action schema)` into a typed tool call at thousands of tokens/sec on CPU. They are **not** designed to store world knowledge or act as raw pixel screen classifiers. Always feed them compact structured DOM/text state; route raw pixel frames through frame-delta hashing first and a vision-capable model (Bonsai vision tower or a dedicated small vision encoder) only when needed.
 
-## 1. Whistle (Voice Input)
+## 1. Voice input
 
-- **Specs:** 16.9 MB Apache 2.0 `.cact`, 16 kHz mono PCM, 7 languages (EN, DE, FR, ES, IT, NL, PL) with auto-detection, up to 30 s single pass (windowed beyond), word timestamps/probabilities, streaming chunks, keyword biasing, and direct encoder **speech embeddings** (one row per 80 ms frame).
-- **Dual fast-path usage:**
-  1. **Embedding Matcher (Tier 0):** Compare incoming 80 ms frame embeddings against a small local library of enrolled command phrases ("click", "back", "scroll down", "stop", "confirm", "next tab") via cosine similarity/DTW—fires *without* running the text decoder.
-  2. **Keyword-Biased Streaming ASR (Tier 1/2/3):** Feeds the active window's `#N` labels and user vocabulary into Whistle's keyword biasing list for crisp recognition of jargon, repo names, contacts, and app controls.
-- **Fine-tuning plan (Phase 5):**
-  - Target failures surfaced by opt-in feel/miss logs (short clipped commands, overlapping noise, computer-use idioms like "alt tab", "ctrl k", "hashtag fourteen", app/developer jargon).
-  - Use Cactus's workflow (`needle whistle finetune` with JSONL `{wav, transcript, lang}`, optional `--tokens tokens.txt` for missing symbols/terms, and `needle whistle build --lora ... --out eh-whistle.cact`).
-  - Keep base `whistle.cact` fallback and benchmark WER **plus** command-exact-match latency/accuracy against a clean eval set.
+- The installer downloads a compressed INT4 pack for the configured language and Silero VAD from [TelegramMessenger/TinyASR](https://huggingface.co/TelegramMessenger/TinyASR). Both the installer and the daemon verify the compressed files against the pinned revision in [the model catalog](../crates/eh-core/src/tinyasr.rs).
+- The daemon feeds 16 kHz mono audio to a TinyASR session. Live revisions update the command bar and can interrupt a running task. When speech ends, a separate full-context pass uses the complete gain-normalized utterance for routing and steering. Both passes use the same weights.
+- The 80 ms Whistle encoder still matches short utterances against locally enrolled shortcuts before final transcription. This preserves existing templates. Needle 3 maps recognized text to structured actions.
+- Evaluate changes against short commands, overlapping noise, proper nouns and app-specific terms. Measure exact command matches alongside word error rate, time to first text and endpoint latency.
 
 ## 2. Needle / Simple Attention Networks (Tier 1 Router)
 
@@ -36,7 +33,7 @@ All local models sit behind clean Rust traits so weights, quant formats, and run
     - Deictic nudges ("down a bit", "the other one", "cancel that"),
     - Explicit `escalate` examples (opaque canvas, multi-step goal, ambiguous pronoun, missing target).
   - Train LoRA adapters locally on attention projections (`q_proj`, `k_proj`, `v_proj`, `gate_proj`, `out_proj`) via the Cactus fine-tuning tooling and export merged `.cact`.
-  - **Highest ROI training target:** Start customizing **Needle + Whistle** *before* investing compute into Ternary Bonsai QAT—improving Tier 1 hit rate gives immediate perceived speed gains across every hardware profile, including CPU-only machines.
+  - **Highest ROI training target:** Start customizing **Needle + TinyASR** *before* investing compute into Ternary Bonsai QAT—improving Tier 1 hit rate gives immediate perceived speed gains across every hardware profile, including CPU-only machines.
 
 ## 3. Ternary Bonsai 2.5 27B (Tier 2 Local Intelligence)
 
@@ -47,7 +44,7 @@ All local models sit behind clean Rust traits so weights, quant formats, and run
   - `eh-llama` detects which backend build is linked/configured and exposes capability flags (`supports_ptq1`, `supports_mtp`, `supports_vision`).
 - **8–12 GB VRAM budget policy:**
   - **12 GB VRAM:** Comfortable for weights (~6–7.2 GB) + generous KV cache + resident vision tower + desktop compositor headroom.
-  - **8 GB VRAM:** Tight. Enforce strict context caps (e.g., 4k–8k tokens for DOM-driven tasks, trim history aggressively), keep Whistle/Needle strictly on CPU/RAM, lazy-load or CPU-offload the vision tower if compositor contention occurs, and disable concurrent heavy GPU apps warning in `eh-cli status`.
+  - **8 GB VRAM:** Tight. Enforce strict context caps (e.g., 4k–8k tokens for DOM-driven tasks, trim history aggressively), keep TinyASR and Cactus strictly on CPU/RAM, lazy-load or CPU-offload the vision tower if compositor contention occurs, and disable concurrent heavy GPU apps warning in `eh-cli status`.
   - **Auto-detect at startup:** Query free VRAM, choose safe defaults for `n_ctx` and `vision_residency`, and let users override via `event-horizon.toml`.
 - **Adapter / fine-tuning caveat (critical!):**
   - Ternary Bonsai weights live in discrete `{-1, 0, +1}` levels **in a Hadamard-rotated basis**. Dropping a standard FP16 LoRA onto the post-quantized model without accounting for the rotation/ternary constraints can degrade accuracy or break quantized kernels.
@@ -58,28 +55,9 @@ All local models sit behind clean Rust traits so weights, quant formats, and run
 
 ## C/C++ FFI Boundaries
 
-### `eh-cactus-sys` + `eh-cactus` (Single Shared Engine)
-Verify upstream `cactus-compute/cactus` public C headers at Phase 1 kickoff. If the runtime exposes C++ classes only, add a tiny `native/cactus-shim/` exporting a **flat `extern "C"` ABI**:
+### Cactus and TinyASR
 
-```c
-// Conceptual minimal C ABI (exact signatures verified against upstream Cactus SDK in Phase 1)
-typedef struct eh_cactus_ctx eh_cactus_ctx;
-
-eh_cactus_ctx* eh_cactus_create(const char* whistle_path, const char* needle_path, int n_threads);
-void eh_cactus_destroy(eh_cactus_ctx* ctx);
-
-int eh_whistle_set_bias(eh_cactus_ctx* ctx, const char* const* terms, size_t count);
-int eh_whistle_push_pcm(eh_cactus_ctx* ctx, const float* pcm_16k, size_t n_samples, char* out_json, size_t out_cap);
-int eh_whistle_embed(eh_cactus_ctx* ctx, const float* pcm_16k, size_t n_samples, float* out_vec, size_t out_dim);
-
-int eh_needle_route(eh_cactus_ctx* ctx, const char* prompt_json, char* out_json, size_t out_cap);
-```
-
-Rules for the shim:
-- No C++ exceptions escape `extern "C"` (return integer error codes + `eh_cactus_last_error`).
-- Caller allocates output buffers (or explicit `eh_cactus_free_str`), zero silent leaks.
-- Pin model contexts to dedicated worker threads; document thread-safety (`!Sync` by default in Rust unless guaranteed upstream).
-- Build reproducibly via `build.rs` + `cmake` with platform SIMD detection (AVX2/AVX-512 on x86_64, NEON on arm64).
+The Rust wrapper in [eh-cactus](../crates/eh-cactus/src/ffi.rs) dynamically loads Cactus for embedding extraction and structured command routing. The daemon serializes calls to its process-wide model state. TinyASR uses the upstream Rust API directly and loads independently of the Cactus library.
 
 ### `eh-llama` (In-Process FFI + Sidecar Mode)
 ```rust

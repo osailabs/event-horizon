@@ -952,7 +952,9 @@ dependencies = [
 name = "eh-core"
 version = "0.1.0"
 dependencies = [
+ "hex",
  "serde",
+ "sha2",
  "toml 0.8.23",
 ]
 
@@ -1031,7 +1033,10 @@ version = "0.1.0"
 dependencies = [
  "eh-cactus",
  "eh-core",
+ "flate2",
+ "self_cell",
  "serde",
+ "tinyasr",
  "toml 0.8.23",
  "tracing",
 ]
@@ -3142,6 +3147,12 @@ dependencies = [
 ]
 
 [[package]]
+name = "self_cell"
+version = "1.3.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "2ab42ca02749e120097e328d91d415325bdf43b1c72c4c8badf37375fe40a813"
+
+[[package]]
 name = "semver"
 version = "1.0.28"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -3625,6 +3636,10 @@ dependencies = [
  "num-conv",
  "time-core",
 ]
+
+[[package]]
+name = "tinyasr"
+version = "0.1.0"
 
 [[package]]
 name = "tinystr"

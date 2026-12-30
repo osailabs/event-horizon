@@ -2,7 +2,7 @@
 
 //! Event Horizon Desktop App (`event-horizon.exe`):
 //! - Floating Skydive-style Command Pill (bottom-center, frosted glass, live 7-bar audio waveform,
-//!   word-by-word streaming Whistle speech transcript, inline text input & live steering,
+//!   word-by-word streaming TinyASR speech transcript, inline text input & live steering,
 //!   capture-excluded via `WDA_EXCLUDEFROMCAPTURE` so vision never sees its own bar).
 //! - First-Run 1-Click Setup Wizard & Settings Hub (GPU/mic auto-detect, 1-click streaming model
 //!   downloads for Voice Pack / SIAN / Ternary Bonsai 2.5 27B, live mic tester, cloud API fallback).
@@ -779,7 +779,7 @@ fn main() {
                                     let _ = px.send_event(UserEvent::InventoryUpdated(s));
                                 }
                                 if res.is_ok() {
-                                    // Restart managed daemon so newly installed Whistle / Needle / SIAN / Bonsai load immediately!
+                                    // Restart managed daemon so newly installed TinyASR / Needle / SIAN / Bonsai load immediately!
                                     let _ = d.restart();
                                 }
                             });

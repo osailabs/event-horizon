@@ -1,5 +1,7 @@
 //! Pure, OS-independent core domain types for Event Horizon.
 
+pub mod tinyasr;
+
 use std::collections::BTreeMap;
 
 use serde::{Deserialize, Serialize};
@@ -386,7 +388,7 @@ pub enum SteerKind {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum EscalationPolicy {
-    /// Only local Tiers 0–2 (Whistle, Needle, Ternary Bonsai).
+    /// Only local Tiers 0–2 (TinyASR, Needle, Ternary Bonsai).
     #[default]
     LocalOnly,
     /// Allow escalating hard/unrecoverable steps to the configured Tier 3 OpenAI-compatible API.
@@ -660,19 +662,21 @@ impl Default for OverlayConfig {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(default)]
 pub struct VoiceConfig {
+    /// Directory for Telegram TinyASR model packs and Silero VAD.
+    pub tinyasr_dir: String,
     /// Directory containing `libcactus.dll`, `whistle.cact`, and `needle3.cact`.
     pub cactus_dir: String,
-    /// CPU threads allocated to Cactus (kept modest so desktop stays responsive).
+    /// CPU threads allocated to local voice models (kept modest so desktop stays responsive).
     pub threads: i32,
-    /// ISO-639-1 language code for Whistle ("en", "de", "fr", "es", "it", "nl", "pl") or empty for auto.
+    /// TinyASR language code. Empty uses the default English model.
     pub language: String,
-    /// Max deduplicated UI element labels + proper nouns pushed into Whistle dynamic keyword biasing.
+    /// Max deduplicated UI element labels + proper nouns pushed into TinyASR dynamic keyword biasing.
     pub dynamic_bias_max_terms: usize,
     /// Minimum RMS speech energy threshold for VAD onset (0.005..0.05 typical).
     pub vad_min_rms: f32,
     /// Optional explicit input microphone name substring (None = OS default input device).
     pub input_device: Option<String>,
-    /// User-defined proper nouns, app names, or project terms always prioritized in Whistle ASR biasing.
+    /// User-defined proper nouns, app names, or project terms always prioritized in TinyASR biasing.
     #[serde(default)]
     pub custom_vocabulary: Vec<String>,
 }
@@ -680,6 +684,7 @@ pub struct VoiceConfig {
 impl Default for VoiceConfig {
     fn default() -> Self {
         Self {
+            tinyasr_dir: "models/tinyasr".into(),
             cactus_dir: "models/cactus".into(),
             threads: 4,
             language: "en".into(),

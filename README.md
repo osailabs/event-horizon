@@ -7,7 +7,7 @@ Drive your machine directly with voice or keyboard nudges, let a tiny local rout
 > **Status:** Cross-platform **Linux** & **Windows** 16-crate Rust workspace (including `external/SIAN` submodule).
 > - **Native OS backends:** Windows UIA + Win32 & Linux AT-SPI2 `#1..#N` DOM, Wayland `xdg-desktop-portal` (`RemoteDesktop` + silent PipeWire `ScreenCast` with persistent `restore_token`), `grim`, X11 (`XTest` + `XGetImage` + EWMH), and XDG `.desktop` / Win32 native app launching.
 > - **Desktop UI & Safety:** Floating Skydive-style Command Pill (`event-horizon`), Setup & Settings Hub with 1-click model downloads, native GTK3/Cairo & Win32 click-through Agent Cursor overlay, and global double-`Esc` kill switch.
-> - **Tiered Intelligence:** Offline CPU voice-to-intent (`Whistle` + `Needle 3` via Cactus 4 + dual-threshold hysteresis VAD), Tier 1.5 CPU-only screen perception (`osailabs/SIAN`), multi-model Tier 2 local LLM backend, Flow 2 live steering preemption, Flow 1 `PreflightQA` → `TaskSpec` autonomous runs, bidirectional MCP (`ehd --mcp-stdio`), and frontier ACP (`agy acp` / Gemini Helium, Claude Code, Codex).
+> - **Tiered Intelligence:** Offline CPU voice-to-intent (`TinyASR` + `Needle 3` via Cactus 4 + dual-threshold hysteresis VAD), Tier 1.5 CPU-only screen perception (`osailabs/SIAN`), multi-model Tier 2 local LLM backend, Flow 2 live steering preemption, Flow 1 `PreflightQA` → `TaskSpec` autonomous runs, bidirectional MCP (`ehd --mcp-stdio`), and frontier ACP (`agy acp` / Gemini Helium, Claude Code, Codex).
 
 ---
 
@@ -55,6 +55,14 @@ Run `.\setup.ps1` once (or launch `event-horizon.exe` directly after building) t
 ```
 
 Open the gear on the command bar or **Control Center** in the tray. **Overview** manages installed models, **Voice & safety** controls the microphone and preview mode, and **Models** selects your provider.
+
+### Offline voice recognition
+
+Select **Overview → Voice control → Install** to download [Telegram TinyASR](https://huggingface.co/TelegramMessenger/TinyASR) and Silero VAD. Upgrading an existing voice pack downloads about 35 MB for English and reuses Needle 3 and Whistle. Recognition runs locally on the CPU.
+
+The installer selects one pack based on `[voice].language` in `event-horizon.toml`. The default is English (`"en"`). To switch languages, set the code, restart Event Horizon and install the matching pack in Overview. This changes transcription only. The built-in command grammar is still English.
+
+Run `eh-cli voice status` to check that TinyASR loaded. Needle 3 routes commands and Whistle supplies embeddings for enrolled voice shortcuts.
 
 ### Agent cursor
 
@@ -156,7 +164,7 @@ cargo build --release
 1. **Speed before smarts on the hot path.** Common navigation and command actions never wait on a multi-second VLM round-trip. Capture, diffing, ASR, and routing run on CPU in a single native process.
 2. **UI DOM first, pixels second.** Prefer native accessibility trees (Windows UIA, Linux AT-SPI2) with `#N` element handles and pre-execution staleness checks. Fall back to vision only when the tree is opaque or insufficient.
 3. **Tiered control, one state machine.** Every action—whether from a hotkey, voice command, steering nudge, local model, or ACP/MCP planner—flows through the same action executor, safety gate, and kill switch.
-4. **Local-first, pluggable intelligence.** Core loop runs completely offline (`Whistle` + `Needle 3` + `SIAN` + any local Tier 2 model). Cloud APIs, MCP servers, and ACP agents are first-class opt-in extensions.
+4. **Local-first, pluggable intelligence.** Core loop runs completely offline (`TinyASR` + `Needle 3` + `SIAN` + any local Tier 2 model). Cloud APIs, MCP servers, and ACP agents are first-class opt-in extensions.
 5. **Reversible and interruptible by default.** Opt-in dry-run mode, confirmation gates for irreversible actions, automatic release of held keys/buttons, and a global double-`Esc` kill switch.
 
 ## Hardware Targets
@@ -175,7 +183,7 @@ cargo build --release
 | [01-architecture.md](docs/01-architecture.md) | System topology, Rust/C/C++ crate layout, threading model, latency & memory budgets |
 | [02-tiered-control.md](docs/02-tiered-control.md) | Tiers 0–3, state machine, the 3 control flows, live steering, "feel" tuning knobs |
 | [03-os-layer.md](docs/03-os-layer.md) | Cross-OS `OsBackend` contract, UI DOM `#N` indexing, staleness checks, capture & input shims |
-| [04-models-and-training.md](docs/04-models-and-training.md) | Whistle, SAN/Needle, Tier 2 local models, C/C++ FFI boundaries, fine-tuning strategy |
+| [04-models-and-training.md](docs/04-models-and-training.md) | TinyASR, SAN/Needle, Tier 2 local models, C/C++ FFI boundaries, fine-tuning strategy |
 | [05-protocols-and-ipc.md](docs/05-protocols-and-ipc.md) | Local daemon IPC, canonical action grammar, MCP server/client, ACP lifecycle, OpenAI-compatible API |
 | [06-safety-and-feel.md](docs/06-safety-and-feel.md) | Dry-run, risk gates, double-`Esc` kill switch, privacy rules, feel-calibration telemetry |
 | [07-roadmap.md](docs/07-roadmap.md) | Phased build plan, acceptance criteria, open questions |
@@ -183,7 +191,8 @@ cargo build --release
 
 ## Influences & Key References
 
-- Voice ASR: [Whistle (Cactus Compute)](https://cactuscompute.com/blog/whistle) — 16.9 MB Apache 2.0 `.cact` CPU speech model
+- [Telegram TinyASR](https://huggingface.co/TelegramMessenger/TinyASR) and its [Rust runtime](https://github.com/dkaraush/tinyasr) provide live captions and final transcripts.
+- [Whistle (Cactus Compute)](https://cactuscompute.com/blog/whistle) provides 80 ms speech embeddings for enrolled shortcuts.
 - Fast routing: [Simple Attention Networks / Needle (Cactus Compute)](https://cactuscompute.com/blog/simple-attention-networks) — FFN-free attention architecture for retrieval/tool-calling
 - Fast screen perception & dynamics: **[SIAN](https://github.com/osailabs/SIAN.git)** (standalone osailabs repo; FFN-free vision attention trained with **LeJEPA + SIGReg**, plus **UI-JEPA** and **GUI-JEPA** decoder-free latent action scoring)
 - Control-loop & accessibility inspiration: [Freefall](https://github.com/walidboulanouar/freefall/tree/main) — MIT-licensed voice + screen agent (split daemon/brain, `#N` element grounding, staleness checks, dry-run, double-`Esc`)

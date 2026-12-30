@@ -37,27 +37,8 @@ type FnLastError = unsafe extern "C" fn() -> *const c_char;
 type FnInit = unsafe extern "C" fn(*const c_char, *const c_char, *const c_char) -> c_int;
 type FnComplete =
     unsafe extern "C" fn(*const c_char, *const c_float, c_int, c_int, *mut c_char, c_int) -> c_int;
-type FnSetAudio = unsafe extern "C" fn(*const c_char, *const c_char, c_int);
 type FnSetThreads = unsafe extern "C" fn(c_int);
 type FnReset = unsafe extern "C" fn();
-type FnTranscribe = unsafe extern "C" fn(
-    *const c_float,
-    c_int,
-    *const c_char,
-    *const c_char,
-    c_int,
-    *mut c_char,
-    c_int,
-) -> c_int;
-type FnStreamProcess = unsafe extern "C" fn(
-    *const c_float,
-    c_int,
-    *const c_char,
-    *const c_char,
-    *mut c_char,
-    c_int,
-) -> c_int;
-type FnStreamStop = unsafe extern "C" fn(*mut c_char, c_int) -> c_int;
 type FnEmbed =
     unsafe extern "C" fn(*const c_char, *const c_float, c_int, *mut c_float, c_int) -> c_int;
 
@@ -72,12 +53,8 @@ pub struct CactusLib {
     last_error: FnLastError,
     init: FnInit,
     complete: FnComplete,
-    set_audio: FnSetAudio,
     set_threads: FnSetThreads,
     reset: FnReset,
-    transcribe: FnTranscribe,
-    stream_process: FnStreamProcess,
-    stream_stop: FnStreamStop,
     embed: FnEmbed,
 }
 
@@ -107,12 +84,8 @@ impl CactusLib {
             let last_error = sym!(b"cactus_last_error\0", FnLastError);
             let init = sym!(b"cactus_init\0", FnInit);
             let complete = sym!(b"cactus_complete\0", FnComplete);
-            let set_audio = sym!(b"cactus_set_audio\0", FnSetAudio);
             let set_threads = sym!(b"cactus_set_threads\0", FnSetThreads);
             let reset = sym!(b"cactus_reset\0", FnReset);
-            let transcribe = sym!(b"cactus_transcribe\0", FnTranscribe);
-            let stream_process = sym!(b"cactus_stream_transcribe_process\0", FnStreamProcess);
-            let stream_stop = sym!(b"cactus_stream_transcribe_stop\0", FnStreamStop);
             let embed = sym!(b"cactus_embed\0", FnEmbed);
 
             Ok(Self {
@@ -122,12 +95,8 @@ impl CactusLib {
                 last_error,
                 init,
                 complete,
-                set_audio,
                 set_threads,
                 reset,
-                transcribe,
-                stream_process,
-                stream_stop,
                 embed,
             })
         }
@@ -194,18 +163,6 @@ impl CactusLib {
         unsafe { (self.reset)() };
     }
 
-    pub fn set_audio(&self, language: Option<&str>, keywords: Option<&str>, word_timestamps: bool) {
-        let c_lang = language.and_then(|s| CString::new(s).ok());
-        let c_kw = keywords.and_then(|s| CString::new(s).ok());
-        unsafe {
-            (self.set_audio)(
-                c_lang.as_ref().map(|s| s.as_ptr()).unwrap_or(std::ptr::null()),
-                c_kw.as_ref().map(|s| s.as_ptr()).unwrap_or(std::ptr::null()),
-                if word_timestamps { 1 } else { 0 },
-            );
-        }
-    }
-
     pub fn complete_text(
         &self,
         input: &str,
@@ -219,86 +176,6 @@ impl CactusLib {
                 std::ptr::null(),
                 0,
                 max_new_tokens,
-                out_buf.as_mut_ptr() as *mut c_char,
-                out_buf.len() as c_int,
-            )
-        };
-        if rc < 0 {
-            return Err(CactusFfiError::ApiError {
-                code: rc,
-                message: self.last_error_str(),
-            });
-        }
-        Ok(c_buf_to_string(out_buf))
-    }
-
-    pub fn transcribe(
-        &self,
-        pcm_16k: &[f32],
-        language: Option<&str>,
-        keywords: Option<&str>,
-        word_timestamps: bool,
-        out_buf: &mut [u8],
-    ) -> Result<String, CactusFfiError> {
-        if pcm_16k.is_empty() {
-            return Ok(r#"{"text":"","language":"","ttft_ms":0.0,"decode_tps":0.0}"#.into());
-        }
-        let c_lang = language.and_then(|s| if s.is_empty() { None } else { CString::new(s).ok() });
-        let c_kw = keywords.and_then(|s| if s.is_empty() { None } else { CString::new(s).ok() });
-        let rc = unsafe {
-            (self.transcribe)(
-                pcm_16k.as_ptr(),
-                pcm_16k.len() as c_int,
-                c_lang.as_ref().map(|s| s.as_ptr()).unwrap_or(std::ptr::null()),
-                c_kw.as_ref().map(|s| s.as_ptr()).unwrap_or(std::ptr::null()),
-                if word_timestamps { 1 } else { 0 },
-                out_buf.as_mut_ptr() as *mut c_char,
-                out_buf.len() as c_int,
-            )
-        };
-        if rc < 0 {
-            return Err(CactusFfiError::ApiError {
-                code: rc,
-                message: self.last_error_str(),
-            });
-        }
-        Ok(c_buf_to_string(out_buf))
-    }
-
-    pub fn stream_transcribe_process(
-        &self,
-        pcm_16k: &[f32],
-        language: Option<&str>,
-        keywords: Option<&str>,
-        out_buf: &mut [u8],
-    ) -> Result<String, CactusFfiError> {
-        if pcm_16k.is_empty() {
-            return Ok(r#"{"text":"","pending":""}"#.into());
-        }
-        let c_lang = language.and_then(|s| if s.is_empty() { None } else { CString::new(s).ok() });
-        let c_kw = keywords.and_then(|s| if s.is_empty() { None } else { CString::new(s).ok() });
-        let rc = unsafe {
-            (self.stream_process)(
-                pcm_16k.as_ptr(),
-                pcm_16k.len() as c_int,
-                c_lang.as_ref().map(|s| s.as_ptr()).unwrap_or(std::ptr::null()),
-                c_kw.as_ref().map(|s| s.as_ptr()).unwrap_or(std::ptr::null()),
-                out_buf.as_mut_ptr() as *mut c_char,
-                out_buf.len() as c_int,
-            )
-        };
-        if rc < 0 {
-            return Err(CactusFfiError::ApiError {
-                code: rc,
-                message: self.last_error_str(),
-            });
-        }
-        Ok(c_buf_to_string(out_buf))
-    }
-
-    pub fn stream_transcribe_stop(&self, out_buf: &mut [u8]) -> Result<String, CactusFfiError> {
-        let rc = unsafe {
-            (self.stream_stop)(
                 out_buf.as_mut_ptr() as *mut c_char,
                 out_buf.len() as c_int,
             )

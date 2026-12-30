@@ -199,7 +199,7 @@ pub trait OsBackend: Send {
         Vec::new()
     }
 
-    /// Return human-readable installed desktop app names for Whistle ASR vocabulary biasing.
+    /// Return human-readable installed desktop app names for TinyASR vocabulary biasing.
     fn installed_app_names(&self) -> Vec<String> {
         Vec::new()
     }

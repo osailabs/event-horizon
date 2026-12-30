@@ -62,12 +62,14 @@ ripples = true
 reduced_motion = false
 
 [voice]
+tinyasr_dir = "models/tinyasr"
 cactus_dir = "models/cactus"
 threads = 4
+# Set the speech language before installing Voice control. Empty defaults to English.
 language = "en"
 dynamic_bias_max_terms = 160
 vad_min_rms = 0.012
-# Optional user-defined proper nouns, app names, or project jargon always prioritized in Whistle ASR biasing
+# Optional user-defined proper nouns, app names, or project jargon always prioritized in TinyASR biasing
 # (Installed desktop apps and popular names like Firefox, VS Code, GitHub, YouTube are already included automatically)
 custom_vocabulary = []
 

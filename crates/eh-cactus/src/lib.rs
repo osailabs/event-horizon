@@ -1,4 +1,4 @@
-//! Safe high-level Cactus 4.2+ engine wrapper for Whistle (ASR + 80 ms speech embeddings)
+//! Safe high-level Cactus 4.2+ engine wrapper for Whistle (80 ms speech embeddings)
 //! and Needle 3 (grammar-constrained CPU voice-to-intent routing).
 
 pub mod ffi;
@@ -26,30 +26,6 @@ pub enum CactusError {
     Json(#[from] serde_json::Error),
     #[error("model not loaded: {0}")]
     NotLoaded(&'static str),
-}
-
-#[derive(Debug, Clone, Deserialize)]
-pub struct WhistleTranscript {
-    #[serde(default)]
-    pub text: String,
-    #[serde(default)]
-    pub language: String,
-    #[serde(default)]
-    pub ttft_ms: f64,
-    #[serde(default)]
-    pub decode_tps: f64,
-}
-
-#[derive(Debug, Clone, Deserialize)]
-pub struct WhistleStreamChunk {
-    #[serde(default)]
-    pub text: String,
-    #[serde(default)]
-    pub pending: String,
-    #[serde(default)]
-    pub language: String,
-    #[serde(default)]
-    pub pass_ms: f64,
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -152,65 +128,6 @@ impl CactusEngine {
 
     pub fn needle_loaded(&self) -> bool {
         self.needle_loaded
-    }
-
-    /// Transcribe 16 kHz mono float32 PCM using Whistle with optional dynamic `#N` UI keyword biasing.
-    pub fn transcribe(
-        &mut self,
-        pcm_16k: &[f32],
-        language: Option<&str>,
-        keywords: &[String],
-        word_timestamps: bool,
-    ) -> Result<WhistleTranscript, CactusError> {
-        if !self.whistle_loaded {
-            return Err(CactusError::NotLoaded("whistle.cact"));
-        }
-        let kw_joined = if keywords.is_empty() {
-            None
-        } else {
-            Some(keywords.join("\n"))
-        };
-        let raw = self.lib.transcribe(
-            pcm_16k,
-            language,
-            kw_joined.as_deref(),
-            word_timestamps,
-            &mut self.out_buf,
-        )?;
-        let parsed: WhistleTranscript = serde_json::from_str(&raw)?;
-        Ok(parsed)
-    }
-
-    /// Process one streaming chunk via Whistle.
-    pub fn stream_process(
-        &mut self,
-        pcm_16k: &[f32],
-        language: Option<&str>,
-        keywords: &[String],
-    ) -> Result<WhistleStreamChunk, CactusError> {
-        if !self.whistle_loaded {
-            return Err(CactusError::NotLoaded("whistle.cact"));
-        }
-        let kw_joined = if keywords.is_empty() {
-            None
-        } else {
-            Some(keywords.join("\n"))
-        };
-        let raw = self.lib.stream_transcribe_process(
-            pcm_16k,
-            language,
-            kw_joined.as_deref(),
-            &mut self.out_buf,
-        )?;
-        Ok(serde_json::from_str(&raw)?)
-    }
-
-    pub fn stream_stop(&mut self) -> Result<WhistleStreamChunk, CactusError> {
-        if !self.whistle_loaded {
-            return Err(CactusError::NotLoaded("whistle.cact"));
-        }
-        let raw = self.lib.stream_transcribe_stop(&mut self.out_buf)?;
-        Ok(serde_json::from_str(&raw)?)
     }
 
     /// Match a short 16 kHz utterance against enrolled `80 ms` Whistle speech embeddings (Tier 0).
@@ -802,14 +719,9 @@ mod tests {
             .expect("escalate");
         assert!(esc.escalated);
 
-        // Verify incremental Whistle streaming transcription + stop/reset don't fail
-        if engine.whistle_loaded() {
-            let silence = vec![0.0f32; 3840];
-            let chunk = engine
-                .stream_process(&silence, Some("en"), &[])
-                .expect("stream_process");
-            let _ = chunk.text;
-            let _ = engine.stream_stop().expect("stream_stop");
-        }
+        // Enrolled shortcuts still depend on the Whistle encoder.
+        let frames = engine.lib.embed_audio(&vec![0.0; 16_000]).unwrap();
+        assert!(!frames.is_empty());
+        assert_eq!(frames.len() % reflex::WHISTLE_EMBED_DIM, 0);
     }
 }

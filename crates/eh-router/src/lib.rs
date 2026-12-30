@@ -1,4 +1,4 @@
-//! Tier 0 Reflex & Tier 1 Voice-to-Intent Router (`Whistle` + `Needle 3` + dynamic `#N` biasing).
+//! Tier 0 Reflex & Tier 1 Voice-to-Intent Router (`TinyASR` + `Needle 3` + dynamic `#N` biasing).
 //!
 //! Routing cascade (fastest-first):
 //! 1. **Tier 0A (Speech Embeddings):** For short spoken utterances (`<= 1.4 s`), compare Whistle's
@@ -11,6 +11,7 @@
 //! 4. **Clean Escalation:** Declines ambiguous/multi-step intents with `Action::Escalate { target_tier: 2 }`.
 
 pub mod profiles;
+mod speech;
 
 use std::collections::HashSet;
 use std::path::Path;
@@ -44,7 +45,7 @@ pub struct RouteDecision {
     pub rationale: String,
 }
 
-/// Built-in high-value proper nouns, popular apps, web domains, and AI names so Whistle ASR
+/// Built-in high-value proper nouns, popular apps, web domains, and AI names so TinyASR
 /// reliably recognizes terms like "Firefox", "GitHub", "VS Code", "Spotify", and "Gemini Helium"
 /// even when those apps aren't currently focused.
 const CORE_PROPER_NOUNS: &[&str] = &[
@@ -597,13 +598,12 @@ pub fn parse_tier0_with_context(
     None
 }
 
-/// Stateful local voice-to-intent router owning the optional Cactus 4 (`Whistle` + `Needle 3`) engine
-/// and the active-app Voice Driving Profile registry.
+/// Local voice router. TinyASR transcription and Cactus routing load independently.
 pub struct VoiceRouter {
     cactus: Option<CactusEngine>,
     profiles: ProfileRegistry,
-    init_error: Option<String>,
-    language: Option<String>,
+    speech: Result<speech::Recognizer, String>,
+    cactus_error: Option<String>,
     custom_vocabulary: Vec<String>,
     installed_apps: Vec<String>,
     last_bias_terms: Vec<String>,
@@ -618,8 +618,8 @@ impl VoiceRouter {
         Self {
             cactus: None,
             profiles: ProfileRegistry::default(),
-            init_error: Some("tier0-only mode".into()),
-            language: Some("en".into()),
+            speech: Err("tier0-only mode".into()),
+            cactus_error: None,
             custom_vocabulary: Vec::new(),
             installed_apps: Vec::new(),
             last_bias_terms: extract_bias_keywords(None, 160),
@@ -630,53 +630,32 @@ impl VoiceRouter {
     }
 
     pub fn new(cfg: &VoiceConfig) -> Self {
-        let dir = Path::new(&cfg.cactus_dir);
-        let lang = if cfg.language.trim().is_empty() {
-            None
-        } else {
-            Some(cfg.language.trim().to_string())
-        };
-        let profiles = ProfileRegistry::default();
-        let custom_vocab = cfg.custom_vocabulary.clone();
-        let initial_bias =
-            extract_bias_keywords_with_extras(None, &custom_vocab, &[], cfg.dynamic_bias_max_terms);
-
-        match CactusEngine::load_from_dir(dir, cfg.threads) {
-            Ok(engine) => Self {
-                cactus: Some(engine),
-                profiles,
-                init_error: None,
-                language: lang,
-                custom_vocabulary: custom_vocab,
-                installed_apps: Vec::new(),
-                last_bias_terms: initial_bias,
-                last_transcript: None,
-                last_tier: None,
-                last_route_ms: None,
-            },
+        let mut router = Self::new_tier0_only();
+        router.load_speech(cfg);
+        match CactusEngine::load_from_dir(Path::new(&cfg.cactus_dir), cfg.threads) {
+            Ok(engine) => router.cactus = Some(engine),
             Err(e) => {
-                tracing::warn!(
-                    dir = %dir.display(),
-                    error = %e,
-                    "Cactus engine unavailable; Tier 0 text reflex routing remains active"
-                );
-                Self {
-                    cactus: None,
-                    profiles,
-                    init_error: Some(e.to_string()),
-                    language: lang,
-                    custom_vocabulary: custom_vocab,
-                    installed_apps: Vec::new(),
-                    last_bias_terms: initial_bias,
-                    last_transcript: None,
-                    last_tier: None,
-                    last_route_ms: None,
-                }
+                tracing::warn!(error = %e, "Cactus routing and voice embeddings unavailable");
+                router.cactus_error = Some(e.to_string());
             }
+        }
+        router.set_vocabulary_context(
+            cfg.custom_vocabulary.clone(),
+            Vec::new(),
+            cfg.dynamic_bias_max_terms,
+        );
+        router
+    }
+
+    pub fn load_speech(&mut self, cfg: &VoiceConfig) {
+        self.speech = speech::Recognizer::load(cfg)
+            .map_err(|e| format!("TinyASR unavailable ({e}). Install Voice control in the setup hub."));
+        if let Err(err) = &self.speech {
+            tracing::warn!(error = %err, "Speech recognition unavailable");
         }
     }
 
-    /// Update installed desktop app names & custom user vocabulary for Whistle ASR proper-noun biasing.
+    /// Update installed desktop app names and the user's TinyASR vocabulary.
     pub fn set_vocabulary_context(
         &mut self,
         custom_vocab: Vec<String>,
@@ -763,6 +742,10 @@ impl VoiceRouter {
         self.cactus.is_some()
     }
 
+    pub fn tinyasr_loaded(&self) -> bool {
+        self.speech.is_ok()
+    }
+
     pub fn whistle_loaded(&self) -> bool {
         self.cactus.as_ref().map(|c| c.whistle_loaded()).unwrap_or(false)
     }
@@ -772,7 +755,7 @@ impl VoiceRouter {
     }
 
     pub fn init_error(&self) -> Option<String> {
-        self.init_error.clone()
+        self.speech.as_ref().err().cloned().or_else(|| self.cactus_error.clone())
     }
 
     pub fn enrolled_reflexes(&self) -> Vec<String> {
@@ -786,7 +769,7 @@ impl VoiceRouter {
         self.last_bias_terms.len()
     }
 
-    /// Update dynamic Whistle keyword biasing and proactively warm Needle's DOM schema cache.
+    /// Update TinyASR context for the next utterance.
     pub fn observe_snapshot(&mut self, snap: &UiSnapshot, max_terms: usize) {
         self.last_bias_terms = extract_bias_keywords_with_extras(
             Some(snap),
@@ -815,58 +798,37 @@ impl VoiceRouter {
         pcm_16k: &[f32],
         snap: Option<&UiSnapshot>,
         max_bias_terms: usize,
-    ) -> Result<String, CactusError> {
+    ) -> Result<String, String> {
         if let Some(s) = snap {
-            self.last_bias_terms = extract_bias_keywords_with_extras(
-                Some(s),
-                &self.custom_vocabulary,
-                &self.installed_apps,
-                max_bias_terms,
-            );
+            self.observe_snapshot(s, max_bias_terms);
         }
-        let engine = self
-            .cactus
-            .as_mut()
-            .ok_or(CactusError::NotLoaded("whistle.cact"))?;
-        let transcript = engine.transcribe(
-            pcm_16k,
-            self.language.as_deref(),
-            &self.last_bias_terms,
-            false,
-        )?;
-        Ok(normalize_asr_proper_nouns(&transcript.text))
+        self.speech
+            .as_ref()
+            .map_err(Clone::clone)?
+            .transcribe(pcm_16k, &self.last_bias_terms)
     }
 
-    /// Feed an incremental ~240 ms 16 kHz PCM chunk into Whistle's streaming decoder for live
-    /// word-by-word transcript display inside the floating Command Bar.
+    /// Feed live audio for the floating command bar and barge-in detection.
     pub fn stream_transcribe_chunk(&mut self, pcm_16k: &[f32]) -> Option<(String, String)> {
-        let engine = self.cactus.as_mut()?;
-        if !engine.whistle_loaded() {
-            return None;
-        }
-        match engine.stream_process(pcm_16k, self.language.as_deref(), &self.last_bias_terms) {
-            Ok(chunk) => Some((
-                normalize_asr_proper_nouns(&chunk.text),
-                normalize_asr_proper_nouns(&chunk.pending),
-            )),
+        let speech = self.speech.as_mut().ok()?;
+        match speech.push(pcm_16k, &self.last_bias_terms) {
+            Ok(update) => update,
             Err(e) => {
-                tracing::debug!(error = %e, "Whistle stream chunk skip");
+                tracing::warn!(error = %e, "TinyASR stream failed");
+                speech.reset();
                 None
             }
         }
     }
 
-    /// Flush & reset Whistle's incremental streaming buffer at the start/end of an utterance.
     pub fn stream_transcribe_reset(&mut self) {
-        if let Some(ref mut engine) = self.cactus {
-            if engine.whistle_loaded() {
-                let _ = engine.stream_stop();
-            }
+        if let Ok(speech) = self.speech.as_mut() {
+            speech.reset();
         }
     }
 
     /// Route a raw 16 kHz mono float32 spoken utterance through:
-    /// Tier 0A (Whistle 80 ms speech embeddings) -> Whistle ASR (with `#N` + proper-noun keyword biasing)
+    /// Tier 0A (Whistle 80 ms speech embeddings) -> TinyASR (with `#N` + proper-noun keyword biasing)
     /// -> Tier 0B (deterministic reflexes) -> Tier 1 (Needle 3 SAN).
     pub fn route_audio(
         &mut self,
@@ -874,17 +836,8 @@ impl VoiceRouter {
         snap: Option<&UiSnapshot>,
         feel: &FeelConfig,
         max_bias_terms: usize,
-    ) -> Result<RouteDecision, CactusError> {
+    ) -> Result<RouteDecision, String> {
         let t_total = Instant::now();
-        if let Some(s) = snap {
-            self.last_bias_terms = extract_bias_keywords_with_extras(
-                Some(s),
-                &self.custom_vocabulary,
-                &self.installed_apps,
-                max_bias_terms,
-            );
-        }
-
         // 1. Tier 0A: Direct 80 ms speech-embedding reflex matcher for short utterances (<= 1.6 s)
         if pcm_16k.len() <= 16_000 * 16 / 10 {
             if let Some(ref engine) = self.cactus {
@@ -910,29 +863,18 @@ impl VoiceRouter {
             }
         }
 
-        // 2. Whistle ASR with dynamic #1..#N + installed-app proper-noun keyword biasing
-        let engine = self
-            .cactus
-            .as_mut()
-            .ok_or(CactusError::NotLoaded("whistle.cact"))?;
-        let transcript = engine.transcribe(
-            pcm_16k,
-            self.language.as_deref(),
-            &self.last_bias_terms,
-            false,
-        )?;
-        let text = normalize_asr_proper_nouns(&transcript.text);
+        let text = self.transcribe_audio(pcm_16k, snap, max_bias_terms)?;
         if text.is_empty() {
             let dec = RouteDecision {
                 transcript: String::new(),
                 tier: 0,
-                engine: "whistle_empty".into(),
+                engine: "tinyasr_empty".into(),
                 confidence: 0.0,
                 route_ms: round2(t_total.elapsed().as_secs_f64() * 1000.0),
                 actions: vec![],
                 special: None,
                 escalated: false,
-                rationale: "Whistle decoded empty/silence".into(),
+                rationale: "TinyASR decoded empty/silence".into(),
             };
             self.record_last(&dec);
             return Ok(dec);

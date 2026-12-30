@@ -1,5 +1,6 @@
 [workspace]
 resolver = "2"
+exclude = ["external/tinyasr"]
 members = [
     "crates/eh-core",
     "crates/eh-proto",

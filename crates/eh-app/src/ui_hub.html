@@ -1129,9 +1129,10 @@
   function renderInventory(inv) {
     if (!inv || !inv.packs) return;
     const list = document.getElementById("packList");
-    voiceInstalled = !!inv.voiceReady || !!inv.packs.find(p => p.id === "voice" && p.installed);
+    const voice = inv.packs.find(p => p.id === "voice");
+    voiceInstalled = !!inv.voiceReady || !!voice?.installed;
     const packInfo = {
-      voice: ["Voice control", "Offline speech recognition with Whistle and Needle 3", '<svg viewBox="0 0 24 24" aria-hidden="true"><path d="M3 10v4M7.5 6v12M12 3v18M16.5 8v8M21 10v4"/></svg>'],
+      voice: ["Voice control", voice?.detail || "Offline speech recognition with Telegram TinyASR", '<svg viewBox="0 0 24 24" aria-hidden="true"><path d="M3 10v4M7.5 6v12M12 3v18M16.5 8v8M21 10v4"/></svg>'],
       sian: ["Screen awareness", "Detect screen changes locally with SIAN", '<svg viewBox="0 0 24 24" aria-hidden="true"><path d="M3 8V5q0-2 2-2h3M16 3h3q2 0 2 2v3M3 16v3q0 2 2 2h3M16 21h3q2 0 2-2v-3"/><circle cx="12" cy="12" r="4"/></svg>'],
       bonsai: ["Bonsai 2.5 · 27B", "Local language and vision model", '<svg viewBox="0 0 24 24" aria-hidden="true"><path d="m12 2 9 5v10l-9 5-9-5V7Z M3 7l9 5 9-5m-9 5v10M7.5 4.5l9 5"/></svg>']
     };

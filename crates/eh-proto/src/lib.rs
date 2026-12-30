@@ -356,6 +356,8 @@ pub struct OverlayStatusResponse {
 #[serde(rename_all = "camelCase")]
 pub struct VoiceStatusResponse {
     pub cactus_available: bool,
+    #[serde(default)]
+    pub tinyasr_loaded: bool,
     pub whistle_loaded: bool,
     pub needle_loaded: bool,
     pub listening: bool,
@@ -931,6 +933,8 @@ pub struct UiStateResponse {
     pub overlay_enabled: bool,
     pub mic_device: Option<String>,
     pub abort_epoch: u64,
+    #[serde(default)]
+    pub tinyasr_loaded: bool,
     pub whistle_loaded: bool,
     pub needle_loaded: bool,
     pub jepa_loaded: bool,
