@@ -96,6 +96,10 @@ pub fn classify_risk(
                     "passcode",
                     "sign in",
                     "disable security",
+                    "删除", "刪除", "清空", "擦除", "抹掉", "格式化", "卸载", "解除安裝", "移除",
+                    "支付", "付款", "购买", "購買", "结账", "結帳", "结算", "結算", "下单", "下單",
+                    "转账", "转帐", "轉帳", "轉賬", "汇款", "匯款", "发送", "發送", "傳送", "发布", "發佈", "發布",
+                    "提交订单", "提交訂單", "密码", "密碼", "登录", "登入", "禁用安全",
                 ] {
                     if lc.contains(kw) {
                         return RiskClass::Irreversible;
@@ -112,6 +116,9 @@ pub fn classify_risk(
                     "settings",
                     "overwrite",
                     "replace",
+                    "关闭", "關閉", "丢弃", "捨棄", "重置", "重設", "安装", "安裝",
+                    "允许", "允許", "授权", "授權", "权限", "權限", "设置", "設置", "設定",
+                    "覆盖", "覆蓋", "替换", "取代",
                 ] {
                     if lc.contains(kw) {
                         return RiskClass::Sensitive;
@@ -450,6 +457,23 @@ mod tests {
             ),
             RiskClass::Irreversible
         );
+    }
+
+    #[test]
+    fn chinese_labels_follow_the_same_risk_tiers_as_english() {
+        let press = Action::Press {
+            snapshot_id: 1,
+            element_id: 1,
+        };
+        for label in ["永久删除", "刪除檔案", "确认转账", "支付订单", "发送", "格式化"] {
+            assert_eq!(
+                classify_risk(&press, Some(label), false),
+                RiskClass::Irreversible,
+                "{label}"
+            );
+        }
+        assert_eq!(classify_risk(&press, Some("设置"), false), RiskClass::Sensitive);
+        assert_eq!(classify_risk(&press, Some("搜索"), false), RiskClass::Reversible);
     }
 
     #[test]

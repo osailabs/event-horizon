@@ -868,6 +868,10 @@ impl Controller {
                 }
                 None => {
                     for act in &decision.actions {
+                        if let Action::AskUser { question, .. } = act {
+                            self.overlay.set_voice_banner(Some(question.clone()), None);
+                            break;
+                        }
                         if matches!(act, Action::Escalate { .. }) {
                             continue;
                         }
@@ -2212,6 +2216,21 @@ impl Controller {
             Some(self.router.profiles()),
             &feel,
         ) {
+            if let [Action::AskUser { question, options }] = t0_dec.actions.as_slice() {
+                self.ask_guided_question(question, options);
+                return (
+                    SessionSteerResponse {
+                        accepted: true,
+                        kind: SteerKind::DirectCorrection,
+                        intent_epoch: new_ep,
+                        cancelled_inflight,
+                        phase: self.phase,
+                        message: question.clone(),
+                        executions: vec![],
+                    },
+                    None,
+                );
+            }
             let direct_actions: Vec<Action> = match t0_dec.special {
                 Some(SpecialCommand::ClickHere { button, count }) => {
                     let pt = self
@@ -2477,6 +2496,17 @@ impl Controller {
         }
 
         (self.session_status(), executions, None)
+    }
+
+    fn ask_guided_question(&mut self, question: &str, options: &[String]) {
+        if let Some(ref mut g) = self.guided {
+            g.pending_question = Some((question.to_string(), options.to_vec()));
+            g.last_plan_summary = Some(format!("AskUser: {question}"));
+            g.push_history(format!("ASK USER: {question}"));
+        }
+        self.phase = SessionPhase::AwaitingConfirm;
+        self.overlay
+            .set_voice_banner(Some(format!("ASK: {}", short_label(question, 38))), None);
     }
 
     pub fn session_status(&mut self) -> SessionStatusResponse {
@@ -2768,16 +2798,7 @@ impl Controller {
                     return GuidedStepOutcome::Idle;
                 }
                 Action::AskUser { question, options } => {
-                    if let Some(ref mut g) = self.guided {
-                        g.pending_question = Some((question.clone(), options.clone()));
-                        g.last_plan_summary = Some(format!("AskUser: {question}"));
-                        g.push_history(format!("ASK USER: {question}"));
-                    }
-                    self.phase = SessionPhase::AwaitingConfirm;
-                    self.overlay.set_voice_banner(
-                        Some(format!("ASK: {}", short_label(question, 38))),
-                        None,
-                    );
+                    self.ask_guided_question(question, options);
                     return GuidedStepOutcome::Idle;
                 }
                 Action::Escalate {
@@ -4269,6 +4290,67 @@ mod tests {
         );
         assert!(pf.ready_to_lock);
         assert!(pf.questions.is_empty());
+    }
+
+    #[test]
+    fn destructive_chinese_label_waits_for_confirmation_without_preapproval() {
+        let mut mock = MockOsBackend::new();
+        mock.elements.truncate(1);
+        mock.elements[0].name = "永久删除".into();
+        let mut cfg = EventHorizonConfig::default();
+        cfg.safety.dry_run = false;
+        cfg.safety.require_confirmation = true;
+        let mut ctrl = Controller::new(Box::new(mock), cfg);
+
+        let response = ctrl.route_text_utterance(VoiceRouteTextParams {
+            text: "永久删除".into(),
+            refresh_dom: true,
+            execute: true,
+            confirmed: false,
+            allow_live: true,
+        });
+        assert_eq!(response.tier, 0);
+        assert_eq!(response.executions.len(), 1);
+        let result = &response.executions[0];
+        assert_eq!(result.risk, RiskClass::Irreversible);
+        assert!(result.awaiting_confirm);
+        assert!(!result.executed);
+    }
+
+    #[test]
+    fn ambiguous_label_waits_for_clarification_without_execution_or_replanning() {
+        let mut mock = MockOsBackend::new();
+        mock.elements[0].name = "Settings".into();
+        let mut other = mock.elements[0].clone();
+        other.id = 5;
+        mock.elements.push(other);
+        let mut ctrl = Controller::new(Box::new(mock), EventHorizonConfig::default());
+        let response = ctrl.route_text_utterance(VoiceRouteTextParams {
+            text: "open settings".into(),
+            refresh_dom: true,
+            execute: true,
+            confirmed: false,
+            allow_live: true,
+        });
+        assert!(matches!(response.actions.as_slice(), [Action::AskUser { .. }]));
+        assert!(response.executions.is_empty());
+
+        let (_, initial) = ctrl.start_guided_session(SessionStartParams {
+            mode: ControlMode::Guided,
+            prompt: "change theme".into(),
+            max_steps: Some(5),
+            vision_mode: Some(VisionFallbackMode::Off),
+            allow_live: false,
+        });
+        assert!(initial.is_some());
+        let (steer, next) = ctrl.steer_session(SessionSteerParams {
+            text: "open settings".into(),
+            allow_live: false,
+        });
+        assert!(steer.executions.is_empty());
+        assert!(next.is_none());
+        assert_eq!(steer.phase, SessionPhase::AwaitingConfirm);
+        assert!(ctrl.session_status().pending_question.is_some());
     }
 
     #[test]

@@ -295,7 +295,7 @@ pub fn parse_tier0_with_context(
     let norm: String = trimmed
         .chars()
         .map(|c| {
-            if c.is_ascii_alphanumeric() || c == '#' || c.is_whitespace() {
+            if c.is_alphanumeric() || c == '#' || c.is_whitespace() {
                 c.to_ascii_lowercase()
             } else {
                 ' '
@@ -324,6 +324,17 @@ pub fn parse_tier0_with_context(
             escalated: false,
             rationale: rationale.to_string(),
         })
+    };
+
+    let clarify = |question: &str| {
+        finish(
+            vec![Action::AskUser {
+                question: question.into(),
+                options: vec![],
+            }],
+            None,
+            question,
+        )
     };
 
     // 1. Universal instant safety/confirm reflexes
@@ -421,22 +432,28 @@ pub fn parse_tier0_with_context(
             if let Some(rest) = strip_leading_word(trimmed) {
                 if let Some((text_part, target_part, submit)) = split_type_into(&rest) {
                     if let Some(s) = snap {
-                        if let Some((el_id, matched_name)) =
-                            find_unique_element_match(s, &target_part, true)
-                        {
-                            return finish(
-                                vec![Action::SetValue {
-                                    snapshot_id: s.snapshot_id,
-                                    element_id: el_id,
-                                    text: text_part,
-                                    submit,
-                                }],
-                                None,
-                                &format!(
-                                    "direct set_value reflex -> #{el_id} ('{matched_name}', submit={submit})"
-                                ),
-                            );
-                        }
+                        let field = match find_unique_element_match(s, &target_part, true) {
+                            LabelMatch::Unique(field) => field,
+                            LabelMatch::Ambiguous => {
+                                return clarify("Multiple fields match. Which field should I use?");
+                            }
+                            LabelMatch::Missing => {
+                                return clarify("No matching editable field. Where should I type?");
+                            }
+                        };
+                        return finish(
+                            vec![Action::SetValue {
+                                snapshot_id: s.snapshot_id,
+                                element_id: field.id,
+                                text: text_part,
+                                submit,
+                            }],
+                            None,
+                            &format!(
+                                "direct set_value reflex -> #{} ('{}', submit={submit})",
+                                field.id, field.name
+                            ),
+                        );
                     }
                 } else if *first != "enter" && !rest.is_empty() {
                     let rest_lc = rest.to_ascii_lowercase();
@@ -558,15 +575,21 @@ pub fn parse_tier0_with_context(
             .unwrap_or(&joined)
             .trim();
 
-        if let Some((el_id, matched_name)) = find_unique_element_match(s, query, false) {
-            return finish(
-                vec![Action::Press {
-                    snapshot_id: s.snapshot_id,
-                    element_id: el_id,
-                }],
-                None,
-                &format!("UI label reflex -> #{el_id} ('{matched_name}')"),
-            );
+        match find_unique_element_match(s, query, false) {
+            LabelMatch::Unique(el) => {
+                return finish(
+                    vec![Action::Press {
+                        snapshot_id: s.snapshot_id,
+                        element_id: el.id,
+                    }],
+                    None,
+                    &format!("UI label reflex -> #{} ('{}')", el.id, el.name),
+                );
+            }
+            LabelMatch::Ambiguous => {
+                return clarify("Multiple controls match. Which numbered control should I use?");
+            }
+            LabelMatch::Missing => {}
         }
     }
 
@@ -1346,11 +1369,16 @@ fn strip_trailing_submit(rest: &str) -> (String, bool) {
     (rest.trim().to_string(), false)
 }
 
+// Allow single non-ASCII labels (e.g. 是), but only as exact matches.
+fn valid_label_query(q: &str) -> bool {
+    !q.is_ascii() || q.chars().count() >= 2
+}
+
 fn clean_ui_query(raw: &str) -> String {
     let mut q = normalize_label(raw);
     for pre in ["on the ", "to the ", "at the ", "the ", "on ", "to ", "at "] {
         if let Some(stripped) = q.strip_prefix(pre) {
-            if stripped.len() >= 2 {
+            if valid_label_query(stripped) {
                 q = stripped.to_string();
                 break;
             }
@@ -1360,7 +1388,7 @@ fn clean_ui_query(raw: &str) -> String {
         " button", " tab", " link", " icon", " box", " bar", " field", " input", " menu", " item",
     ] {
         if let Some(stripped) = q.strip_suffix(suf) {
-            if stripped.len() >= 2 {
+            if valid_label_query(stripped) {
                 q = stripped.to_string();
                 break;
             }
@@ -1381,71 +1409,55 @@ fn contains_whole_words(haystack: &str, needle: &str) -> bool {
     h_words.windows(n_words.len()).any(|w| w == n_words.as_slice())
 }
 
-fn find_unique_element_match(
-    snap: &UiSnapshot,
+enum LabelMatch<'a> {
+    Missing,
+    Unique(&'a eh_core::UiElement),
+    Ambiguous,
+}
+
+fn find_unique_element_match<'a>(
+    snap: &'a UiSnapshot,
     raw_query: &str,
-    prefer_inputs: bool,
-) -> Option<(u32, String)> {
+    inputs_only: bool,
+) -> LabelMatch<'a> {
     let q = clean_ui_query(raw_query);
-    if q.len() < 2 {
-        return None;
+    if !valid_label_query(&q) {
+        return LabelMatch::Missing;
     }
+    let chars = q.chars().count();
 
-    let match_subset = |only_inputs: bool| -> Option<(u32, String)> {
-        let cands: Vec<(u32, String, String)> = snap
-            .elements
-            .iter()
-            .filter(|e| {
-                !only_inputs
-                    || e.role == "textbox"
-                    || e.role == "combobox"
-                    || e.actions.iter().any(|a| a == "set_value")
-            })
-            .filter_map(|e| {
-                let norm = normalize_label(&e.name);
-                if norm.is_empty() {
-                    None
-                } else {
-                    Some((e.id, e.name.clone(), norm))
-                }
-            })
-            .collect();
+    let candidates: Vec<_> = snap
+        .elements
+        .iter()
+        .filter(|e| {
+            !inputs_only
+                || (e.enabled
+                    && (e.role == "textbox" || e.actions.iter().any(|a| a == "set_value")))
+        })
+        .map(|e| (e, normalize_label(&e.name)))
+        .collect();
 
-        // Pass 1: exact normalized match
-        let exact: Vec<_> = cands.iter().filter(|(_, _, n)| n == &q).collect();
-        if exact.len() == 1 {
-            return Some((exact[0].0, exact[0].1.clone()));
+    // Stop at the first matching tier, even if it needs clarification.
+    let lookup = |matches: &dyn Fn(&str) -> bool| {
+        let mut hits = candidates.iter().filter(|(_, name)| matches(name));
+        match (hits.next(), hits.next()) {
+            (None, _) => LabelMatch::Missing,
+            (Some((el, _)), None) => LabelMatch::Unique(el),
+            _ => LabelMatch::Ambiguous,
         }
-
-        // Pass 2: prefix word-boundary match ("settings" -> "settings and more")
-        let prefix_pat = format!("{q} ");
-        let prefix: Vec<_> = cands
-            .iter()
-            .filter(|(_, _, n)| n.starts_with(&prefix_pat))
-            .collect();
-        if prefix.len() == 1 {
-            return Some((prefix[0].0, prefix[0].1.clone()));
-        }
-
-        // Pass 3: unique whole-word containment ("search" -> "address and search bar")
-        if q.len() >= 3 {
-            let word_hits: Vec<_> = cands
-                .iter()
-                .filter(|(_, _, n)| contains_whole_words(n, &q))
-                .collect();
-            if word_hits.len() == 1 {
-                return Some((word_hits[0].0, word_hits[0].1.clone()));
-            }
-        }
-        None
     };
 
-    if prefer_inputs {
-        if let Some(hit) = match_subset(true) {
-            return Some(hit);
-        }
+    let exact = lookup(&|name| name == q);
+    if chars < 2 || !matches!(exact, LabelMatch::Missing) {
+        return exact;
     }
-    match_subset(false)
+
+    let prefix = format!("{q} ");
+    let prefixed = lookup(&|name| name.starts_with(&prefix));
+    if chars < 3 || !matches!(prefixed, LabelMatch::Missing) {
+        return prefixed;
+    }
+    lookup(&|name| contains_whole_words(name, &q))
 }
 
 fn clean_window_target(raw: &str) -> Option<String> {
@@ -1866,7 +1878,7 @@ fn split_type_into(rest: &str) -> Option<(String, String, bool)> {
 fn normalize_label(s: &str) -> String {
     s.chars()
         .map(|c| {
-            if c.is_ascii_alphanumeric() || c.is_whitespace() {
+            if c.is_alphanumeric() || c.is_whitespace() {
                 c.to_ascii_lowercase()
             } else {
                 ' '
@@ -1925,6 +1937,159 @@ mod tests {
             hash: "h".into(),
             elapsed_ms: 1.0,
         }
+    }
+
+    #[test]
+    fn tier0_matches_chinese_labels_without_losing_the_click_target() {
+        let feel = FeelConfig::default();
+        let mut snap = sample_snap();
+        snap.elements[0].name = "设置".into();
+
+        // A missing snapshot or label must not turn a targeted click into ClickHere.
+        assert!(parse_tier0_command("click 设置", None, &feel).is_none());
+        assert!(parse_tier0_command("click 退出", Some(&snap), &feel).is_none());
+
+        for command in ["click 设置", "设置", "Click「设置」", "click #1"] {
+            let decision = parse_tier0_command(command, Some(&snap), &feel).unwrap();
+            assert_eq!(
+                decision.actions,
+                vec![Action::Press {
+                    snapshot_id: snap.snapshot_id,
+                    element_id: 1,
+                }],
+                "{command}"
+            );
+        }
+    }
+
+    #[test]
+    fn tier0_asks_before_acting_on_ambiguous_labels() {
+        let feel = FeelConfig::default();
+        let mut router = VoiceRouter::new_tier0_only();
+        for (label, command) in [("设置", "click 设置"), ("Settings", "open settings")] {
+            let mut snap = sample_snap();
+            snap.elements[0].name = label.into();
+            let mut other = snap.elements[0].clone();
+            other.id = 3;
+            snap.elements.push(other.clone());
+
+            for with_prefix in [false, true] {
+                if with_prefix {
+                    other.id = 4;
+                    other.name = format!("{label} Sync");
+                    snap.elements.push(other.clone());
+                }
+                let parsed = parse_tier0_command(command, Some(&snap), &feel).unwrap();
+                assert!(matches!(parsed.actions.as_slice(), [Action::AskUser { .. }]));
+                let routed = router.route_text(command, Some(&snap), &feel);
+                assert_eq!(routed.actions, parsed.actions);
+                assert!(!routed.escalated);
+            }
+        }
+    }
+
+    #[test]
+    fn ambiguous_open_does_not_launch_an_app() {
+        let feel = FeelConfig::default();
+        let mut router = VoiceRouter::new_tier0_only();
+        let mut snap = sample_snap();
+        let command = "open settings";
+        assert!(router
+            .try_fast_no_dom(command, Some(&snap.window), &feel)
+            .is_none());
+        let missing = router.route_text(command, Some(&snap), &feel);
+        assert!(matches!(missing.actions.as_slice(), [Action::LaunchApp { .. }]));
+
+        for (first, second) in [
+            ("Settings Sync", "Settings Menu"),
+            ("App Settings", "User Settings"),
+        ] {
+            snap.elements[0].name = first.into();
+            snap.elements[1].name = second.into();
+            let routed = router.route_text(command, Some(&snap), &feel);
+            assert!(matches!(routed.actions.as_slice(), [Action::AskUser { .. }]));
+        }
+    }
+
+    #[test]
+    fn targeted_typing_only_uses_editable_matches() {
+        let feel = FeelConfig::default();
+        let mut snap = sample_snap();
+        let mut field = snap.elements.pop().unwrap();
+        snap.elements[0].name = "搜索".into();
+        let command = "type 你好 into 搜索";
+        let no_field = parse_tier0_command(command, Some(&snap), &feel).unwrap();
+        assert!(matches!(no_field.actions.as_slice(), [Action::AskUser { .. }]));
+
+        snap.elements[0].role = "combobox".into();
+        let read_only = parse_tier0_command(command, Some(&snap), &feel).unwrap();
+        assert!(matches!(read_only.actions.as_slice(), [Action::AskUser { .. }]));
+        snap.elements[0].actions = vec!["set_value".into()];
+        let editable = parse_tier0_command(command, Some(&snap), &feel).unwrap();
+        assert!(matches!(
+            editable.actions.as_slice(),
+            [Action::SetValue { element_id: 1, .. }]
+        ));
+        snap.elements[0].role = "button".into();
+        snap.elements[0].actions = vec!["press".into()];
+
+        field.name = "搜索".into();
+        field.sensitive = false;
+        snap.elements.push(field.clone());
+        let unique = parse_tier0_command(command, Some(&snap), &feel).unwrap();
+        assert!(matches!(
+            unique.actions.as_slice(),
+            [Action::SetValue { element_id: 2, text, .. }] if text == "你好"
+        ));
+
+        field.id = 3;
+        snap.elements.push(field);
+        let duplicate = parse_tier0_command(command, Some(&snap), &feel).unwrap();
+        assert!(matches!(duplicate.actions.as_slice(), [Action::AskUser { .. }]));
+    }
+
+    #[test]
+    fn fuzzy_thresholds_count_characters_and_keep_single_han_exact_matches() {
+        let feel = FeelConfig::default();
+        let mut snap = sample_snap();
+        for (command, name) in [
+            ("click 是", "答案 是"),
+            ("click 是", "是 默认"),
+            ("click 设置", "打开 设置"),
+        ] {
+            snap.elements[0].name = name.into();
+            assert!(parse_tier0_command(command, Some(&snap), &feel).is_none());
+        }
+        snap.elements[0].name = "是".into();
+        let exact = parse_tier0_command("click 是", Some(&snap), &feel).unwrap();
+        assert!(matches!(
+            exact.actions.as_slice(),
+            [Action::Press { element_id: 1, .. }]
+        ));
+    }
+
+    #[test]
+    fn tier0_preserves_chinese_text_and_mixed_language_field_names() {
+        let feel = FeelConfig::default();
+        let mut snap = sample_snap();
+        snap.elements[1].name = "搜索 AI".into();
+        snap.elements[1].sensitive = false;
+        let mut other = snap.elements[1].clone();
+        other.id = 3;
+        other.name = "询问 AI".into();
+        snap.elements.push(other);
+
+        let decision =
+            parse_tier0_command("type 你好，世界 into 搜索 ai", Some(&snap), &feel).unwrap();
+        assert_eq!(
+            decision.actions,
+            vec![Action::SetValue {
+                snapshot_id: snap.snapshot_id,
+                element_id: 2,
+                text: "你好，世界".into(),
+                submit: false,
+            }]
+        );
     }
 
     #[test]
